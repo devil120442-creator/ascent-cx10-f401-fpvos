@@ -29,7 +29,9 @@ A deployable build still needs a working CX10 RAM boot path, an F401 update back
 
 The preflight release contains the stock image, F401 RAM preflight and earlier diagnostic images, software and build files, selected bench logs, and a bilingual index. Extract the ZIP and start with `CX10-F401-INDEX.md`. The ZIP contains 64 files and an internal `SHA256SUMS.txt` manifest.
 
-- Archive filename `Ascent-CX10-F401-files-2026-12-10.zip`
-- Size 80,245,927 bytes
-- SHA-256 `3ceaac31b5257854c58223316106089281d69a6d2bfce0622af30f0ad0af4f59`
+- Archive filename `Ascent-CX10-F401-files-2026-12-10-public.zip`
+- Size 80,245,796 bytes
+- SHA-256 `8543f7e71915415a661f9919ca31bed3e4a03e503d1e329c7219e4874e8c2c7f`
 - [Release and full archive](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/cx10-f401-preflight-2026-12-10)
+
+公開版已遮蔽 UART 與內層開機紀錄中的裝置 MAC 位址。Device MAC addresses are masked in the UART and nested boot logs.
