@@ -51,3 +51,5 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 
 ## 授權與來源
 fpvOS 與 lou fork 皆 GPLv3；lou-base 的 kernel/rootfs 為 lou 交付 binary（未收入本 repo），正式散布前應向 lou 索取對應原始碼。原廠韌體與 exe/fwu binary 不收入 repo。
+
+PC 工具中英雙版：主要工具（install-lou-base、radio-switch）原始碼以 build tag 分中/英（`main_zh.go` / `main_en.go`），`build.sh` 同時產出中文版 exe 與英文版 `-en.exe`（English version）。

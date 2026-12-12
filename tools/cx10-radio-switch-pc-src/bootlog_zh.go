@@ -1,3 +1,5 @@
+//go:build !en
+
 package main
 
 // UART 開機 log 自動錄製（install / install-lou / install-lou-base /

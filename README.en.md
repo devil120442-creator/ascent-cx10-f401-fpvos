@@ -104,3 +104,5 @@ fpvOS and lou's fork are GPLv3. The lou-base kernel/rootfs are lou's
 delivered binaries (not included in this repo); request the corresponding
 source from lou before formal redistribution. Stock firmware and exe/fwu
 binaries are not included.
+
+PC tools are bilingual: main tools (install-lou-base, radio-switch) split zh/en sources by build tag (`main_zh.go` / `main_en.go`); `build.sh` builds both the Chinese exe and the English `-en.exe` (English version).

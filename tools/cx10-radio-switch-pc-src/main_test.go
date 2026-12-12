@@ -15,7 +15,7 @@ func TestParseConfValue(t *testing.T) {
 		{"ar8030_firmware: 0\nar8030_firmware: 1\n", "1"}, // 最後一筆
 		{"ar8030_firmware:2\n", ""},
 		{"ar8030_firmware: stock\n", ""},
-		{"sky_XXXXXXXX_ar8030_firmware: 0\n", ""}, // per-air 鍵不算
+		{"sky_A6D1D58C_ar8030_firmware: 0\n", ""}, // per-air 鍵不算
 	}
 	for _, c := range cases {
 		if got := parseConfValue(c.conf); got != c.want {

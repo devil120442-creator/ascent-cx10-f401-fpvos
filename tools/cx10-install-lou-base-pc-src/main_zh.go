@@ -1,3 +1,5 @@
+//go:build !en
+
 // cx10-install：CX10 fpvOS recovery 模式 SSH 一鍵安裝（r13）。
 //
 // 裝置現處 fpvOS recovery（USB 網路 192.168.3.1、SSH root/root 為
