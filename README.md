@@ -1,37 +1,44 @@
-# fpvOS bring-up for CADDX Ascent Goggles CX10
+# fpvOS for CADDX Ascent Goggles CX10 (F401)
 
-**狀態 / Status**　RAM 預檢映像已建置並通過電腦端校驗。眼鏡端 RAM 啟動、NAND 辨識和正式安裝仍待驗證。The RAM preflight image has passed host-side checks. Hardware RAM boot, NAND detection, and installation remain unverified.
+CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植歷程與工具。
+目前日常版 **lou-base r6**：顏色、方向、按鍵、圖傳（原廠與 fpvOS 天空端可切換）皆正常。
 
-目標裝置是 **CADDX Ascent Goggles CX10，F401 V2.0 主板**。實測使用原廠 `Ascent_L_Gnd_18_21_17`。開機紀錄中的平台識別為 `artosyn,proxima-9311`。 [fpvOS issue #22](https://github.com/gehee/fpvOS/issues/22)
+## 歷程摘要（2026-12-11 ~ 12-12）
 
-## 中文
+### 原廠解析（12-11）
+- 原廠 `Ascent_L_Gnd_18_21_17` 完整提取：UBI/SquashFS、NAND 佈局（stock=userapp0、fpvOS=userapp1）、DRAM 512MiB
+- 顯示鏈：16-bit BT.1120 平行 VO（非 MIPI-DSI）→ GM8827C TTL→LVDS → 1920×1080 面板；i2c4 0x3e bias ±6V；LCD GPIO 序列 VCC→VS→RST→STBYB
+- 按鍵：前板 ADC I2C-1 slave 0x54，8 鍵電壓表（SoC ADC 路徑為死碼）
+- Radio：reset GPIO3、3V3 GPIO12、vqmmc GPIO35；bb_demo 704 暫存器預設以 RISC-V 模擬器回收
+- 原廠更新 RSA-2048 簽章，無法經原廠機制安裝 fpvOS
 
-| 項目 | 已確認的結果 |
-| --- | --- |
-| UART | 以 1.8 V FTDI、1,152,000 baud、8N1 擷取 `U-Boot 2020.10` 和 Linux 開機訊息。COM23 可中斷自動開機停在 `=>`。執行 `version` 仍提示輸入密碼。 |
-| 原廠 USB | `clean` 模式以 `1D6E:0101` 枚舉，在測試電腦上對應 COM24。尚未觀察到 U-Boot 的 `1D6B:0100` 下載介面。 |
-| 原廠更新實測 | 原廠服務確認收齊 5,838,934 位元組、90 個區塊。`FILE_END` 回覆 `OK` 後，更新進度停在 0%，狀態碼為 `-3`（找不到更新檔）。原廠更新程式搜尋 `.img` 候選檔。未成功安裝自訂韌體。 |
-| F401 RAM 預檢 | 使用 fpvOS Ascent VRX 發行版核心、F401 專用裝置樹和唯讀檢查程式。RAM 啟動後會核對 NAND 分割區、幾何與兩份 GPT，並辨識原廠槽位。已通過電腦端映像完整性、格式和 GPT 測試資料驗證。QSPI 晶片選擇及實機 NAND 探測仍待驗證。 |
+### 自製版 r13–r31（12-12）
+- r13 首次安裝成功（MTD partition parser 修正、backend GPT 判定）
+- r14 顯示點亮但黃/紫色階化花屏；radio 於 r19 修復（GPIO35 vqmmc）
+- 依序排除：PDWN、GM8827C init/0x39、S45 形狀、GPIO41、runtime、straps（105=UPDN）、VO 值（r25）、GE2D（r26）、modeset 時機（r27）、persist、ADC/MMC builtin（r29/r30）、wave5 時機（r31）
+- 自製版花屏根因未定，列背景研究
 
-目前需要經驗證可用的 CX10 RAM 啟動入口。正式安裝另需完成 F401 更新後端、顯示和無線整合，以及實機回復測試。原廠 `.img` 已核對檔案雜湊，可依 CADDX 文件使用。 [CADDX 接收端更新說明](https://wiki.caddxfpv.com/en/Ascent-HD-Series/Receiver-Unit/manual/How-upgrade)
+### lou A/B 與 bisect（12-12）
+- carabidulebabat (lou) 的 .fwu 在本機完全正常；組件二分：DTB 無辜（bisect4 正常、上下顛倒因 strap 無人驅動），差異在 kernel/rootfs
 
-## English
+### lou-base r1–r6（日常版）
+- r1：lou kernel+rootfs + 我們 DTB（strap hog 修方向、adc-keys 節點、radio vqmmc）
+- r2：dev runtime 前板 i2c 按鍵路徑（adc-keys 為死路徑）
+- r3：DTB 補 i2c aliases（adapter 編號）
+- r4：開機時序修復（i2c 節點晚註冊，S62 等節點+重啟 kestrel）→ 按鍵修復
+- r5：radio firmware 強制 Open8030（`/etc/default/ar9311-radio` 寫死 bb_demo，選單未生效）+ stored 設定遷移（864p120、150mW）
+- r6：選單可切換 STOCK/Open8030，重開機生效（S43 讀 receiver.conf）
 
-The target is the **CADDX Ascent Goggles CX10 with the F401 V2.0 mainboard**. Bench tests used stock `Ascent_L_Gnd_18_21_17`. The boot log identifies the software platform as `artosyn,proxima-9311`.
+### 天空端
+- Ascent Lite+ 原廠 18.21.17 刷 fpvOS 映像（基底 18.21.10）被降級檢查拒絕（status -6，gehee/fpvOS#32）；改 ASW header 版本 byte 0x0a→0x11 + 檔名改 17 版可刷入
+- fpvOS 天空端需眼鏡 Open8030；原廠天空端需 STOCK（r6 可切換）
 
-- **UART** worked through a 1.8 V FTDI adapter at 1,152,000 baud, 8N1. The bench PC used COM23. Autoboot can be interrupted, and `version` at the `=>` prompt still triggers the U-Boot password prompt.
-- **Stock USB** `clean` mode enumerated as `1D6E:0101` on COM24. The stock service acknowledged all 5,838,934 bytes in 90 chunks. `FILE_END` was acknowledged, then update status stayed at 0% and returned `-3` (update file not found). The stock updater searches for `.img` files. No custom firmware was installed.
-- **The RAM preflight image** combines the fpvOS Ascent VRX kernel with an F401-specific device tree and a read-only NAND/GPT checker. Integrity, image format, and GPT fixture tests passed on the host. The expected U-Boot download interface `1D6B:0100` has yet to enumerate on the CX10. QSPI flash selection and hardware boot remain unverified.
+## 目錄
+- `docs/`：歷程文件（display-bringup、flash-package、port plan、updates/ 逐版紀錄）
+- `board-401/`：自製版 board 檔案（DTS、S45、keys/radio JSON、測試）
+- `tools/`：PC 一鍵工具原始碼（install、diag、key/link diag、radio switch 等 Go 工具；刷機自動錄 boot log、單一 log、無確認流程）
+- `lou-base/`、`bisect/`：打包腳本
+- `patches/`、`lou-ab-backend/`：upstream 整合 patch 與相容 backend
 
-A deployable build still needs a working CX10 RAM boot path, an F401 update backend, display and radio integration, and an on-device recovery test. [Upstream AR9311 RAM boot notes](https://github.com/gehee/fpvOS/blob/next/docs/AR9311.md#usb-ram-boot-and-ssh)
-
-## 檔案包 / Files
-
-The preflight release contains the stock image, F401 RAM preflight and earlier diagnostic images, software and build files, selected bench logs, and a bilingual index. Extract the ZIP and start with `CX10-F401-INDEX.md`. The ZIP contains 64 files and an internal `SHA256SUMS.txt` manifest.
-
-- Archive filename `Ascent-CX10-F401-files-2026-12-10-public.zip`
-- Size 80,245,796 bytes
-- SHA-256 `8543f7e71915415a661f9919ca31bed3e4a03e503d1e329c7219e4874e8c2c7f`
-- [Release and full archive](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/cx10-f401-preflight-2026-12-10)
-
-公開版已遮蔽 UART 與內層開機紀錄中的裝置 MAC 位址。Device MAC addresses are masked in the UART and nested boot logs.
+## 授權與來源
+fpvOS 與 lou fork 皆 GPLv3；lou-base 的 kernel/rootfs 為 lou 交付 binary（未收入本 repo），正式散布前應向 lou 索取對應原始碼。原廠韌體與 exe/fwu binary 不收入 repo。

@@ -1,0 +1,49 @@
+# CX10 / F401 boot. Init sequence mirrors ascent-vrx (same SoC, same
+# service set; ttyS0 at the kernel baud, console=ttyS0,1152000 in the
+# F401 DTS). Host-side draft, not hardware-verified.
+# Native receiver boot. Buildroot's cpio /init mounts devtmpfs first.
+# Bring up recovery access, radio and storage before the supervised UI.
+::sysinit:/bin/mount -t proc proc /proc
+::sysinit:/bin/mount -t sysfs sysfs /sys
+::sysinit:/bin/mount -t pstore pstore /sys/fs/pstore
+::sysinit:/bin/mkdir -p /dev/pts /run /tmp
+::sysinit:/bin/mount -t devpts devpts /dev/pts
+::sysinit:/bin/mount -t tmpfs tmpfs /run
+::sysinit:/bin/mount -t tmpfs tmpfs /tmp
+::sysinit:/bin/hostname -F /etc/hostname
+::sysinit:/sbin/ip link set lo up
+::sysinit:/sbin/modprobe ar9311_temp
+::sysinit:/etc/init.d/S40ar9311-usb start
+::sysinit:/bin/sh -c '[ ! -x /etc/init.d/S44ar9311-radio ] || /etc/init.d/S44ar9311-radio start'
+::sysinit:/etc/init.d/S45ar9311-sd start
+::sysinit:/etc/init.d/S46kestrel-state start
+::sysinit:/etc/init.d/S50dropbear start
+# LCD power sequence: after S46 (so /persist PDWN override is readable),
+# before S60kestrel-gnd modesets. r14 fix: this call was missing, so the
+# panel was never powered (black screen, no backlight).
+::sysinit:/etc/init.d/S45ascent-f401-panel start
+# r31 experiment: panel->wave5 delay. lou's rcS runs S45 panel, then
+# S46/S47/S50crond/S50dropbear, then S55 media (modprobe wave5), then S60
+# modeset. Ours ran wave5 immediately after panel; r27's 3 s delay sat
+# after wave5 (before modeset only) and colors still garbled. Single
+# variable vs r30: move the same 3 s settle to before media-start, so
+# wave5 probes seconds after PDWN release like lou's build.
+::sysinit:/bin/sh -c 'echo "Panel: wave5 delay 3s (r31 experiment)"; sleep 3'
+::sysinit:/usr/sbin/ar9311-media-start
+::sysinit:/bin/sh -c '[ ! -x /etc/init.d/S60kestrel-gnd ] || /etc/init.d/S60kestrel-gnd start'
+::sysinit:/bin/sh -c '[ ! -x /etc/init.d/S61fpvos-usb ] || /etc/init.d/S61fpvos-usb start'
+::sysinit:/bin/cat /etc/issue
+
+# Local development shell: press Enter; no password. Keep the kernel's baud.
+ttyS0::askfirst:-/bin/sh
+::respawn:/usr/sbin/fpvos-update-service
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/sh -c '[ ! -x /usr/sbin/fpvos-usb ] || /usr/sbin/fpvos-usb shutdown'
+::shutdown:/bin/sh -c '[ ! -x /etc/init.d/S60kestrel-gnd ] || /etc/init.d/S60kestrel-gnd stop'
+::shutdown:/etc/init.d/S45ascent-f401-panel stop
+::shutdown:/etc/init.d/S50dropbear stop
+::shutdown:/etc/init.d/S46kestrel-state stop
+::shutdown:/etc/init.d/S45ar9311-sd stop
+::shutdown:/etc/init.d/S40ar9311-usb stop
+::shutdown:/bin/umount -a -r

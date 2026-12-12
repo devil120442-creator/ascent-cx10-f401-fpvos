@@ -1,0 +1,32 @@
+# DRAFT — host-side only, NOT verified on hardware, DO NOT APPLY DIRECTLY.
+# 草稿、主機端、待實機 GPT 驗證、不可直接套用。
+# Upstream reference: fpvOS commit 61f4aaa (~/workspace/fpvOS-upstream, read-only).
+# No U-Boot password bypass, no brute force, no USB RAM/download-mode entry.
+# Do not claim this is flashable or verified until live GPT reads and the
+# three hardware conflicts are settled (see backends/ascent-f401/README.md).
+# 
+# Placement: insert the new entry between BR2_FPVOS_BOARD_ASCENT_VRX and
+# BR2_FPVOS_BOARD_P1_AIR in br-external/board/Config.in (right after the
+# ASCENT_VRX block, before P1_AIR). Upstream reference: commit 61f4aaa.
+--- a/br-external/board/Config.in
++++ b/br-external/board/Config.in
+@@ -15,6 +15,19 @@
+ 	  partition parser. Other AR9311 boards can reuse
+ 	  board/common/ar9311 without selecting this board's wiring,
+ 	  stock firmware layout or update backend.
++
++config BR2_FPVOS_BOARD_ASCENT_F401
++	bool "Caddx Ascent Goggles CX10 (Gnd401, AR9311)"
++	depends on BR2_aarch64
++	select BR2_FPVOS_SOC_AR9311
++	help
++	  CX10 box goggles (4.5-inch 1080p LCD, GM8827C bridge).
++	  Board 401 skeleton: DTS, derived radio.json, keys/power
++	  tables verified on host only. GM8827C I2C bus/address,
++	  PDWN GPIO20 vs GPIO68, and GPIO65 (MPU6509 CS vs
++	  ADV7280_INT) still need hardware verification before
++	  any flashing. RAM boot, NAND detection and install
++	  are unverified.
+ 
+ config BR2_FPVOS_BOARD_P1_AIR
+ 	bool "BETAFPV P1 Air (AR9311)"

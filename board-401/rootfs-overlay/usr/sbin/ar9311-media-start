@@ -1,0 +1,50 @@
+#!/bin/sh
+# CX10 / F401 decoder start. Mirrors the VRX media-start script.
+# The expected hash lives in /etc/default/ar9311-media and was verified
+# 2026-12-11: usr/bin/chagall.bin extracted from CX10 stock 18.21.17
+# userapp0 (998,144 bytes) has SHA-256
+# 99bc74cdf1e7ded785c2b65440c983f4e128727eb2bbdf309b14ddde668fd8ac,
+# identical to the VRX blob. Until the hash was recorded, this script
+# refused to load the decoder; it still refuses if the file is missing
+# or the hash mismatches.
+set -eu
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+bundled=/lib/firmware/artosyn/chagall.bin
+config=/etc/default/ar9311-media
+
+if [ ! -f "$config" ]; then
+    echo "Media: CX10 decoder hash not recorded yet; set F401_CHAGALL_SHA256 in $config" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$config"
+if [ -z "${F401_CHAGALL_SHA256:-}" ]; then
+    echo "Media: F401_CHAGALL_SHA256 is empty in $config" >&2
+    exit 1
+fi
+if [ ! -f "$bundled" ] || [ -L "$bundled" ]; then
+    echo "Media: missing packaged CX10 decoder at $bundled" >&2
+    exit 1
+fi
+actual=$(sha256sum "$bundled")
+if [ "${actual%% *}" != "$F401_CHAGALL_SHA256" ]; then
+    echo "Media: CX10 decoder firmware hash mismatch" >&2
+    exit 1
+fi
+modprobe wave5
+# r26 experiment: do NOT load ar9311_ge2d. lou's working CX10 build has
+# no GE2D; our r14-r25 loaded it and colors were garbled (yellow/purple
+# posterized) even after r25 adopted lou's VO output-format values.
+# GE2D probe touches the shared DC syscon, so loading it is the single
+# variable under test. The .ko stays packaged; only loading is removed.
+echo "Media: GE2D load skipped (r26 experiment)"
+for node in /sys/class/video4linux/video*; do
+    case "$(readlink -f "$node")" in
+        */a080000.video-codec/video4linux/*)
+            echo "Media: CX10 decoder ready at /dev/${node##*/}"
+            exit 0
+            ;;
+    esac
+done
+echo "Media: Wave5 did not register a decoder; inspect dmesg" >&2
+exit 1

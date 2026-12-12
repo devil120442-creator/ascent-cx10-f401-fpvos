@@ -1,0 +1,68 @@
+diff --git a/br-external/package/ar9311-firmware/Config.in b/br-external/package/ar9311-firmware/Config.in
+index 2fcf59e..13755f8 100644
+--- a/br-external/package/ar9311-firmware/Config.in
++++ b/br-external/package/ar9311-firmware/Config.in
+@@ -29,6 +29,13 @@ config BR2_PACKAGE_AR9311_FIRMWARE_P1_GOGGLE_1_0_36
+ 	  Extract and decompress the decoder from BETAFPV's official
+ 	  P1_GND release. Matches the hardware-tested goggles firmware.
+ 
++config BR2_PACKAGE_AR9311_FIRMWARE_ASCENT_CX10_18_21_17
++	bool "Caddx Ascent Goggles CX10 18.21.17"
++	help
++	  Extract the decoder from Caddx's official Ascent HD Goggles
++	  18.21.17 update image. Its codec binary matches the validated
++	  Ascent 17.5.8 / VRX 17.5.15 binary (same SHA-256).
++
+ endchoice
+ 
+ endif
+diff --git a/br-external/package/ar9311-firmware/ar9311-firmware.hash b/br-external/package/ar9311-firmware/ar9311-firmware.hash
+index 52225c9..deb439b 100644
+--- a/br-external/package/ar9311-firmware/ar9311-firmware.hash
++++ b/br-external/package/ar9311-firmware/ar9311-firmware.hash
+@@ -8,3 +8,9 @@ sha256  99bc74cdf1e7ded785c2b65440c983f4e128727eb2bbdf309b14ddde668fd8ac  chagal
+ sha256  4fd67842b03ef56602478b2420b8f68eb039eb03dc40198195cd1ba2acab1ecf  P1_GND_v1.0.36_20251110_49e4cf0.img
+ # userapp0/usr/bin/chagall.bin.gz, decompressed; matches the tested stock device.
+ sha256  308b96351168cc7dbbe936de1490f9ab553aa9ae7e1679d8e9a8c4ab8cd5bf86  p1-goggle-chagall.bin
++# Caddx Ascent HD Goggles 18.21.17; locally verified image hash only.
++# Official Drive file 1UDTUDsWCq43LN-h0F7S7MYFAmleHUda9 not yet downloaded
++# in-session; compare before trusting this as the official hash.
++sha256  1407d442e454d62e67d4f24fd8e43b899bd046792dd819471af181308387c582  Ascent_L_Gnd_18_21_17.img
++# The extracted chagall.bin hash already exists above (VRX entry, same
++# SHA-256 99bc74cd...); it is not repeated here.
+diff --git a/br-external/package/ar9311-firmware/ar9311-firmware.mk b/br-external/package/ar9311-firmware/ar9311-firmware.mk
+index e1ba73b..06c3460 100644
+--- a/br-external/package/ar9311-firmware/ar9311-firmware.mk
++++ b/br-external/package/ar9311-firmware/ar9311-firmware.mk
+@@ -39,6 +39,31 @@ endef
+ AR9311_FIRMWARE_PRE_DOWNLOAD_HOOKS += AR9311_FIRMWARE_FETCH
+ endif
+ 
++ifeq ($(BR2_PACKAGE_AR9311_FIRMWARE_ASCENT_CX10_18_21_17),y)
++AR9311_FIRMWARE_VERSION = ascent-cx10-18.21.17
++AR9311_FIRMWARE_SITE = https://drive.usercontent.google.com
++AR9311_FIRMWARE_SOURCE = Ascent_L_Gnd_18_21_17.img
++AR9311_FIRMWARE_MEMBER = usr/bin/chagall.bin
++AR9311_FIRMWARE_DOWNLOAD_DEPENDENCIES = host-python3
++
++# Drive's query cannot be expressed as SITE/SOURCE. Cache atomically, then
++# retain Buildroot's normal hash check (also applied to local cache overrides).
++# NOTE: the --sha256 below is the locally verified image hash only. The
++# official Drive file 1UDTUDsWCq43LN-h0F7S7MYFAmleHUda9 has NOT yet been
++# downloaded and compared against it; do not treat this as a verified
++# official-file hash until that comparison is done.
++define AR9311_FIRMWARE_FETCH
++	mkdir -p $(AR9311_FIRMWARE_DL_DIR)
++	flock $(AR9311_FIRMWARE_DL_DIR)/.cx10-fetch.lock \
++		$(HOST_DIR)/bin/python3 $(AR9311_FIRMWARE_PKGDIR)/fetch.py \
++		$(AR9311_FIRMWARE_DL_DIR)/$(AR9311_FIRMWARE_SOURCE) \
++		--url 'https://drive.usercontent.google.com/download?id=1UDTUDsWCq43LN-h0F7S7MYFAmleHUda9&export=download&confirm=t' \
++		--sha256 1407d442e454d62e67d4f24fd8e43b899bd046792dd819471af181308387c582 \
++		--max-bytes 67108864 --wget '$(call qstrip,$(BR2_WGET))'
++endef
++AR9311_FIRMWARE_PRE_DOWNLOAD_HOOKS += AR9311_FIRMWARE_FETCH
++endif
++
+ AR9311_FIRMWARE_LICENSE = PROPRIETARY
+ AR9311_FIRMWARE_REDISTRIBUTE = NO
+ AR9311_FIRMWARE_DEPENDENCIES = host-python3 host-lzo host-squashfs

@@ -1,0 +1,9 @@
+# USB gadget identity for the CX10. Address/MACs mirror ascent-vrx
+# (same direct-link convention); serial/product are the F401 names
+# from profile.json. Host-side draft, not hardware-verified.
+USB_SERIAL=fpvos-ascent-f401
+USB_MANUFACTURER=Caddx
+USB_PRODUCT="Ascent Goggles CX10 - fpvOS"
+USB_ADDRESS=192.168.3.1/24
+USB_DEVICE_MAC=XX:XX:XX:XX:XX:XX
+USB_HOST_MAC=XX:XX:XX:XX:XX:XX

@@ -1,0 +1,87 @@
+# F401 NAND, internal-LCD pipeline, DMA pool and USB device role.
+# Mirrors ascent-vrx/linux.fragment, minus the VRX-only HDMI bridge:
+# CX10 has no LT9611, so CONFIG_DRM_LONTIUM_LT9611 is deliberately absent.
+# Display is 16-bit BT.1120 VO -> GM8827C (TTL-to-LVDS) -> LCD, DSI
+# disabled (profile ascent-f401-bt1120, kernel patch 0049 incl. the
+# fixed-mode panel driver). The GM8827C I2C config driver (0050) is
+# built in and bound to the D1 candidate i2c4/0x39, but only sends
+# its init table after the 0x4401 ID check passes and never blocks
+# boot on failure (see display.md).
+CONFIG_MTD=y
+CONFIG_MTD_SPI_NAND=y
+# CONFIG_MTD_PARTITIONED_MASTER is not set
+CONFIG_USB_DWC2_PERIPHERAL=y
+CONFIG_DRM=y
+CONFIG_DRM_ARTOSYN=y
+CONFIG_DRM_GM8827C=y
+CONFIG_DRM_PANEL_ASCENT_F401_BT1120=y
+CONFIG_DRM_DISPLAY_CONNECTOR=y
+# CONFIG_DRM_FBDEV_EMULATION is not set
+CONFIG_CMA=y
+CONFIG_DMA_CMA=y
+# Three 1080p scanout surfaces plus offline HUD/composition DMA buffers.
+CONFIG_CMA_SIZE_MBYTES=64
+# Front-panel keys: I2C-1 0x54 ADC, read by kestrel gnd401 block
+# (keys.json); I2C chardev is required for that userspace reader.
+CONFIG_I2C_CHARDEV=y
+# S45 panel sequencing drives LCD rails/RST/STBYB/PDWN via
+# /sys/class/gpio (stock run.sh does the same). r14 shipped without
+# it: every export failed 'nonexistent directory', PDWN never rose,
+# GM8827C init table never sent -> panel lit (backlight+bias
+# defaults, floating GPIOs) but colours wrong (2026-12-12 photo).
+CONFIG_GPIO_SYSFS=y
+CONFIG_PWM=y
+CONFIG_PWM_ARTOSYN=y
+# pwm-backlight class device for the DTS backlight node
+# (pwms = <&pwm0 5 20000>). r14 fix: these were missing, so
+# /sys/class/backlight never appeared on the device (diag log
+# 2026-12-12) and the backlight could not be turned on at all.
+# Same pair as p1-goggle/p1-gnd linux.fragment.
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_BACKLIGHT_PWM=y
+# Read-only compressed application/assets, shipped inside the initramfs.
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_XZ=y
+
+# Shared display/compositor clock register serialization.
+CONFIG_MFD_SYSCON=y
+
+# Existing internal settings volume.
+CONFIG_MTD_UBI=y
+# CONFIG_MTD_UBI_FASTMAP is not set
+CONFIG_UBIFS_FS=y
+CONFIG_UBIFS_FS_ADVANCED_COMPR=y
+CONFIG_UBIFS_FS_LZO=y
+CONFIG_UBIFS_FS_ZLIB=y
+# CONFIG_UBIFS_FS_ZSTD is not set
+
+# The SoC's battery-backed RTC (rtc@a10c000, rtc-artosyn): the system clock
+# comes from it at boot, and the updater's SET_TIME writes it (/dev/rtc0).
+CONFIG_RTC_CLASS=y
+CONFIG_RTC_HCTOSYS=y
+CONFIG_RTC_HCTOSYS_DEVICE="rtc0"
+CONFIG_RTC_INTF_DEV=y
+CONFIG_RTC_DRV_ARTOSYN=y
+
+# r29 experiment: lou kernel has the SAR ADC driver built in; its
+# probe/poll writes the 0xa108000 bank (shared with PLL-related
+# registers). Ours had the &adc node enabled but no driver, so the
+# bank was never touched. bisect4 (lou kernel+rootfs, our DTB)
+# colours are normal, so the difference is kernel/rootfs side;
+# this is kernel-diff candidate #1. Battery divider still unknown:
+# no vin consumer is added, probe side effect only.
+CONFIG_IIO=y
+CONFIG_ARTOSYN_ADC=y
+
+# r30 experiment: lou kernel has MMC built in (early probe of the
+# SDIO radio + SD hosts, incl. vqmmc/pwrseq sequencing); ours loads
+# mmc_core/dw_mmc as modules late in userspace. r29 ADC builtin did
+# not fix colours, so ADC is excluded; this is kernel-diff
+# candidate #2 (probe timing / shared clock+power sequencing).
+CONFIG_MMC=y
+CONFIG_MMC_BLOCK=y
+CONFIG_MMC_DW=y
+CONFIG_MMC_DW_PLTFM=y
+CONFIG_PWRSEQ_EMMC=y
+CONFIG_PWRSEQ_SIMPLE=y

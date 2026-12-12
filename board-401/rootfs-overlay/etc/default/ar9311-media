@@ -1,0 +1,5 @@
+# CX10 / F401 decoder firmware hash.
+# Verified 2026-12-11: usr/bin/chagall.bin extracted from CX10 stock
+# 18.21.17 userapp0 (998,144 bytes). Its SHA-256 is identical to the
+# VRX blob's hash — established by extraction, not by copying VRX.
+F401_CHAGALL_SHA256="99bc74cdf1e7ded785c2b65440c983f4e128727eb2bbdf309b14ddde668fd8ac"

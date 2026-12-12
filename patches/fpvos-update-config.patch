@@ -1,0 +1,58 @@
+From: CX10 fpvOS port (host-side draft)
+Date: 2026-12-11
+Subject: [DRAFT] fpvos-update: Config.in choice + .mk registrations for ascent-f401
+
+DRAFT -- host-side only, NOT verified on hardware, DO NOT APPLY DIRECTLY.
+Applies to fpvOS commit 61f4aaa. Generated from the exact text in
+fpvos-update-config-note.md by editing a throwaway copy of the upstream
+tree and diffing; verified with `git apply --check` on a fresh copy.
+Requires kconfig-ascent-f401.patch first (BR2_FPVOS_BOARD_ASCENT_F401)
+and the backends/ascent-f401/ fork. The backend layout numbers match the
+CX10 18.21.17 image list but the live GPT has not been read yet; do not
+install until it is verified (see ../WRITE-PLAN.md E1).
+
+diff --git a/br-external/package/fpvos-update/Config.in b/br-external/package/fpvos-update/Config.in
+index 20c7c32..21d046a 100644
+--- a/br-external/package/fpvos-update/Config.in
++++ b/br-external/package/fpvos-update/Config.in
+@@ -17,6 +17,15 @@ config BR2_PACKAGE_FPVOS_UPDATE_ASCENT_VRX
+ 	  Fixed NAND layout, readback and rollback, clean-mode selection and
+ 	  original vendor kernel/DTB restoration for Gnd485.
+ 
++config BR2_PACKAGE_FPVOS_UPDATE_ASCENT_F401
++	bool "Caddx Ascent Goggles CX10 NAND (Gnd401, AR9311)"
++	depends on BR2_FPVOS_BOARD_ASCENT_F401
++	help
++	  Fixed NAND layout, readback and rollback, clean-mode selection and
++	  original vendor kernel/DTB restoration for Gnd401. DRAFT: layout
++	  numbers match the CX10 18.21.17 image list but the live GPT has
++	  not been read yet; do not install until it is verified.
++
+ config BR2_PACKAGE_FPVOS_UPDATE_ASCENT_LITE
+ 	bool "Caddx Ascent Lite / Lite+ (in place of the stock updater)"
+ 	depends on BR2_arm
+diff --git a/br-external/package/fpvos-update/fpvos-update.mk b/br-external/package/fpvos-update/fpvos-update.mk
+index ee62079..a7e0f47 100644
+--- a/br-external/package/fpvos-update/fpvos-update.mk
++++ b/br-external/package/fpvos-update/fpvos-update.mk
+@@ -15,6 +15,9 @@ FPVOS_UPDATE_INSTALL_IMAGES = YES
+ ifeq ($(BR2_PACKAGE_FPVOS_UPDATE_ASCENT_VRX),y)
+ FPVOS_UPDATE_BOARD = ascent-vrx
+ endif
++ifeq ($(BR2_PACKAGE_FPVOS_UPDATE_ASCENT_F401),y)
++FPVOS_UPDATE_BOARD = ascent-f401
++endif
+ ifeq ($(BR2_PACKAGE_FPVOS_UPDATE_P1_AIR),y)
+ FPVOS_UPDATE_BOARD = p1-air
+ FPVOS_UPDATE_DEPENDENCIES += host-dtc
+@@ -98,6 +101,10 @@ ifeq ($(BR2_PACKAGE_FPVOS_UPDATE_ASCENT_VRX),y)
+ include $(FPVOS_UPDATE_SITE)/backends/ascent-vrx/backend.mk
+ endif
+ 
++ifeq ($(BR2_PACKAGE_FPVOS_UPDATE_ASCENT_F401),y)
++include $(FPVOS_UPDATE_SITE)/backends/ascent-f401/backend.mk
++endif
++
+ ifeq ($(BR2_PACKAGE_FPVOS_UPDATE_P1_AIR),y)
+ include $(FPVOS_UPDATE_SITE)/backends/p1-air/backend.mk
+ endif

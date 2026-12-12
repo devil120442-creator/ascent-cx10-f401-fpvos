@@ -1,0 +1,93 @@
+# Caddx Ascent Goggles CX10 / F401 V2.0 (AR9311) — DRAFT defconfig.
+# Mirrors upstream br-external/configs/ascentvrx_defconfig, with the
+# F401 differences flagged. The F401-only symbols below do NOT exist
+# upstream yet; they exist as patches in
+# upstream-integration/patches/ (see patches/README.md). Verified
+# 2026-12-11: `make ascentf401_defconfig` on a throwaway copy of the
+# upstream tree (commit 61f4aaa) with those patches applied succeeds,
+# all 52 symbols land, 0 dropped. See README.md for the full list.
+BR2_aarch64=y
+BR2_cortex_a53=y
+# DONE 2026-12-11: patch upstream-integration/patches/kconfig-ascent-f401.patch
+# adds BR2_FPVOS_BOARD_ASCENT_F401; defconfig check passes with it applied.
+BR2_FPVOS_BOARD_ASCENT_F401=y
+BR2_TOOLCHAIN_BUILDROOT_MUSL=y
+BR2_STATIC_LIBS=y
+BR2_KERNEL_HEADERS_6_18=y
+BR2_TARGET_GENERIC_HOSTNAME="fpvos-ascent-f401"
+BR2_TARGET_GENERIC_ROOT_PASSWD="root"
+BR2_TARGET_GENERIC_ISSUE="fpvOS Ascent Goggles CX10 (experimental)"
+BR2_INIT_BUSYBOX=y
+# BR2_TARGET_GENERIC_GETTY is not set
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_FPVOS_PATH)/board/common/ar9311/rootfs-overlay $(BR2_EXTERNAL_FPVOS_PATH)/board/ascent-f401/rootfs-overlay"
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_FPVOS_PATH)/board/ascent-f401/post-image.sh"
+BR2_PACKAGE_HOST_LZ4=y
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_FPVOS_PATH)/board/common/ar9311/busybox.fragment"
+BR2_PACKAGE_DROPBEAR=y
+# BR2_PACKAGE_DROPBEAR_CLIENT is not set
+BR2_PACKAGE_DROPBEAR_DISABLE_REVERSEDNS=y
+# Real i2c-tools for the S45 bias-IC writes (i2c4 0x3e) and on-device
+# display diagnosis (i2cdetect/i2cget). BusyBox applets also exist,
+# but the package is the documented, explicit dependency (r14).
+BR2_PACKAGE_BUSYBOX_SHOW_OTHERS=y
+BR2_PACKAGE_I2C_TOOLS=y
+BR2_PACKAGE_AR9311_MMC=y
+BR2_PACKAGE_AR9311_MEDIA_TEST=y
+BR2_PACKAGE_AR9311_GE2D=y
+BR2_PACKAGE_AR9311_TEMP=y
+BR2_PACKAGE_KESTREL_NATIVE=y
+BR2_PACKAGE_AR9311_FIRMWARE=y
+# CX10 decoder hash recorded 2026-12-10: 18.21.17 chagall.bin
+# (998,144 bytes) SHA-256 99bc74cd…, identical to the VRX blob by
+# extraction and comparison, not by copying. VRX
+# (AR9311_FIRMWARE_ASCENT_17_5_15) and P1
+# (AR9311_FIRMWARE_P1_GOGGLE_1_0_36) hashes must not be copied.
+# DONE 2026-12-11: CX10 firmware package patch exists at
+# upstream-integration/patches/ar9311-firmware-cx10.patch; extractor
+# host-verified against the local 18.21.17 image (hash matches).
+# Official Drive file still unverified — see the patch notes.
+BR2_PACKAGE_AR9311_FIRMWARE_ASCENT_CX10_18_21_17=y
+BR2_PACKAGE_AR9311_RADIO=y
+# NOTE 2026-12-11: profiles/ascent-f401.c does not exist in the pinned
+# Open8030 repo yet; the draft is upstream-integration/patches/ascent-f401.c
+# (704 defaults recovered by bounded simulation, validate_board PASS).
+# The profile name is only a string here, so the defconfig still checks.
+BR2_PACKAGE_OPEN8030_PROFILE="ascent-f401.c"
+BR2_PACKAGE_OPEN8030_TRANSPORT_SDIO=y
+# C2 decision (upstream-integration/open8030-flags-f401.md): stock boot
+# runs the pin-mux before factory access, so PINS_BEFORE_FACTORY on;
+# EXPLICIT_IO_DOMAINS and FACTORY_OPTIONAL stay off for now.
+BR2_PACKAGE_OPEN8030_PINS_BEFORE_FACTORY=y
+# DONE 2026-12-10: board/ascent-f401/radio.json derived by
+# tools/derive_radio_json.py from the extracted 18.21.17
+# bb_config_gnd.json (identical to 18.21.10; 52 diff paths).
+BR2_PACKAGE_OPEN8030_CONFIG="$(BR2_EXTERNAL_FPVOS_PATH)/board/ascent-f401/radio.json"
+BR2_PACKAGE_DOSFSTOOLS=y
+BR2_PACKAGE_EXFATPROGS=y
+BR2_PACKAGE_DOSFSTOOLS_FSCK_FAT=y
+BR2_PACKAGE_E2FSPROGS=y
+BR2_PACKAGE_MEMTESTER=y
+BR2_PACKAGE_FPVOS_UPDATE=y
+# DONE 2026-12-11: patch upstream-integration/patches/fpvos-update-config.patch
+# adds BR2_PACKAGE_FPVOS_UPDATE_ASCENT_F401; backend fork is in
+# upstream-integration/patches/backends/ascent-f401/ (GPT-gated, see WRITE-PLAN.md E1).
+BR2_PACKAGE_FPVOS_UPDATE_ASCENT_F401=y
+BR2_PACKAGE_FPVOS_RECOVERY=y
+BR2_TARGET_ROOTFS_CPIO=y
+BR2_TARGET_ROOTFS_CPIO_GZIP=y
+BR2_TARGET_ROOTFS_CPIO_UIMAGE=y
+BR2_TARGET_ROOTFS_SQUASHFS=y
+BR2_TARGET_ROOTFS_SQUASHFS4_GZIP=y
+# BR2_TARGET_ROOTFS_TAR is not set
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.36.tar.xz"
+BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(BR2_EXTERNAL_FPVOS_PATH)/board/common/ar9311/linux.defconfig"
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_FPVOS_PATH)/board/common/ar9311/linux.fragment $(BR2_EXTERNAL_FPVOS_PATH)/board/ascent-f401/linux.fragment"
+BR2_LINUX_KERNEL_PATCH="$(BR2_EXTERNAL_FPVOS_PATH)/board/common/ar9311/linux-patches $(BR2_EXTERNAL_FPVOS_PATH)/board/ascent-vrx/linux-patches"
+BR2_LINUX_KERNEL_IMAGE=y
+BR2_LINUX_KERNEL_DTS_SUPPORT=y
+BR2_LINUX_KERNEL_CUSTOM_DTS_DIR="$(BR2_EXTERNAL_FPVOS_PATH)/board/common/ar9311/dts $(BR2_EXTERNAL_FPVOS_PATH)/board/ascent-f401/dts"
+BR2_PACKAGE_FPVOS_USB=y
+BR2_PACKAGE_FPVOS_USB_BOARD="ascent-f401"

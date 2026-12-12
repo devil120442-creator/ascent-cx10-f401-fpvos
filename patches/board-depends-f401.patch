@@ -1,0 +1,58 @@
+From: CX10 fpvOS port (host-side draft)
+Date: 2026-12-11
+Subject: [DRAFT] boards: let ASCENT_F401 select kestrel-native, ar9311-ge2d, fpvos-recovery
+
+DRAFT -- host-side only, NOT verified on hardware, DO NOT APPLY DIRECTLY.
+Applies to fpvOS commit 61f4aaa. Found by running `make ascentf401_defconfig`
+on a throwaway copy of the upstream tree: the defconfig sets all three
+symbols, but each package's `depends on` list names only the older boards,
+so Kconfig silently dropped them (verified against the ascentvrx_defconfig
+control run, where all three land). Requires kconfig-ascent-f401.patch
+first (BR2_FPVOS_BOARD_ASCENT_F401) and fpvos-update-config.patch
+(BR2_PACKAGE_FPVOS_UPDATE_ASCENT_F401).
+
+- kestrel-native: the `ascent` runtime covers any non-P1 AR9311 board
+  (see kestrel-runtime-f401.md); the board list is only a gate.
+- ar9311-ge2d: the F401 DTS has the same GE2D/display resource split as
+  the VRX (codec-memory@30000000, &ge2d node), which is what this
+  package's help text requires.
+- fpvos-recovery: the F401 updater backend is the same fork as ascent-vrx;
+  recovery itself is still gated on the live GPT (see ../WRITE-PLAN.md E1).
+
+diff --git a/br-external/package/ar9311-ge2d/Config.in b/br-external/package/ar9311-ge2d/Config.in
+index a3baaaf..047b2e1 100644
+--- a/br-external/package/ar9311-ge2d/Config.in
++++ b/br-external/package/ar9311-ge2d/Config.in
+@@ -1,6 +1,6 @@
+ config BR2_PACKAGE_AR9311_GE2D
+ 	bool "AR9311 DMA-BUF video/HUD compositor"
+-	depends on BR2_FPVOS_BOARD_ASCENT_VRX
++	depends on BR2_FPVOS_BOARD_ASCENT_VRX || BR2_FPVOS_BOARD_ASCENT_F401
+ 	depends on BR2_LINUX_KERNEL
+ 	help
+ 	  Native GE2D memory-to-memory composition for offline HUD video
+diff --git a/br-external/package/fpvos-recovery/Config.in b/br-external/package/fpvos-recovery/Config.in
+index f9f667b..e38ded8 100644
+--- a/br-external/package/fpvos-recovery/Config.in
++++ b/br-external/package/fpvos-recovery/Config.in
+@@ -1,7 +1,7 @@
+ config BR2_PACKAGE_FPVOS_RECOVERY
+ 	bool "fpvOS built-in NAND recovery environment"
+ 	depends on BR2_aarch64 && BR2_STATIC_LIBS
+-	depends on BR2_PACKAGE_FPVOS_UPDATE_ASCENT_VRX || BR2_PACKAGE_FPVOS_UPDATE_P1_AIR || BR2_PACKAGE_FPVOS_UPDATE_P1_GOGGLE || BR2_PACKAGE_FPVOS_UPDATE_P1_GND || BR2_PACKAGE_FPVOS_UPDATE_SKYZONE_STEADYDIGITAL
++	depends on BR2_PACKAGE_FPVOS_UPDATE_ASCENT_VRX || BR2_PACKAGE_FPVOS_UPDATE_ASCENT_F401 || BR2_PACKAGE_FPVOS_UPDATE_P1_AIR || BR2_PACKAGE_FPVOS_UPDATE_P1_GOGGLE || BR2_PACKAGE_FPVOS_UPDATE_P1_GND || BR2_PACKAGE_FPVOS_UPDATE_SKYZONE_STEADYDIGITAL
+ 	select BR2_PACKAGE_DROPBEAR
+ 	help
+ 	  Build a small independent initramfs into the NAND kernel. It loads
+diff --git a/br-external/package/kestrel-native/Config.in b/br-external/package/kestrel-native/Config.in
+index cdc4e58..e3a103c 100644
+--- a/br-external/package/kestrel-native/Config.in
++++ b/br-external/package/kestrel-native/Config.in
+@@ -1,6 +1,6 @@
+ config BR2_PACKAGE_KESTREL_NATIVE
+ 	bool "Kestrel native AR9311 boot runtime"
+-	depends on BR2_FPVOS_BOARD_ASCENT_VRX || BR2_FPVOS_BOARD_P1_GOGGLE || BR2_FPVOS_BOARD_P1_GND || BR2_FPVOS_BOARD_SKYZONE_STEADYDIGITAL
++	depends on BR2_FPVOS_BOARD_ASCENT_VRX || BR2_FPVOS_BOARD_ASCENT_F401 || BR2_FPVOS_BOARD_P1_GOGGLE || BR2_FPVOS_BOARD_P1_GND || BR2_FPVOS_BOARD_SKYZONE_STEADYDIGITAL
+ 	help
+ 	  Install a static, read-only Kestrel runtime and boot
+ 	  supervisor.

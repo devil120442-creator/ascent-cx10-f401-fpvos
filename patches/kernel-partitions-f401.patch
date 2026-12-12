@@ -1,0 +1,43 @@
+From: CX10 board-401 port (draft, host-side)
+Subject: [PATCH] ascent-f401: bank-aware MTD partition parser in kernel
+
+Root cause (real-device diag 2026-12-12): the CX10 recovery kernel had
+no partition devices at all (only mtd0 "spi0.0", whole flash), so the
+updater backend could not open "boot-protected" and refused with a
+misleading GPT error. The GPT itself was valid (GPT0 generation 1,
+active bank userapp0; GPT1 erased). ascentf401_defconfig listed only
+board/common/ar9311/linux-patches in BR2_LINUX_KERNEL_PATCH, missing
+board/ascent-vrx/linux-patches/0009-mtd-ar9311-bank-aware-partitions.patch
+(the fpvos,ar9311-partitions parser the F401 DTS already declares),
+and external.mk installed the layout headers only for ASCENT_VRX.
+
+Fix: ascentf401_defconfig adds board/ascent-vrx/linux-patches to
+BR2_LINUX_KERNEL_PATCH (that directory contains only 0009; referencing
+it avoids a diverging copy under board/ascent-f401/), and external.mk
+installs the ascent-f401 layout/bytes/gpt headers for F401 exactly as
+it does for VRX. The defconfig itself is a new file in this port
+(board-401/ascentf401_defconfig), so only the external.mk hunk is a
+patch against upstream.
+
+---
+--- a/br-external/external.mk
++++ b/br-external/external.mk
+@@ -37,6 +37,18 @@
+ LINUX_PRE_BUILD_HOOKS += ASCENT_VRX_LAYOUT_KERNEL_HEADER
+ endif
+ 
++# CX10 (board 401) uses the same bank-aware partition parser (ascent-vrx
++# linux-patches/0009, referenced from ascentf401_defconfig) and the same
++# GPT layout; install its own backend layout header for the kernel parser.
++ifeq ($(BR2_FPVOS_BOARD_ASCENT_F401),y)
++define ASCENT_F401_LAYOUT_KERNEL_HEADER
++	$(INSTALL) -m 0644 $(BR2_EXTERNAL_FPVOS_PATH)/package/fpvos-update/backends/ascent-f401/layout.h $(LINUX_DIR)/drivers/mtd/parsers/fpvos_ar9311_layout.h
++	$(INSTALL) -m 0644 $(BR2_EXTERNAL_FPVOS_PATH)/package/fpvos-update/src/fpvos-bytes.h $(LINUX_DIR)/drivers/mtd/parsers/fpvos-bytes.h
++	$(INSTALL) -m 0644 $(BR2_EXTERNAL_FPVOS_PATH)/package/fpvos-update/src/ar9311-gpt.h $(LINUX_DIR)/drivers/mtd/parsers/ar9311-gpt.h
++endef
++LINUX_PRE_BUILD_HOOKS += ASCENT_F401_LAYOUT_KERNEL_HEADER
++endif
++
+ # The NAND kernel contains an independent recovery root, not the final rootfs
+ # (which includes match-built kernel modules and is packaged afterwards).
+ ifeq ($(BR2_PACKAGE_FPVOS_RECOVERY),y)

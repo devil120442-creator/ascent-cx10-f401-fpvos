@@ -1,0 +1,208 @@
+/* SUPERSEDED 2026-12-12: BT.1120 correction landed in the real DTS
+ * (board-401/dts/ascent-f401.dts): &vo direct to panel, &dsi
+ * disabled, GM8827C candidate node at i2c4/0x39 with ID-gated
+ * driver, PDWN GPIO20 primary. This draft is kept as history only;
+ * do not use its DSI port@1 wiring. */
+/* DTS bridge-node DRAFT for CX10 / F401 (GM8827C) -- TEXT DRAFT, NOT A .dts.
+ *
+ * Status: DRAFT, host-only, NOT verified on hardware. Do NOT include this
+ * file in any DTS until D1 (I2C bus/address) and D2 (PDWN GPIO) are settled
+ * by hardware measurement. It is a wiring sketch showing WHERE the bridge
+ * node goes and HOW the ports connect, with the unknowns left as explicit
+ * TODOs instead of invented values.
+ *
+ * References: board-401/dts/ascent-f401.dts (&vo / &dsi already carry
+ * artosyn,display-profile = "ascent-f401-1080p"; &dsi port@1 is
+ * intentionally empty), board-401/display.md (LCD power sequence, i2c4
+ * 0x3e bias IC), board-401/gm8827c-init.json (bridge init sequence).
+ * Deliberately NOT copied: VRX's lontium,lt9611 bridge@3b node (HDMI,
+ * different chip, different bus) and P1's qiyang,qy45043a0 panel@0 node
+ * (different panel, DSI-direct, no bridge).
+ */
+
+/* =====================================================================
+ * TODO(D1): WHERE does the bridge node go?
+ *
+ * The GM8827C is an I2C client. Its node must sit under the correct I2C
+ * bus node with reg = <the measured 7-bit slave address>. Both are
+ * UNKNOWN: the stock HAL resolves them from the device name
+ * "cam_ser.camhw.i2c", and the open config's first word (1) only hints
+ * at /dev/i2c-1, unproven.
+ *
+ * How to settle D1 (hardware, stock system):
+ *   1. On the stock system, run the built-in I2C probe tool
+ *      (bin/camera: camera -r [i2c_index] [slave_addr_7bit] [addr] ...)
+ *      or i2cdetect across buses, reading register 0x0000 and looking
+ *      for the 0x4401 detect value.
+ *   2. The bus/address that returns 0x4401 is the node location.
+ *   3. Only then replace the placeholder below.
+ *
+ * Sketch (DO NOT fill in the ??? -- there is no guessed value):
+ *
+ *   &i2c? {  // TODO(D1): replace ? with the measured bus number
+ *       gm8827c: bridge@?? {  // TODO(D1): replace ?? with the measured address
+ *           compatible = "TODO,gm8827c";  // TODO(D1): placeholder -- see gm8827c.c.
+ *           reg = <0x??>;                 // TODO(D1): measured 7-bit address.
+ *           // PDWN: see TODO(D2) below; do NOT add pdwn-gpios yet.
+ *           // No vdd/vcc supplies are known from stock; do not invent
+ *           // regulator phandles. The bridge is powered by the LCD
+ *           // rails (see power sequencing below).
+ *           ports {
+ *               #address-cells = <1>;
+ *               #size-cells = <0>;
+ *               port@0 {
+ *                   reg = <0>;
+ *                   gm8827c_in: endpoint {
+ *                       remote-endpoint = <&dsi_out>;
+ *                   };
+ *               };
+ *               port@1 {
+ *                   reg = <1>;
+ *                   // TODO: output endpoint. The sink is the internal
+ *                   // 1080p LCD, which has NO kernel panel driver and
+ *                   // NO DSI command sequence. Whether port@1 points
+ *                   // at a display-connector node or a future panel
+ *                   // node is UNDECIDED (see "Downstream" below).
+ *                   // Do not point it at a copied VRX/P1 node.
+ *                   gm8827c_out: endpoint {
+ *                       // remote-endpoint = <&...>;  // TODO: undecided
+ *                   };
+ *               };
+ *           };
+ *       };
+ *   };
+ *
+ * NOTE on the bus label: the shared ar9311.dtsi defines i2c0/i2c1/i2c3;
+ * i2c4 is defined in the board DTS. If D1 lands on i2c1, note that i2c1
+ * ALREADY carries the front-panel keys ADC at 0x54 (keys.md) -- the
+ * bridge node would be a second child on the same bus, which is fine,
+ * but do not move or renumber the keys node.
+ * =====================================================================
+ */
+
+/* =====================================================================
+ * TODO(D2): PDWN GPIO (GPIO20 vs GPIO68).
+ *
+ * Stock run.sh (normal boot) drives GPIOA_20 as GM8827C_PDWN; the
+ * clean-mode script drives GPIOC_23 (GPIO68). The board DTS currently
+ * hogs GPIO68 output-high and leaves GPIO20 alone. Until D2 measures
+ * which line actually releases PDWN (probe which line rises at normal
+ * boot, or continuity to the GM8827C PDWN pin):
+ *
+ *   - Do NOT add pdwn-gpios to the bridge node.
+ *   - Do NOT change the GPIO68 hog, and do NOT hog GPIO20.
+ *   - The driver (gm8827c.c) acquires pdwn-gpios as OPTIONAL with
+ *     GPIOD_ASIS and never drives it.
+ *
+ * Once D2 is settled, exactly one of these happens:
+ *   (a) The driver takes pdwn-gpios and drives the release in
+ *       atomic_enable (or probe), and the hog is REMOVED from the
+ *       board DTS (a pin must have one owner, not two).
+ *   (b) The hog stays as the release mechanism and the driver keeps
+ *       ignoring PDWN (only if measurement shows the hog alone is
+ *       sufficient -- unlikely to be the clean design).
+ * Do not do both at once.
+ * =====================================================================
+ */
+
+/* =====================================================================
+ * &dsi port@1: connecting the DSI output to the bridge input.
+ *
+ * In board-401/dts/ascent-f401.dts, &dsi currently reads:
+ *
+ *   port@1 {
+ *       reg = <1>;
+ *       // TODO: panel/bridge endpoint (GM8827C).
+ *   };
+ *
+ * Once D1 is settled, it becomes:
+ *
+ *   port@1 {
+ *       reg = <1>;
+ *       dsi_out: endpoint {
+ *           remote-endpoint = <&gm8827c_in>;
+ *       };
+ *   };
+ *
+ * Nothing else in &dsi changes: lanes = 4, format RGB888, profile
+ * "ascent-f401-1080p" (added by ar-display-f401.patch). The DSI
+ * mode flags in the driver (VIDEO + HSE, sync-event) are unverified;
+ * see gm8827c.c.
+ * =====================================================================
+ */
+
+/* =====================================================================
+ * Downstream of the bridge: panel vs display-connector (UNDECIDED).
+ *
+ * The LCD has no DSI command sequence and no kernel panel driver, so
+ * there is no panel node to point the bridge output at today. Two
+ * shapes are on the table; neither is chosen yet:
+ *
+ *   (a) display-connector node (like VRX's hdmi_in, but for an
+ *       internal LVDS LCD, not HDMI): the bridge is the last element
+ *       and the connector is fixed. Needs the bridge driver to
+ *       create/attach the connector (drm_bridge_connector or the
+ *       bridge's own .attach); gm8827c.c currently returns 0 from
+ *       attach() with this marked TODO.
+ *   (b) A minimal panel node + panel driver (like P1's panel driver,
+ *       but WITHOUT copying its QY45043A0 init table -- the CX10 LCD
+ *       needs no DCS init at all; the "panel" would only carry the
+ *       1920x1080@60 mode and the power sequencing).
+ *
+ * Do not pick one by analogy to VRX or P1: the decision depends on
+ * whether the VO/DSI driver expects a downstream panel (drm_panel) or
+ * a bridge-terminated connector, which is a code-reading question
+ * about artosyn_vo/artosyn_dsi, not a DTS question. Decide it when
+ * the bridge driver is next touched, after D1/D2.
+ * =====================================================================
+ */
+
+/* =====================================================================
+ * LCD power sequencing: who runs it? (RECOMMENDATION, unchanged from
+ * display-profile-f401.md.)
+ *
+ * Sequence (stock run.sh, normal boot -- authoritative):
+ *   0. i2c4 bias IC 0x3e, regs 0x00/0x01 = 0x14 (VPOS 6.0 V, VNEG -6.0 V)
+ *   1. VCC_EN GPIO19 = 1, sleep 0.1 s
+ *   2. VS_EN  GPIO17 = 1, sleep 0.1 s
+ *   3. RST    GPIO109 = 1, sleep 0.1 s
+ *   4. STBYB  GPIO107 = 1, sleep 0.3 s
+ *   5. PWM5 backlight (pwm-backlight node, userspace-driven)
+ *   6. GM8827C PDWN release (TODO(D2))
+ *   (UPDN GPIO105 / SHLR GPIO106 stay 0; ROM GPIO108 stays 1.)
+ *
+ * PREFERRED (first choice): the bridge/panel driver runs the sequence
+ * in enable() -- GPIOs + i2c4 bias write inside the driver, single
+ * bring-up path, ordered with the bridge I2C init table (bridge init
+ * runs after the panel is powered; the exact interleaving -- GPIO
+ * sequence first, then bridge init, or vice versa -- is a hardware
+ * question: stock runs GPIO first, then the bridge init in userspace).
+ *
+ * FALLBACK: keep the userspace init script reproducing run.sh order
+ * (stock did it in userspace). Advantage: no driver change needed to
+ * attempt first light. Disadvantage: bring-up split across two places.
+ *
+ * IN EITHER CASE: the gpio-hog nodes in the board DTS only set the
+ * INITIAL state (all 0, ROM 1). A hog must NEVER be used to "do" the
+ * sequence -- hogs have no sleeps and no ordering. If the driver
+ * takes over a GPIO, its hog is removed (one owner per pin).
+ *
+ * The i2c4 bias IC keeps NO kernel child node (stock DTB has none;
+ * it is a userspace i2cset today). If the driver takes the sequence,
+ * it should do the 0x3e write via the i2c4 adapter, not via a DT node.
+ * =====================================================================
+ */
+
+/* =====================================================================
+ * Still missing before this file can become real DTS:
+ *   - D1: I2C bus number + 7-bit slave address (hardware probe).
+ *   - D1: real compatible string + DT bindings document (gm8827c.yaml).
+ *   - D2: PDWN GPIO number + active level (hardware measurement).
+ *   - Downstream binding decision (panel vs display-connector).
+ *   - Power-sequence owner decision (driver vs userspace script).
+ *   - linux.fragment: CONFIG_DRM_GM8827C=y (proposed name; only
+ *     after the driver exists -- see gm8827c.c header).
+ *   - Hardware verification: modetest 60.00 Hz stable, scan direction,
+ *     backlight cold-start behaviour, 3x cold-boot init readback.
+ * =====================================================================
+ */

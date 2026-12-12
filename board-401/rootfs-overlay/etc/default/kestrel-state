@@ -1,0 +1,7 @@
+# CX10: fpv_data exists in the stock NAND inventory and the CX10 layout
+# matches the VRX offsets, but STATE_SIZE is carried over unverified;
+# confirm against the real GPT (WRITE-PLAN E1) before trusting it.
+# Existing NAND partition and UBI volume; never create or format them.
+STATE_PARTITION=fpv_data
+STATE_SIZE=23068672
+STATE_VOLUMES="fpv_data"

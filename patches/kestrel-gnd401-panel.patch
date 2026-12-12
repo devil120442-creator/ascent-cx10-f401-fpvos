@@ -1,0 +1,222 @@
+From: CX10 fpvOS port (host-side draft)
+Date: 2026-12-11
+Subject: [DRAFT] kestrel-gnd: front-panel block for Caddx Ascent Goggles CX10 (Gnd401)
+
+DRAFT -- host-side only, NOT verified on hardware, DO NOT APPLY DIRECTLY.
+Applies to gehee/kestrel-gnd at KESTREL_PIN ac54934bac5ea3672abe26937befccba747a8ee1
+(the pin in fpvOS commit 61f4aaa). Verified with `git apply --check` on a
+throwaway checkout at that pin, and the two touched files pass a host
+g++ -fsyntax-only check (see keys-input-f401.md); never compiled against the
+real kestrel-gnd build, never run on hardware.
+
+Why a new block instead of parameters
+--------------------------------------
+The Gnd485 reader is not parameterizable: bus, address, key table and LINK
+GPIO are compile-time constants in a per-board namespace
+(bsp/ascent_panel.hpp, `namespace gnd485`), and the board is chosen at
+runtime from the device-tree compatible string
+(platform/ascent_panel.cpp, `board_is()`). The CX10 needs its own block,
+following the exact same pattern the SteadyDigital block already uses.
+
+Board facts (all from stock 18.21.17 evidence, board-401/keys.json):
+- ADC is on /dev/i2c-1 (not the VRX's /dev/i2c-3), same 0x54 address and
+  register 0, same read (I2C_RDWR, write reg 0, read 2 bytes BE) and same
+  conversion ((word >> 4) & 0xff) * 3300 / 256 with a +-89 mV window.
+- 8-entry table: Rec 400, Back(esc) 600, Up 800, Left 1000, Right 1200,
+  Ok 1400, Down 1600, Link(match) 1800 mV. Do NOT use the VRX table: its
+  1800 mV entry is Back and it has no 600 mV entry.
+- The 1800 mV key is MATCH (pairing): it maps to Key::Link, never to a
+  normal key. The PanelDebouncer already turns a Link hold >= 8000 ms
+  into Upgrade and a tap into Link, which matches the stock behaviour
+  (tap = pair, 8 s hold = upgrade request).
+- There is NO GPIO match key on CX10 (GPIO2 is VRX-only); no LINK GPIO
+  is opened for this board.
+- Beeper is the same as VRX: PWM controller 0x0100000 ("1000000.pwm"),
+  channel 0, 1 kHz (stock run.sh: pwmchip0 pwm0).
+
+What this patch changes
+-----------------------
+1. bsp/ascent_panel.hpp: new `namespace gnd401` block (compatible
+   "caddx,ascent-f401", /dev/i2c-1, 0x54, 8-entry levels, decode()).
+2. platform/ascent_panel.cpp: Pwm::start takes controller/channel/
+   period/duty as parameters (was hardcoded to gnd485); Impl stores the
+   selected board's decode() function; new open_gnd401() (ADC + beeper,
+   no LINK GPIO); constructor dispatches on "caddx,ascent-f401".
+
+Runtime note (B2): this block lives in kestrel-gnd, which is baked into
+the `ascent` kestrel-native runtime squashfs. CX10 needs NO new
+runtime.hash line (KESTREL_NATIVE_BOARD maps any non-P1 board to
+`ascent`), but the `ascent` runtime must be REBUILT and re-pinned in
+runtime.hash once this block lands in kestrel-gnd, because the current
+pin ac54934b predates it. Until then, use KESTREL_NATIVE_IMAGE with a
+development runtime (see kestrel-runtime-f401.md).
+
+diff --git a/bsp/ascent_panel.hpp b/bsp/ascent_panel.hpp
+index 6d2fb79..06c9d42 100644
+--- a/bsp/ascent_panel.hpp
++++ b/bsp/ascent_panel.hpp
+@@ -48,6 +48,46 @@ inline Key decode(uint16_t word) {
+ }
+ } // namespace gnd485
+ 
++// Caddx Ascent Goggles CX10 (Gnd401): eight keys on one ADC ladder on
++// I2C-1 (not the VRX's I2C-3), same 0x54 address and register 0. The
++// 1800 mV key is MATCH (pairing): it is Link, never a normal key. ESC is
++// 600 mV and maps to Back. There is no GPIO match key on this board
++// (GPIO2 is VRX-only), so no LINK GPIO is opened.
++namespace gnd401 {
++constexpr const char *compatible = "caddx,ascent-f401";
++constexpr const char *adc_device = "/dev/i2c-1";
++constexpr uint16_t adc_address = 0x54;
++constexpr uint8_t adc_register = 0;
++constexpr const char *pwm_controller = "1000000.pwm";
++constexpr unsigned pwm_channel = 0;
++constexpr unsigned period_ns = 1000000, duty_ns = 200000;
++struct Level {
++    Key key;
++    int mv;
++};
++// Stock CX10 table (ar_ldy_gnd .rodata, ±89 mV window). Do not use the
++// VRX table: its 1800 mV entry is Back and it has no 600 mV entry.
++constexpr Level levels[] = {{Key::Rec, 400},  {Key::Back, 600}, {Key::Up, 800},   {Key::Left, 1000},
++                            {Key::Right, 1200}, {Key::Ok, 1400},  {Key::Down, 1600}, {Key::Link, 1800}};
++constexpr bool reports(Key key) {
++    for (const auto &level : levels)
++        if (level.key == key)
++            return true;
++    return false;
++}
++// The pairing key is Link (tap = pair, 8 s hold = upgrade, handled by
++// the debouncer); there is no tap/hold OkBack key on this board.
++static_assert(reports(Key::Link) && reports(Key::Back) && !reports(Key::OkBack),
++              "the Gnd401 pairs on Link and escapes on Back, no tap/hold key");
++inline Key decode(uint16_t word) {
++    const int mv = ((word >> 4) & 255) * 3300 / 256;
++    for (const auto &level : levels)
++        if (mv >= level.mv - 89 && mv <= level.mv + 89)
++            return level.key;
++    return Key::None;
++}
++} // namespace gnd401
++
+ // Skyzone SteadyDigital: seven GPIO keys as one polled evdev device (fpvOS DT
+ // label). PAIR is this board's LINK. No beeper. The d-pad centre is hard to
+ // press without tilting the pad, so it is REC (occasional, and a hard press
+diff --git a/platform/ascent_panel.cpp b/platform/ascent_panel.cpp
+index d146853..ab4e91b 100644
+--- a/platform/ascent_panel.cpp
++++ b/platform/ascent_panel.cpp
+@@ -87,11 +87,12 @@ PanelKey steadydigital_key(int fd, bool &ok) {
+ }
+ struct Pwm {
+     std::string chip, channel;
++    unsigned channel_no = 0;
+     bool owned = false;
+     ~Pwm() {
+         if (owned) {
+             off();
+-            if (!write_value(chip + "/unexport", board::gnd485::pwm_channel))
++            if (!write_value(chip + "/unexport", channel_no))
+                 fprintf(stderr, "panel: PWM unexport failed\n");
+         }
+     }
+@@ -103,14 +104,16 @@ struct Pwm {
+     }
+     // reclaim: this process holds the panel's lock (the ADC's flock), which no
+     // other kestrel-gnd can, so a channel found exported is a dead run's.
+-    bool start(bool reclaim) {
++    bool start(const char *controller, unsigned channel_no_in, unsigned period_ns_in,
++               unsigned duty_ns_in, bool reclaim) {
+         std::error_code ec;
+         for (const auto &entry : std::filesystem::directory_iterator("/sys/class/pwm", ec)) {
+             auto device = std::filesystem::canonical(entry.path() / "device", ec);
+-            if (ec || device.filename() != board::gnd485::pwm_controller)
++            if (ec || device.filename() != controller)
+                 continue;
+             chip = entry.path();
+-            channel = chip + "/pwm" + std::to_string(board::gnd485::pwm_channel);
++            channel_no = channel_no_in;
++            channel = chip + "/pwm" + std::to_string(channel_no);
+             // An existing export belongs to someone else; never take it over -
+             // unless it is an earlier kestrel-gnd's: a crash or a SIGKILL
+             // leaves the channel exported with nobody to unexport it, and the
+@@ -122,8 +125,8 @@ struct Pwm {
+                 return false;
+             owned = true;
+             return off() && write_value(channel + "/duty_cycle", 0) &&
+-                   write_value(channel + "/period", board::gnd485::period_ns) &&
+-                   write_value(channel + "/duty_cycle", board::gnd485::duty_ns);
++                   write_value(channel + "/period", period_ns_in) &&
++                   write_value(channel + "/duty_cycle", duty_ns_in);
+         }
+         return false;
+     }
+@@ -133,6 +136,7 @@ struct Pwm {
+ struct AscentPanel::Impl {
+     Fd adc, gpio, keys;
+     Pwm pwm;
++    board::Key (*decode)(uint16_t) = nullptr;
+     bool pwm_ready = false;
+     std::mutex mutex;
+     std::condition_variable wake;
+@@ -149,10 +153,12 @@ struct AscentPanel::Impl {
+                 keys.value = -1;
+             }
+             printf("panel: SteadyDigital keys=%s\n", keys.value >= 0 ? "ready" : "unavailable");
+-        } else if (!board_is(board::gnd485::compatible)) {
+-            printf("panel: no front panel known for this board\n");
+-        } else {
++        } else if (board_is(board::gnd485::compatible)) {
+             open_gnd485();
++        } else if (board_is(board::gnd401::compatible)) {
++            open_gnd401();
++        } else {
++            printf("panel: no front panel known for this board\n");
+         }
+         try {
+             inputs = std::thread([this] { poll(); });
+@@ -164,6 +170,7 @@ struct AscentPanel::Impl {
+         }
+     }
+     void open_gnd485() {
++        decode = board::gnd485::decode;
+         adc.value = open(board::gnd485::adc_device, O_RDWR | O_CLOEXEC);
+         // Prevent another Kestrel instance consuming the same ADC presses.
+         if (adc.value >= 0 && flock(adc.value, LOCK_EX | LOCK_NB) != 0) {
+@@ -185,10 +192,26 @@ struct AscentPanel::Impl {
+                 gpio.value = request.fd;
+             break;
+         }
+-        pwm_ready = pwm.start(adc.value >= 0);
++        pwm_ready = pwm.start(board::gnd485::pwm_controller, board::gnd485::pwm_channel,
++                              board::gnd485::period_ns, board::gnd485::duty_ns, adc.value >= 0);
+         printf("panel: ADC=%s LINK=%s beeper=%s\n", adc.value >= 0 ? "ready" : "unavailable",
+                gpio.value >= 0 ? "ready" : "unavailable", pwm_ready ? "ready" : "unavailable");
+     }
++    void open_gnd401() {
++        decode = board::gnd401::decode;
++        adc.value = open(board::gnd401::adc_device, O_RDWR | O_CLOEXEC);
++        // Prevent another Kestrel instance consuming the same ADC presses.
++        if (adc.value >= 0 && flock(adc.value, LOCK_EX | LOCK_NB) != 0) {
++            close(adc.value);
++            adc.value = -1;
++        }
++        // No LINK GPIO on this board: the ADC ladder's 1800 mV key is the
++        // pairing key (Key::Link), and GPIO2 is VRX-only.
++        pwm_ready = pwm.start(board::gnd401::pwm_controller, board::gnd401::pwm_channel,
++                              board::gnd401::period_ns, board::gnd401::duty_ns, adc.value >= 0);
++        printf("panel: ADC=%s LINK=n/a beeper=%s\n", adc.value >= 0 ? "ready" : "unavailable",
++               pwm_ready ? "ready" : "unavailable");
++    }
+     ~Impl() { finish(); }
+     void finish() {
+         {
+@@ -218,7 +241,7 @@ struct AscentPanel::Impl {
+                 i2c_rdwr_ioctl_data transfer{messages, 2};
+                 const bool ok = ioctl(adc.value, I2C_RDWR, &transfer) == 2;
+                 report(ok, adc_failed, "ADC");
+-                push(adc_keys.sample(board::gnd485::decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
++                push(adc_keys.sample(decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
+             }
+             if (keys.value >= 0) {
+                 bool ok = false;

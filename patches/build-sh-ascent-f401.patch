@@ -1,0 +1,61 @@
+# DRAFT — host-side only, NOT verified on hardware, DO NOT APPLY DIRECTLY.
+# 草稿、主機端、待實機 GPT 驗證、不可直接套用。
+# Upstream reference: fpvOS commit 61f4aaa (~/workspace/fpvOS-upstream, read-only).
+# No U-Boot password bypass, no brute force, no USB RAM/download-mode entry.
+# Do not claim this is flashable or verified until live GPT reads and the
+# three hardware conflicts are settled (see backends/ascent-f401/README.md).
+# 
+# Applies to build.sh at upstream commit 61f4aaa.
+# GAP (in the patch itself): need_native_runtime is called with "ascent"
+# because br-external/package/kestrel-native/runtime.hash has no ascent-f401
+# line yet; confirm or pin a runtime before running `all`.
+--- a/build.sh
++++ b/build.sh
+@@ -8,6 +8,7 @@
+ #   ./build.sh image        # just assemble the SD image (rootfs already built)
+ #   ./build.sh air [config|kernel]   # the Ascent Lite and Lite+ air units, into ./output/ascent-lite
+ #   ./build.sh ascent-vrx [config|kernel|all] # Ascent VRX, into ./output/ascent-vrx
++#   ./build.sh ascent-f401 [config|kernel|all] # Ascent Goggles CX10, into ./output/ascent-f401
+ #   ./build.sh p1-goggle [config|kernel|all] # P1 goggles RAM bring-up
+ #   ./build.sh p1-gnd [config|kernel|all|recovery]  # BETAFPV P1 goggles, goggles Pro + VRX, one image (.fwu each, experimental); recovery = slim HID-upload kernel
+ #   ./build.sh skyzone-steadydigital-flash [config|kernel|all|recovery] # Skyzone SteadyDigital flashable NAND image (.fwu); recovery = slim HID-upload kernel
+@@ -74,6 +75,7 @@
+ ASCENT_VRX_PRO_OUT="$ROOT/output/ascent-vrx-pro"
+ AIR_OUT="$ROOT/output/ascent-lite"
+ ASCENT_VRX_OUT="$ROOT/output/ascent-vrx"
++ASCENT_F401_OUT="$ROOT/output/ascent-f401"
+ P1_GOGGLE_OUT="$ROOT/output/p1-goggle"
+ P1_GND_OUT="$ROOT/output/p1-gnd"
+ STEADYDIGITAL_FLASH_OUT="$ROOT/output/skyzone-steadydigital-flash"
+@@ -163,6 +165,24 @@
+               make -C "$BR" BR2_EXTERNAL="$EXT" O="$ASCENT_VRX_OUT" ascentvrx_defconfig
+               make -C "$ASCENT_VRX_OUT" ;;
+       *) echo "usage: $0 ascent-vrx [config|kernel|all]" >&2; exit 1 ;;
++    esac ;;
++  ascent-f401)
++    # Kernel, board DTB and initramfs for RAM boot through the existing U-Boot.
++    # DRAFT: defconfig ascentf401_defconfig exists only as board-401/ascentf401_defconfig;
++    # it needs BR2_FPVOS_BOARD_ASCENT_F401, Open8030 profiles/ascent-f401.c and the
++    # FPVOS_UPDATE_ASCENT_F401 backend before it can configure. need_native_runtime
++    # is called with "ascent" (as for ascent-vrx) because runtime.hash has NO
++    # ascent-f401 entry yet (only "ascent" and "p1goggle") — that is a separate gap:
++    # either pin an ascent-f401 runtime or confirm the "ascent" runtime is valid
++    # for the CX10 before running ./build.sh ascent-f401 all.
++    case "${2:-all}" in
++      config) make -C "$BR" BR2_EXTERNAL="$EXT" O="$ASCENT_F401_OUT" ascentf401_defconfig ;;
++      kernel) make -C "$BR" BR2_EXTERNAL="$EXT" O="$ASCENT_F401_OUT" ascentf401_defconfig
++              make -C "$ASCENT_F401_OUT" linux-reconfigure ;;
++      all)    need_native_runtime ascent
++              make -C "$BR" BR2_EXTERNAL="$EXT" O="$ASCENT_F401_OUT" ascentf401_defconfig
++              make -C "$ASCENT_F401_OUT" ;;
++      *) echo "usage: $0 ascent-f401 [config|kernel|all]" >&2; exit 1 ;;
+     esac ;;
+   air)
+     case "${2:-all}" in
+@@ -191,5 +211,5 @@
+     make -C "$BR" BR2_EXTERNAL="$EXT" O="$ASCENT_VRX_PRO_OUT"
+     make -C "$ASCENT_VRX_PRO_OUT" fpvos-bootchain-rebuild
+     "$ROOT/boot/mk-sd-image.sh" ;;
+-  *) echo "usage: $0 {[ascent-vrx-pro] {all|config|kestrel|image}|air [config|kernel|all]|ascent-vrx [config|kernel|all]|p1-goggle [config|kernel|all]|p1-gnd [config|kernel|all|recovery]|p1-air [config|all]|p1-air-source [config|all|recovery]|p1-aio [config|kernel|all]}" >&2; exit 1 ;;
++  *) echo "usage: $0 {[ascent-vrx-pro] {all|config|kestrel|image}|air [config|kernel|all]|ascent-vrx [config|kernel|all]|ascent-f401 [config|kernel|all]|p1-goggle [config|kernel|all]|p1-gnd [config|kernel|all|recovery]|p1-air [config|all]|p1-air-source [config|all|recovery]|p1-aio [config|kernel|all]}" >&2; exit 1 ;;
+ esac

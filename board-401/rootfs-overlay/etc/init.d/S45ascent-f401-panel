@@ -1,0 +1,384 @@
+#!/bin/sh
+# CX10 / F401 LCD power sequencing, replaying stock 18.21.17 run.sh
+# (normal boot, authoritative): bias IC i2c4 0x3e regs 0x00/0x01 =
+# 0x14 (VPOS 6.0V / VNEG -6.0V), VCC_EN(19) -> VS_EN(17) -> RST(109)
+# -> STBYB(107) with 0.1/0.1/0.1/0.3 s sleeps, PWM5 backlight, then
+# GM8827C_PDWN release. r24: straps UPDN(105)/SHLR(106)/ROM(108)
+# are NOT hogged; S45 drives them before the sequence from persist
+# flags /persist/fpvos/strap105|106|108 (0/1, default stock
+# 0/0/1) for the JEIDA/VESA LVDS mapping experiment -- posterized
+# yellow/purple colours with correct geometry match LVDS MSB
+# displacement, and one strap may be the format select. Flip one
+# at a time with cx10-strap.exe (writes flag, syncs, reboots).
+# The sequenced pins are deliberately
+# NOT hogged (r14: a hog claims the line, sysfs export fails EBUSY,
+# and the panel stayed unpowered -- the black-screen root cause).
+#
+# Called from inittab after S46kestrel-state (so /persist is mounted)
+# and before S60kestrel-gnd modesets. Every step is best-effort and
+# logged to /tmp/cx10-panel.log (read by cx10-display-diag) so a
+# black screen can be diagnosed from the log alone; boot never
+# blocks on display failures.
+#
+# PDWN pin (D2): r19 default GPIO20, driven straight to 1 after
+# backlight, never pulled low. Evidence: stock run.sh exports
+# GPIO20 after the LCD sequence and sets 1 (never low); the
+# parallel fork (author's CX10 confirmed normal display
+# 2026-12-12) also ends with GPIO20=1 and has NO GM8827C I2C
+# init. Our posterized boots (r14/r17/r18) never drove GPIO20
+# (r17/r18 drove GPIO68, readback stayed 0); r15/r16 pulled
+# GPIO20 low ~1 s first and got backlight/no picture. So the
+# single colour-relevant delta vs stock+fork is GPIO20 release.
+# GPIO68 experiment remains selectable via cmdline cx10_pdwn=68
+# or /persist/fpvos/pdwn-gpio=68 (never both).
+#
+# r20: bridge@39 DTS node removed and S45 reprobe dropped, so
+# nothing touches i2c4/0x39 (fork+stock shape). Single display
+# variable vs r19; radio (GPIO35 vqmmc, working) untouched.
+#
+# r21: S45 start sequence changed to the fork shape exactly
+# (author's CX10 confirmed normal display): RST/STBYB/VS_EN/
+# VCC_EN/PDWN all pulled low first, NO initial 0.2 s sleep,
+# VCC_EN=1 +0.1, VS_EN=1 +0.1, bias 0x3e configured AFTER
+# VS_EN (bias IC powered), RST=1 +0.1, STBYB=1 +0.3,
+# backlight, PDWN=1. Deltas vs r15/r16 (PDWN low ~1 s ->
+# backlight/no picture): r15 configured bias while rails were
+# low (bias ERR, IC unpowered); r16 configured bias BEFORE
+# rails low and kept the extra 0.2 s initial sleep, so PDWN
+# stayed low ~0.8 s and bias was set pre-sequence. Fork shape
+# sets bias mid-sequence with rails up and PDWN low ~0.6 s.
+# r19/r20 (PDWN never low, bias first) still posterized, and
+# r20 removed bridge@39, so S45 shape is the next single
+# display variable. Radio (GPIO35 vqmmc, working) untouched.
+#
+# GM8827C force-init: r18 sent the full stock table to i2c4/0x39
+# (17/17 write ACK, readback all 0, ID 0x0000, picture
+# unchanged) -> 0x39 is not the bridge (or read protocol
+# differs) and bridge I2C init is not required (fork omits it).
+# Force-init is therefore OFF by default from r19; opt in only
+# by creating /persist/fpvos/force-bridge-init (the r18 opt-out
+# /persist/fpvos/no-force-bridge-init also still disables it).
+set -u
+
+LOG=/tmp/cx10-panel.log
+log() {
+    echo "ascent-f401-panel: $*"
+    echo "$(cat /proc/uptime 2>/dev/null | cut -d' ' -f1) $*" >> "$LOG" 2>/dev/null || true
+}
+
+PDWN_GPIO=20
+PDWN_SRC=default-r21-gpio20-fork-shape
+for tok in $(cat /proc/cmdline 2>/dev/null); do
+    case "$tok" in
+    cx10_pdwn=68) PDWN_GPIO=68; PDWN_SRC=cmdline ;;
+    cx10_pdwn=20) PDWN_GPIO=20; PDWN_SRC=cmdline ;;
+    esac
+done
+if [ "$PDWN_SRC" = default-r21-gpio20-fork-shape ] && [ -f /persist/fpvos/pdwn-gpio ]; then
+    v=$(cat /persist/fpvos/pdwn-gpio 2>/dev/null | tr -d ' \t\r\n')
+    case "$v" in
+    68) PDWN_GPIO=68; PDWN_SRC=persist ;;
+    20) PDWN_GPIO=20; PDWN_SRC=persist ;;
+    *) log "WARN ignoring invalid /persist/fpvos/pdwn-gpio value '$v'" ;;
+    esac
+fi
+
+find_gpio_base() {
+    for chip in /sys/class/gpio/gpiochip*; do
+        [ -d "$chip" ] || continue
+        if grep -qiE 'a10a000|artosyn' "$chip/label" 2>/dev/null; then
+            cat "$chip/base"; return 0
+        fi
+    done
+    echo 0
+}
+GPIO_BASE=$(find_gpio_base)
+
+gpio_set() {
+    pin=$((GPIO_BASE + $1))
+    if [ ! -d "/sys/class/gpio/gpio$pin" ]; then
+        if ! echo "$pin" > /sys/class/gpio/export 2>/dev/null; then
+            log "FAIL GPIO$1 ($3) export (sysfs gpio$pin, base $GPIO_BASE) -- hogged/claimed?"
+            return 1
+        fi
+    fi
+    if ! echo out > "/sys/class/gpio/gpio$pin/direction" 2>/dev/null; then
+        log "FAIL GPIO$1 ($3) direction=out"
+        return 1
+    fi
+    if ! echo "$2" > "/sys/class/gpio/gpio$pin/value" 2>/dev/null; then
+        log "FAIL GPIO$1 ($3) value=$2"
+        return 1
+    fi
+    rb=$(cat "/sys/class/gpio/gpio$pin/value" 2>/dev/null || echo '?')
+    log "OK GPIO$1 ($3) =$2 readback=$rb"
+    [ "$rb" = "$2" ]
+}
+
+# r24: drive one LCD strap from its persist flag (default stock).
+strap_set() {
+    v=$2; src=default
+    if [ -f "/persist/fpvos/strap$1" ]; then
+        f=$(cat "/persist/fpvos/strap$1" 2>/dev/null | tr -d ' \t\r\n')
+        case "$f" in
+        0|1) v=$f; src=persist ;;
+        *) log "WARN ignoring invalid /persist/fpvos/strap$1 value '$f'" ;;
+        esac
+    fi
+    log "strap GPIO$1 ($3) =$v (src=$src)"
+    gpio_set "$1" "$v" "STRAP-$3" || true
+}
+
+find_i2c4_bus() {
+    for dev in /sys/bus/i2c/devices/i2c-*; do
+        [ -d "$dev" ] || continue
+        if readlink -f "$dev/device" 2>/dev/null | grep -q '1208000'; then
+            basename "$dev" | sed 's/^i2c-//'; return 0
+        fi
+    done
+    echo ""
+}
+
+configure_bias() {
+    bus=$(find_i2c4_bus)
+    if [ -z "$bus" ]; then
+        log "FAIL bias: i2c4 (0x1208000) adapter not found"
+        return 1
+    fi
+    log "bias: i2c4 is /dev/i2c-$bus"
+    if ! command -v i2cget >/dev/null 2>&1 || ! command -v i2cset >/dev/null 2>&1; then
+        log "FAIL bias: i2c-tools missing (i2cget/i2cset not found)"
+        return 1
+    fi
+    if [ ! -c "/dev/i2c-$bus" ]; then
+        log "FAIL bias: /dev/i2c-$bus missing"
+        return 1
+    fi
+    # Stock run.sh uses i2cget/i2cset -f (force) on bus 4; match it.
+    rc=0
+    for reg in 0x00 0x01; do
+        cur=$(i2cget -y -f "$bus" 0x3e "$reg" 2>/dev/null || echo "ERR")
+        log "bias 0x3e reg $reg before=$cur (want 0x14)"
+        if [ "$cur" != "0x14" ]; then
+            if i2cset -y -f "$bus" 0x3e "$reg" 0x14 2>/dev/null; then
+                log "bias 0x3e reg $reg write 0x14 OK"
+            else
+                log "FAIL bias 0x3e reg $reg write 0x14"
+                rc=1
+            fi
+        fi
+        rb=$(i2cget -y -f "$bus" 0x3e "$reg" 2>/dev/null || echo "ERR")
+        log "bias 0x3e reg $reg readback=$rb"
+        [ "$rb" = "0x14" ] || rc=1
+    done
+    return $rc
+}
+
+set_backlight() {
+    for b in /sys/class/backlight/*; do
+        [ -d "$b" ] || continue
+        name=$(basename "$b")
+        max=$(cat "$b/max_brightness" 2>/dev/null || echo 10)
+        if echo "$max" > "$b/brightness" 2>/dev/null; then
+            [ -w "$b/bl_power" ] && echo 0 > "$b/bl_power" 2>/dev/null || true
+            log "OK backlight $name brightness=$(cat "$b/brightness" 2>/dev/null) max=$max bl_power=$(cat "$b/bl_power" 2>/dev/null || echo '?') actual=$(cat "$b/actual_brightness" 2>/dev/null || echo '?')"
+            return 0
+        fi
+        log "FAIL backlight $name brightness write"
+    done
+    log "WARN no /sys/class/backlight device; trying direct PWM sysfs fallback (pwmchip0 ch5)"
+    chip=""
+    for c in /sys/class/pwm/pwmchip*; do
+        [ -d "$c" ] || continue
+        chip=$c; break
+    done
+    if [ -z "$chip" ]; then
+        log "FAIL backlight fallback: no /sys/class/pwm/pwmchip*"
+        return 1
+    fi
+    if [ ! -d "$chip/pwm5" ]; then
+        echo 5 > "$chip/export" 2>/dev/null || {
+            log "FAIL backlight fallback: export pwm5 on $chip"
+            return 1
+        }
+        i=0; while [ ! -d "$chip/pwm5" ] && [ $i -lt 20 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i+1)); done
+    fi
+    p="$chip/pwm5"
+    echo 20000 > "$p/period" 2>/dev/null || { log "FAIL pwm5 period"; return 1; }
+    echo 19000 > "$p/duty_cycle" 2>/dev/null || { log "FAIL pwm5 duty_cycle"; return 1; }
+    echo 1 > "$p/enable" 2>/dev/null || { log "FAIL pwm5 enable"; return 1; }
+    log "OK backlight fallback $p period=$(cat "$p/period" 2>/dev/null) duty=$(cat "$p/duty_cycle" 2>/dev/null) enable=$(cat "$p/enable" 2>/dev/null)"
+}
+
+reprobe_gm8827c() {
+    drv=/sys/bus/i2c/drivers/gm8827c
+    if [ ! -d "$drv" ]; then
+        log "gm8827c: driver sysfs $drv absent, reprobe skipped"
+        return 0
+    fi
+    dev=""
+    for d in "$drv"/*-*; do
+        [ -e "$d" ] || continue
+        dev=$(basename "$d"); break
+    done
+    if [ -z "$dev" ]; then
+        log "gm8827c: no bound device under $drv, reprobe skipped"
+        return 0
+    fi
+    if echo "$dev" > "$drv/unbind" 2>/dev/null && echo "$dev" > "$drv/bind" 2>/dev/null; then
+        log "OK gm8827c reprobe $dev (check dmesg for ID 0x4401 / table sent)"
+    else
+        log "FAIL gm8827c reprobe $dev unbind/bind"
+    fi
+}
+
+# r18: read a 16-bit GM8827C register (2-byte BE address, 2-byte BE
+# read, as stock libmpp_service does). Prints 0xXXXX or ERR.
+gm_read16() {
+    raw=$(i2ctransfer -y -f "$1" w2@0x39 "$2" "$3" r2 2>/dev/null) || raw=""
+    if [ -z "$raw" ]; then
+        echo ERR
+    else
+        echo "$raw" | tr -d ' \t' | sed 's/0x//g; s/^/0x/'
+    fi
+}
+
+# r18 EXPERIMENT: force the stock GM8827C init sequence to the
+# unverified i2c4/0x39 candidate when the ID gate fails. Single
+# variable vs r17: VO registers, PDWN and sequencing are untouched.
+# Unlike stock (abort on first readback mismatch), every entry is
+# sent and logged so the log alone shows how 0x39 responded.
+force_gm8827c_init() {
+    if [ -f /persist/fpvos/no-force-bridge-init ]; then
+        log "gm8827c force-init: skipped (/persist/fpvos/no-force-bridge-init present)"
+        return 0
+    fi
+    if [ ! -f /persist/fpvos/force-bridge-init ]; then
+        log "gm8827c force-init: skipped by default (r18: 0x39 excluded, bridge init not required; opt in via /persist/fpvos/force-bridge-init)"
+        return 0
+    fi
+    bus=$(find_i2c4_bus)
+    if [ -z "$bus" ]; then
+        log "FAIL gm8827c force-init: i2c4 (0x1208000) adapter not found"
+        return 0
+    fi
+    if ! command -v i2ctransfer >/dev/null 2>&1; then
+        log "FAIL gm8827c force-init: i2ctransfer missing"
+        return 0
+    fi
+    if [ ! -c "/dev/i2c-$bus" ]; then
+        log "FAIL gm8827c force-init: /dev/i2c-$bus missing"
+        return 0
+    fi
+    id=$(gm_read16 "$bus" 0x00 0x00)
+    log "gm8827c force-init: i2c4 is /dev/i2c-$bus, addr 0x39 ID reg 0x0000 readback=$id (want 0x4401)"
+    if [ "$id" = "0x4401" ]; then
+        log "gm8827c force-init: ID OK, kernel driver gate passes; not forcing table from userspace"
+        return 0
+    fi
+    log "EXPERIMENT: forcing GM8827C init table to 0x39 despite ID $id"
+    # Stock sequence (gm8827c-init.json): 2 pre-writes + 15-entry
+    # table, each 4 bytes BE [reg_hi, reg_lo, val_hi, val_lo].
+    n=0; ok=0; match=0
+    for entry in \
+        0002:0010 0002:0000 \
+        0002:0001 0002:0000 0016:50af 0018:0a13 0020:002a \
+        000c:0101 0022:0840 0004:0047 0008:0000 0006:0062 \
+        0060:8009 000e:fff0 0010:0000 0014:0006 0066:00ff
+    do
+        reg=${entry%%:*}; val=${entry##*:}
+        rh=0x$(printf %s "$reg" | cut -c1-2)
+        rl=0x$(printf %s "$reg" | cut -c3-4)
+        vh=0x$(printf %s "$val" | cut -c1-2)
+        vl=0x$(printf %s "$val" | cut -c3-4)
+        n=$((n + 1))
+        if i2ctransfer -y -f "$bus" w4@0x39 "$rh" "$rl" "$vh" "$vl" 2>/dev/null; then
+            ok=$((ok + 1)); wres=OK
+        else
+            wres=FAIL
+        fi
+        rb=$(gm_read16 "$bus" "$rh" "$rl")
+        if [ "$rb" = "0x$val" ]; then
+            match=$((match + 1)); m=MATCH
+        else
+            m=MISMATCH
+        fi
+        log "gm8827c force-init [$n/17] reg 0x$reg = 0x$val write=$wres readback=$rb $m"
+    done
+    if i2ctransfer -y -f "$bus" w2@0x39 0x00 0x08 2>/dev/null; then
+        fres=OK
+    else
+        fres=FAIL
+    fi
+    log "gm8827c force-init final 2-byte write 00 08: $fres"
+    id2=$(gm_read16 "$bus" 0x00 0x00)
+    log "gm8827c force-init: ID reg 0x0000 after table=$id2"
+    log "gm8827c force-init done: writes ok $ok/17, readback match $match/17 (continuing boot regardless)"
+    return 0
+}
+
+case "${1:-start}" in
+start)
+    : > "$LOG" 2>/dev/null || true
+    log "start: LCD power sequence (r21 fork shape + r24 straps), PDWN=GPIO$PDWN_GPIO (src=$PDWN_SRC), gpio_base=$GPIO_BASE"
+    # r24 straps first, before any panel rail moves.
+    strap_set 105 0 UPDN
+    strap_set 106 0 SHLR
+    strap_set 108 1 ROM
+    # r21 fork shape, step 1: initial low states, PDWN included.
+    # No initial sleep (fork has none; r15/r16 had +0.2 s here).
+    gpio_set 109 0 RST || true
+    gpio_set 107 0 STBYB || true
+    gpio_set 17 0 VS_EN || true
+    gpio_set 19 0 VCC_EN || true
+    gpio_set "$PDWN_GPIO" 0 PDWN || true
+    # Step 2: VCC_EN + 100 ms.
+    gpio_set 19 1 VCC_EN || true; sleep 0.1 2>/dev/null || sleep 1
+    # Step 3: VS_EN + 100 ms, then bias 0x3e (fork position:
+    # after VS_EN, bias IC powered; r15 set bias with rails low
+    # and got ERR, r16/r19/r20 set it before the sequence).
+    gpio_set 17 1 VS_EN || true; sleep 0.1 2>/dev/null || sleep 1
+    bias_ok=0
+    configure_bias && bias_ok=1 || log "WARN bias configure incomplete after VS_EN (fork shape, continuing)"
+    # Step 4: RST + 100 ms. Step 5: STBYB + 300 ms.
+    gpio_set 109 1 RST || true; sleep 0.1 2>/dev/null || sleep 1
+    gpio_set 107 1 STBYB || true; sleep 0.3 2>/dev/null || sleep 1
+    log "bias: final state ok=$bias_ok"
+    set_backlight || log "WARN backlight incomplete (continuing)"
+    # Step 6: PDWN release (fork: backlight then PDWN=1).
+    gpio_set "$PDWN_GPIO" 1 PDWN || true
+    pin68=$((GPIO_BASE + 68))
+    if [ -d "/sys/class/gpio/gpio$pin68" ]; then
+        log "GPIO68 state: direction=$(cat /sys/class/gpio/gpio$pin68/direction 2>/dev/null) value=$(cat /sys/class/gpio/gpio$pin68/value 2>/dev/null)"
+    else
+        log "GPIO68 state: not exported (PDWN=GPIO$PDWN_GPIO)"
+    fi
+    log "gm8827c: no bridge@39 node (r20); 0x39 not probed"
+    force_gm8827c_init || log "WARN gm8827c force-init returned error (continuing)"
+    log "done: straps/rails/bias/backlight/PDWN(GPIO$PDWN_GPIO) sequence finished (r21 fork shape + r24 straps)"
+    ;;
+stop)
+    log "stop: PDWN=GPIO$PDWN_GPIO (src=$PDWN_SRC)"
+    gpio_set "$PDWN_GPIO" 0 PDWN || true
+    gpio_set 107 0 STBYB || true
+    gpio_set 109 0 RST || true
+    gpio_set 17 0 VS_EN || true
+    gpio_set 19 0 VCC_EN || true
+    ;;
+status)
+    echo "PDWN=GPIO$PDWN_GPIO (src=$PDWN_SRC) gpio_base=$GPIO_BASE"
+    echo "--- $LOG ---"
+    cat "$LOG" 2>/dev/null || echo "(no panel log; S45 start has not run?)"
+    bus=$(find_i2c4_bus)
+    echo "i2c4 bus: /dev/i2c-${bus:-NOTFOUND}"
+    if [ -n "$bus" ]; then
+        echo -n "bias 0x3e reg00: "; i2cget -y "$bus" 0x3e 0x00 2>/dev/null || echo unreadable
+        echo -n "bias 0x3e reg01: "; i2cget -y "$bus" 0x3e 0x01 2>/dev/null || echo unreadable
+    fi
+    ls /sys/class/backlight/ 2>/dev/null || echo "no /sys/class/backlight"
+    ls /dev/dri/ 2>/dev/null || echo "no /dev/dri"
+    ;;
+*)
+    echo "Usage: $0 {start|stop|status}" >&2; exit 2 ;;
+esac
+exit 0
