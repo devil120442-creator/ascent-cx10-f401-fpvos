@@ -402,6 +402,24 @@ func TestQuiesceTruncatedOutputStateOK(t *testing.T) {
 	}
 }
 
+// sync 輸出全截斷（無 sentinel）但 SSH session 正常結束（err=nil，
+// 遠端 exit 0）：sync 無輸出，應視為完成不誤擋（r13 實機四次誤擋）。
+func TestQuiesceSyncTruncatedSessionOK(t *testing.T) {
+	m := newMock()
+	clean := m.mounts
+	m.mounts += "/dev/ubi0_0 /persist ubifs rw,relatime 0 0\n" +
+		"/dev/loop0 /opt/kestrel squashfs ro 0 0\n"
+	m.mountsAfterQuiesce = clean
+	m.truncateFirst["sync"] = 99
+	out, err := runFlow(t, m, false)
+	if err != nil {
+		t.Fatalf("flow: %v\n%s", err, out)
+	}
+	if m.installCmds != 1 {
+		t.Errorf("install 應只跑一次，got %d", m.installCmds)
+	}
+}
+
 // install 串流異常但結果檔 rc=0：確認成功、不重跑寫入。
 func TestInstallStreamErrorResultFileOK(t *testing.T) {
 	m := newMock()

@@ -474,13 +474,20 @@ func runQuiesce(c remoteClient, out io.Writer) error {
 			fmt.Fprintf(out, "[%s] status check: %s\n", st.name, note)
 			continue
 		}
-		// 無狀態可驗的步驟 (sync): sentinel rc 為準;截斷時重跑 sync
-		// 本身安全 (冪等), 最多 3 次.
-		for tries := 1; !ok && tries < 3; tries++ {
-			fmt.Fprintf(out, "[%s] output truncated, re-running (idempotent)...\n", st.name)
+		// sync has no output; sentinel loss to SSH truncation is normal
+		// (r13: four false blocks, err always nil). A cleanly finished
+		// SSH session (err==nil) means remote exit 0 and is authoritative;
+		// only retry on err!=nil (idempotent, up to 5 tries).
+		for tries := 1; !ok && err != nil && tries < 5; tries++ {
+			fmt.Fprintf(out, "[%s] output truncated and session error (err=%v), re-running (idempotent)...\n", st.name, err)
+			time.Sleep(queryInterval)
 			got, err = c.exec(wrapSentinel(st.cmd), nil)
 			body, rc, ok = parseSentinel(got)
 			_ = body
+		}
+		if !ok && err == nil {
+			fmt.Fprintf(out, "[%s] output truncated (no sentinel) but SSH session ended cleanly (exit 0); sync has no output, treating as done.\n", st.name)
+			continue
 		}
 		if !ok || rc != 0 {
 			return fmt.Errorf("quiesce step '%s」failed: command: %s; exit code: %s;err=%v; raw output: %q;reboot to restore normal operation",
@@ -774,7 +781,7 @@ func run(host string, port int, user, pass string, wait time.Duration,
 			fmt.Fprintf(sink, "\nCannot connect to %s: %v\nCheck: power/USB, network adapter should get 192.168.3.x、unplug other Ascent devices.\n", addr, err)
 			return 1
 		}
-		client, fingerprint, err := dialSSH(addr, user, pass)
+		client, fingerprint, err := dialSSH(addr, user, pass, sink)
 		if err != nil {
 			fmt.Fprintf(sink, "SSH login failed: %v\n", err)
 			return 1
@@ -822,7 +829,7 @@ func waitTCP(addr string, wait time.Duration, console io.Writer) error {
 	}
 }
 
-func dialSSH(addr, user, pass string) (*ssh.Client, string, error) {
+func dialSSH(addr, user, pass string, log io.Writer) (*ssh.Client, string, error) {
 	fingerprint := ""
 	config := &ssh.ClientConfig{
 		User: user,
@@ -836,11 +843,17 @@ func dialSSH(addr, user, pass string) (*ssh.Client, string, error) {
 	}
 	var client *ssh.Client
 	var err error
-	for attempt := 1; attempt <= 5; attempt++ {
+	// Let dropbear recover after the waitTCP probe connection closes.
+		time.Sleep(1 * time.Second)
+	for attempt := 1; attempt <= 20; attempt++ {
 		client, err = ssh.Dial("tcp", addr, config)
 		if err == nil {
+			if attempt > 1 {
+				fmt.Fprintf(log, "SSH succeeded on attempt %d.\n", attempt)
+			}
 			return client, fingerprint, nil
 		}
+		fmt.Fprintf(log, "SSH attempt %d/20 failed: %v, retrying...\n", attempt, err)
 		// lou 系統上 handshake EOF 間歇出現 (dropbear 忙碌/截斷通道), 重試.
 		time.Sleep(2 * time.Second)
 	}

@@ -474,13 +474,20 @@ func runQuiesce(c remoteClient, out io.Writer) error {
 			fmt.Fprintf(out, "[%s] 狀態確認：%s\n", st.name, note)
 			continue
 		}
-		// 無狀態可驗的步驟（sync）：sentinel rc 為準；截斷時重跑 sync
-		// 本身安全（冪等），最多 3 次。
-		for tries := 1; !ok && tries < 3; tries++ {
-			fmt.Fprintf(out, "[%s] 輸出截斷，重跑（冪等）...\n", st.name)
+		// 無狀態可驗的步驟（sync）：sync 本身無輸出，sentinel 被 SSH
+		// 截斷是常態（r13 實機四次誤擋，err 皆為 nil）。SSH session
+		// 正常結束（err==nil）即遠端 exit 0，是權威成功訊號，不因
+		// sentinel 遺失誤判；只有 err!=nil 才重跑（冪等，最多 5 次）。
+		for tries := 1; !ok && err != nil && tries < 5; tries++ {
+			fmt.Fprintf(out, "[%s] 輸出截斷且 session 異常（err=%v），重跑（冪等）...\n", st.name, err)
+			time.Sleep(queryInterval)
 			got, err = c.exec(wrapSentinel(st.cmd), nil)
 			body, rc, ok = parseSentinel(got)
 			_ = body
+		}
+		if !ok && err == nil {
+			fmt.Fprintf(out, "[%s] 輸出截斷（無 sentinel）但 SSH session 正常結束（exit 0），sync 無輸出，視為完成。\n", st.name)
+			continue
 		}
 		if !ok || rc != 0 {
 			return fmt.Errorf("quiesce 步驟「%s」失敗：指令：%s；exit code：%s；err=%v；原始輸出：%q；重開機可恢復正常運行",
@@ -774,7 +781,7 @@ func run(host string, port int, user, pass string, wait time.Duration,
 			fmt.Fprintf(sink, "\n連不上 %s：%v\n排查：供電/USB、網路介面卡應取得 192.168.3.x、拔除其他 Ascent 裝置。\n", addr, err)
 			return 1
 		}
-		client, fingerprint, err := dialSSH(addr, user, pass)
+		client, fingerprint, err := dialSSH(addr, user, pass, sink)
 		if err != nil {
 			fmt.Fprintf(sink, "SSH 登入失敗：%v\n", err)
 			return 1
@@ -822,7 +829,7 @@ func waitTCP(addr string, wait time.Duration, console io.Writer) error {
 	}
 }
 
-func dialSSH(addr, user, pass string) (*ssh.Client, string, error) {
+func dialSSH(addr, user, pass string, log io.Writer) (*ssh.Client, string, error) {
 	fingerprint := ""
 	config := &ssh.ClientConfig{
 		User: user,
@@ -836,11 +843,17 @@ func dialSSH(addr, user, pass string) (*ssh.Client, string, error) {
 	}
 	var client *ssh.Client
 	var err error
-	for attempt := 1; attempt <= 5; attempt++ {
+	// waitTCP 探測連線剛關閉，給 dropbear 一點時間恢復再 handshake。
+		time.Sleep(1 * time.Second)
+	for attempt := 1; attempt <= 20; attempt++ {
 		client, err = ssh.Dial("tcp", addr, config)
 		if err == nil {
+			if attempt > 1 {
+				fmt.Fprintf(log, "SSH 第 %d 次嘗試成功。\n", attempt)
+			}
 			return client, fingerprint, nil
 		}
+		fmt.Fprintf(log, "SSH 第 %d/20 次嘗試失敗：%v，重試...\n", attempt, err)
 		// lou 系統上 handshake EOF 間歇出現（dropbear 忙碌/截斷通道），重試。
 		time.Sleep(2 * time.Second)
 	}

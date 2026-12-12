@@ -1,16 +1,16 @@
 #!/bin/sh
-# 重建 lou-base r10 安裝工具（Windows x64）。
+# 重建 lou-base r13 安裝工具（Windows x64）。
 # 基底：lou kernel+rootfs + 我們 dtb（lou identity shim + strap hog + adc-keys
 # + i2c1/i2c4 aliases 固定 bus 編號，r3 修按鍵錯 bus），runtime 換 dev 版
 # （gnd401 前板按鍵 i2c-1 0x54；adc-keys/SoC ADC 為原廠死路徑）。
 # backend 用 lou-ab 相容版（entry goggles-l.dtb、self-verify）。
 set -e
 cd "$(dirname "$0")"
-FWU=../../analysis/lou-base/fpvos-cx10-lou-base-r10.fwu
+FWU=../../analysis/lou-base/fpvos-cx10-lou-base-r13.fwu
 BACKEND=../lou-ab-backend/fpvos-update-lou-ab
-RELEASE=lou-base-r10
-TITLE="lou 版基底正式版 r10（顯示同步+解鎖自動錄影）"
-NOTE="驗證：切換後選單顯示與實載一致；Open8030 模式解鎖自動開始錄影、上鎖停止，log cx10-auto-record。異常刷 cx10-install-lou.exe 回 lou 全版。"
+RELEASE=lou-base-r13
+TITLE="lou 版基底正式版 r13（中文化+DVR解鎖自動錄影+韌體顯示同步）"
+NOTE="驗證：選單繁體中文；DVR解鎖自動錄影開關；長按REC切stock後選單顯示STOCK。異常刷 cx10-install-lou.exe 回 lou 全版。"
 OUT=../cx10-install-lou-base.exe
 mkdir -p embedded
 cp "$BACKEND" embedded/backend
@@ -22,8 +22,8 @@ cp "$FWU" embedded/firmware.fwu
   echo "const wantBackendSHA256 = \"$(sha256sum embedded/backend | cut -d' ' -f1)\""
   echo "const wantFirmwareSHA256 = \"$(sha256sum embedded/firmware.fwu | cut -d' ' -f1)\""
 } > embedded_hashes.go
-TITLE_EN="lou-base formal r10 (display sync + auto-record on arm) [English version]"
-NOTE_EN="Verify: menu display matches loaded firmware; Open8030 auto-records on arm, stops on disarm (log cx10-auto-record). [English version]"
+TITLE_EN="lou-base formal r13 (Chinese UI + DVR auto-record + fw display sync) [English version]"
+NOTE_EN="Verify: Chinese menu UI, DVR Auto Record toggle, STOCK display after REC-hold switch. [English version]"
 {
   echo "//go:build !en"
   echo

@@ -1,0 +1,307 @@
+diff --git a/bsp/ascent_panel.hpp b/bsp/ascent_panel.hpp
+index 6d2fb79..06c9d42 100644
+--- a/bsp/ascent_panel.hpp
++++ b/bsp/ascent_panel.hpp
+@@ -48,6 +48,46 @@ inline Key decode(uint16_t word) {
+ }
+ } // namespace gnd485
+ 
++// Caddx Ascent Goggles CX10 (Gnd401): eight keys on one ADC ladder on
++// I2C-1 (not the VRX's I2C-3), same 0x54 address and register 0. The
++// 1800 mV key is MATCH (pairing): it is Link, never a normal key. ESC is
++// 600 mV and maps to Back. There is no GPIO match key on this board
++// (GPIO2 is VRX-only), so no LINK GPIO is opened.
++namespace gnd401 {
++constexpr const char *compatible = "caddx,ascent-f401";
++constexpr const char *adc_device = "/dev/i2c-1";
++constexpr uint16_t adc_address = 0x54;
++constexpr uint8_t adc_register = 0;
++constexpr const char *pwm_controller = "1000000.pwm";
++constexpr unsigned pwm_channel = 0;
++constexpr unsigned period_ns = 1000000, duty_ns = 200000;
++struct Level {
++    Key key;
++    int mv;
++};
++// Stock CX10 table (ar_ldy_gnd .rodata, ±89 mV window). Do not use the
++// VRX table: its 1800 mV entry is Back and it has no 600 mV entry.
++constexpr Level levels[] = {{Key::Rec, 400},  {Key::Back, 600}, {Key::Up, 800},   {Key::Left, 1000},
++                            {Key::Right, 1200}, {Key::Ok, 1400},  {Key::Down, 1600}, {Key::Link, 1800}};
++constexpr bool reports(Key key) {
++    for (const auto &level : levels)
++        if (level.key == key)
++            return true;
++    return false;
++}
++// The pairing key is Link (tap = pair, 8 s hold = upgrade, handled by
++// the debouncer); there is no tap/hold OkBack key on this board.
++static_assert(reports(Key::Link) && reports(Key::Back) && !reports(Key::OkBack),
++              "the Gnd401 pairs on Link and escapes on Back, no tap/hold key");
++inline Key decode(uint16_t word) {
++    const int mv = ((word >> 4) & 255) * 3300 / 256;
++    for (const auto &level : levels)
++        if (mv >= level.mv - 89 && mv <= level.mv + 89)
++            return level.key;
++    return Key::None;
++}
++} // namespace gnd401
++
+ // Skyzone SteadyDigital: seven GPIO keys as one polled evdev device (fpvOS DT
+ // label). PAIR is this board's LINK. No beeper. The d-pad centre is hard to
+ // press without tilting the pad, so it is REC (occasional, and a hard press
+diff --git a/dvr/settings.hpp b/dvr/settings.hpp
+index 00a65c7..ec101f4 100644
+--- a/dvr/settings.hpp
++++ b/dvr/settings.hpp
+@@ -15,6 +15,8 @@ namespace dvr::setting {
+ inline constexpr Setting<std::string> dvr_dir{"dvr_dir", "/media/dvr"};
+ // DVR > Source: the screen (true) or the FPV stream.
+ inline constexpr Setting<bool> dvr_screen{"dvr_screen", kDvrScreenDefault};
++// DVR > Auto Record: start REC on arm, stop on disarm (CX10 r11).
++inline constexpr Setting<bool> dvr_auto_record{"dvr_auto_record", true};
+ // A screen recording's codec ("h265" or "h264"), its ceiling in frames a
+ // second, and its bitrate, kbps.
+ inline constexpr Setting<std::string> dvr_screen_codec{"dvr_screen_codec", "h265"};
+diff --git a/hud/osd.cpp b/hud/osd.cpp
+index 1407557..7a4de8e 100644
+--- a/hud/osd.cpp
++++ b/hud/osd.cpp
+@@ -81,6 +81,7 @@ OSD::OSD(const hud::Parts& parts, Settings& settings, std::shared_ptr<display::D
+     menu_brightness = settings_.get(hud::setting::brightness);
+     if (dev) dev->set_display_property("brightness", menu_brightness);
+     menu_dvr_source = dvr_source_now();
++    menu_auto_record = settings_.get(dvr::setting::dvr_auto_record) ? 1 : 0;
+     show_all_adapters = true;
+     bg_video_enabled = settings_.get(hud::setting::bg_video_enabled);
+     no_signal_ = settings_.get(base::setting::no_signal);
+diff --git a/hud/osd.hpp b/hud/osd.hpp
+index 4c3b864..759b996 100644
+--- a/hud/osd.hpp
++++ b/hud/osd.hpp
+@@ -692,6 +692,8 @@ class OSD : public display::VideoListener {
+         int menu_trick_mode_ = 1;
+         // DVR Source row: 0 FPV, 1 SCREEN at 30 captures/s, 2 SCREEN at 60.
+         int  menu_dvr_source = 0;
++        int  menu_auto_record = 1;   // DVR > Auto Record staged value
++        bool auto_recording_ = false; // recording started by arm auto-record
+         int  dvr_source_now() const;
+         // What the menu asked of the link's parts, shown until each has
+         // carried it out (hud/link_view.hpp).
+diff --git a/hud/osd_frame.cpp b/hud/osd_frame.cpp
+index 97c18d4..275274f 100644
+--- a/hud/osd_frame.cpp
++++ b/hud/osd_frame.cpp
+@@ -184,6 +184,19 @@ void OSD::frame_timers() {
+         printf("menu: closed - armed\n");
+         render_requested = true;
+     }
++    // DVR > Auto Record (CX10 r11): arm starts REC, disarm stops it
++    // (only a recording auto-record itself started). First word after
++    // start (arm_seen_ -1) never triggers.
++    if (arm == 1 && arm_seen_ == 0 &&
++        settings_.get(dvr::setting::dvr_auto_record) &&
++        !DvrRecorder::instance().is_recording()) {
++        auto_recording_ = DvrRecorder::instance().toggle();
++        printf("auto-record: armed, recording %s\n", auto_recording_ ? "started" : "failed to start");
++    } else if (arm == 0 && arm_seen_ == 1 && auto_recording_) {
++        auto_recording_ = false;
++        if (DvrRecorder::instance().is_recording()) DvrRecorder::instance().toggle();
++        printf("auto-record: disarmed, recording stopped\n");
++    }
+     if (arm >= 0) arm_seen_ = arm;
+     // SYSTEM > Time Zone, picked in the menu or from a phone: its TZ goes into
+     // force here, on the thread that draws the clock (setenv() must not race
+diff --git a/hud/osd_keys.cpp b/hud/osd_keys.cpp
+index d8b09d9..33f097f 100644
+--- a/hud/osd_keys.cpp
++++ b/hud/osd_keys.cpp
+@@ -30,7 +30,7 @@ void OSD::handle_key(int key) {
+     }
+     // DVR > Format DVR stays armed only for a second Enter on its own row: any
+     // other key, or the menu elsewhere, takes the first press back.
+-    if (format_armed_ms_ && !(menu_open && menu_tab == kTabDvr && menu_index == 3 && (key == 13 || key == '\n')))
++    if (format_armed_ms_ && !(menu_open && menu_tab == kTabDvr && menu_index == 4 && (key == 13 || key == '\n')))
+         format_armed_ms_ = 0;
+     // A screen mode on trial: Enter, anywhere in the menu, keeps it (not in the gallery).
+     if (screen_confirm_ && !gallery_.active() && (key == 13 || key == '\n')) {
+@@ -197,6 +197,7 @@ void OSD::handle_key(int key) {
+              menu_hud_debug = hud_debug;
+              menu_trick_mode_ = trick_mode_;
+              menu_dvr_source = dvr_source_now();
++             menu_auto_record = settings_.get(dvr::setting::dvr_auto_record) ? 1 : 0;
+              // Seed the RF rows from what the radio and the air unit report.
+              // This air unit's own (Ar8030Link::load_sky_link), which the
+              // radio is running with.
+@@ -533,8 +534,11 @@ void OSD::handle_key(int key) {
+                     kestrel_request_restart();
+                 }
+             } else if (menu_tab == kTabDvr) {
+-                if (menu_index == 3) {
++                if (menu_index == 4) {
+                     format_card_enter();
++                } else if (menu_index == 1) {
++                    settings_.set(dvr::setting::dvr_auto_record, menu_auto_record != 0);
++                    printf("menu: auto record %s\n", menu_auto_record ? "ON" : "OFF");
+                 } else if (menu_index == 0) {
+                     // Just a mode flag now. The REC button owns starting and
+                     // stopping; this used to spin up a second DVR of its own the
+diff --git a/hud/osd_menu_rows.cpp b/hud/osd_menu_rows.cpp
+index 43e6ab3..95d3ed3 100644
+--- a/hud/osd_menu_rows.cpp
++++ b/hud/osd_menu_rows.cpp
+@@ -130,7 +130,7 @@ void OSD::menu_action_status(int tab, int i, char* hint, size_t hcap,
+     if (i < 0 || i >= (int)rows.size() || rows[i].type != 3) return;
+     snprintf(hint, hcap, "%s", rows[i].hint ? rows[i].hint : "ENTER");
+ 
+-    if (tab == kTabDvr && i == 3) {
++    if (tab == kTabDvr && i == 4) {
+         if (!format_checked_) {
+             format_checked_ = true;
+             format_info_ = dvr::format_card::check();
+@@ -726,6 +726,7 @@ std::vector<OSD::MenuItem> OSD::menu_items(int tab) const {
+         items = {
+             // A reading where the screen cannot be recorded: FPV is all there is.
+             {"Source", platform::caps().screen_enc ? 1 : 0, "What REC captures: the FPV stream, or the screen."},  // see menu_help_text
++            {"Auto Record", 1, "Start recording when armed, stop when disarmed. Enter applies."},
+             {"Folder", 0, "Where recordings are written."},
+             {"Space Left", 0, "Room remaining on the recordings partition."},
+             {"Format DVR", 3, "Erases the recordings partition and formats it again (exFAT). The system, "
+@@ -1352,6 +1353,8 @@ void OSD::menu_apply_change(int tab, int index, int dir) {
+     } else if (menu_tab == kTabDvr) {
+         if (menu_index == 0) {
+             menu_dvr_source = menu_step(menu_dvr_source, dir, 2);
++        } else if (menu_index == 1) {
++            menu_auto_record = menu_step(menu_auto_record, dir, 2);
+         }
+     } else if (menu_tab == kTabSystem) {
+         if (menu_index == kSysWifi && platform::caps().wifi_ap) {
+@@ -1572,8 +1575,10 @@ void OSD::menu_value_text(int tab, int i, char* val_buf, size_t cap) {
+                 int src = (menu_dvr_source >= 0 && menu_dvr_source < 2) ? menu_dvr_source : 0;
+                 snprintf(val_buf, cap, "< %s >", kSource[src]);
+             } else if (i == 1) {
+-                snprintf(val_buf, cap, "%s", dvr_dir_.c_str());
++                snprintf(val_buf, cap, "< %s >", menu_auto_record ? "ON" : "OFF");
+             } else if (i == 2) {
++                snprintf(val_buf, cap, "%s", dvr_dir_.c_str());
++            } else if (i == 3) {
+                 snprintf(val_buf, cap, "%s", dvr_space_left(dvr_dir_.c_str()));
+             }
+         } else if (menu_tab == kTabAirInfo) {
+diff --git a/platform/ascent_panel.cpp b/platform/ascent_panel.cpp
+index d146853..ab4e91b 100644
+--- a/platform/ascent_panel.cpp
++++ b/platform/ascent_panel.cpp
+@@ -87,11 +87,12 @@ PanelKey steadydigital_key(int fd, bool &ok) {
+ }
+ struct Pwm {
+     std::string chip, channel;
++    unsigned channel_no = 0;
+     bool owned = false;
+     ~Pwm() {
+         if (owned) {
+             off();
+-            if (!write_value(chip + "/unexport", board::gnd485::pwm_channel))
++            if (!write_value(chip + "/unexport", channel_no))
+                 fprintf(stderr, "panel: PWM unexport failed\n");
+         }
+     }
+@@ -103,14 +104,16 @@ struct Pwm {
+     }
+     // reclaim: this process holds the panel's lock (the ADC's flock), which no
+     // other kestrel-gnd can, so a channel found exported is a dead run's.
+-    bool start(bool reclaim) {
++    bool start(const char *controller, unsigned channel_no_in, unsigned period_ns_in,
++               unsigned duty_ns_in, bool reclaim) {
+         std::error_code ec;
+         for (const auto &entry : std::filesystem::directory_iterator("/sys/class/pwm", ec)) {
+             auto device = std::filesystem::canonical(entry.path() / "device", ec);
+-            if (ec || device.filename() != board::gnd485::pwm_controller)
++            if (ec || device.filename() != controller)
+                 continue;
+             chip = entry.path();
+-            channel = chip + "/pwm" + std::to_string(board::gnd485::pwm_channel);
++            channel_no = channel_no_in;
++            channel = chip + "/pwm" + std::to_string(channel_no);
+             // An existing export belongs to someone else; never take it over -
+             // unless it is an earlier kestrel-gnd's: a crash or a SIGKILL
+             // leaves the channel exported with nobody to unexport it, and the
+@@ -122,8 +125,8 @@ struct Pwm {
+                 return false;
+             owned = true;
+             return off() && write_value(channel + "/duty_cycle", 0) &&
+-                   write_value(channel + "/period", board::gnd485::period_ns) &&
+-                   write_value(channel + "/duty_cycle", board::gnd485::duty_ns);
++                   write_value(channel + "/period", period_ns_in) &&
++                   write_value(channel + "/duty_cycle", duty_ns_in);
+         }
+         return false;
+     }
+@@ -133,6 +136,7 @@ struct Pwm {
+ struct AscentPanel::Impl {
+     Fd adc, gpio, keys;
+     Pwm pwm;
++    board::Key (*decode)(uint16_t) = nullptr;
+     bool pwm_ready = false;
+     std::mutex mutex;
+     std::condition_variable wake;
+@@ -149,10 +153,12 @@ struct AscentPanel::Impl {
+                 keys.value = -1;
+             }
+             printf("panel: SteadyDigital keys=%s\n", keys.value >= 0 ? "ready" : "unavailable");
+-        } else if (!board_is(board::gnd485::compatible)) {
+-            printf("panel: no front panel known for this board\n");
+-        } else {
++        } else if (board_is(board::gnd485::compatible)) {
+             open_gnd485();
++        } else if (board_is(board::gnd401::compatible)) {
++            open_gnd401();
++        } else {
++            printf("panel: no front panel known for this board\n");
+         }
+         try {
+             inputs = std::thread([this] { poll(); });
+@@ -164,6 +170,7 @@ struct AscentPanel::Impl {
+         }
+     }
+     void open_gnd485() {
++        decode = board::gnd485::decode;
+         adc.value = open(board::gnd485::adc_device, O_RDWR | O_CLOEXEC);
+         // Prevent another Kestrel instance consuming the same ADC presses.
+         if (adc.value >= 0 && flock(adc.value, LOCK_EX | LOCK_NB) != 0) {
+@@ -185,10 +192,26 @@ struct AscentPanel::Impl {
+                 gpio.value = request.fd;
+             break;
+         }
+-        pwm_ready = pwm.start(adc.value >= 0);
++        pwm_ready = pwm.start(board::gnd485::pwm_controller, board::gnd485::pwm_channel,
++                              board::gnd485::period_ns, board::gnd485::duty_ns, adc.value >= 0);
+         printf("panel: ADC=%s LINK=%s beeper=%s\n", adc.value >= 0 ? "ready" : "unavailable",
+                gpio.value >= 0 ? "ready" : "unavailable", pwm_ready ? "ready" : "unavailable");
+     }
++    void open_gnd401() {
++        decode = board::gnd401::decode;
++        adc.value = open(board::gnd401::adc_device, O_RDWR | O_CLOEXEC);
++        // Prevent another Kestrel instance consuming the same ADC presses.
++        if (adc.value >= 0 && flock(adc.value, LOCK_EX | LOCK_NB) != 0) {
++            close(adc.value);
++            adc.value = -1;
++        }
++        // No LINK GPIO on this board: the ADC ladder's 1800 mV key is the
++        // pairing key (Key::Link), and GPIO2 is VRX-only.
++        pwm_ready = pwm.start(board::gnd401::pwm_controller, board::gnd401::pwm_channel,
++                              board::gnd401::period_ns, board::gnd401::duty_ns, adc.value >= 0);
++        printf("panel: ADC=%s LINK=n/a beeper=%s\n", adc.value >= 0 ? "ready" : "unavailable",
++               pwm_ready ? "ready" : "unavailable");
++    }
+     ~Impl() { finish(); }
+     void finish() {
+         {
+@@ -218,7 +241,7 @@ struct AscentPanel::Impl {
+                 i2c_rdwr_ioctl_data transfer{messages, 2};
+                 const bool ok = ioctl(adc.value, I2C_RDWR, &transfer) == 2;
+                 report(ok, adc_failed, "ADC");
+-                push(adc_keys.sample(board::gnd485::decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
++                push(adc_keys.sample(decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
+             }
+             if (keys.value >= 0) {
+                 bool ok = false;
