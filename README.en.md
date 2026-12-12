@@ -7,6 +7,10 @@ CX10 (F401 V2.0 mainboard, AR9311 platform). Current daily build is
 **lou-base r9**: normal colors and orientation, working keys, and switchable
 radio firmware for stock and fpvOS air units, both verified on hardware.
 
+![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
+
+*CX10 opened up: F401 V2.0 mainboard and the USB daughterboard (USB-C)*
+
 ## History (2026-12-11 to 12-13)
 
 ### Stock firmware analysis (Dec 11)

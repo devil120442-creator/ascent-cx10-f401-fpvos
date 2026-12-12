@@ -5,6 +5,10 @@
 CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植歷程與工具。
 目前日常版 **lou-base r9**（長按 REC 3 秒切換原廠/Open8030）：顏色、方向、按鍵、圖傳（原廠與 fpvOS 天空端可切換）皆正常，雙天空端實測通過。
 
+![CX10 F401 V2.0 主板與 USB 小板](docs/images/cx10-f401-mainboard-usb.jpg)
+
+*CX10 拆機：F401 V2.0 主板與 USB 小板（USB-C 連接）*
+
 ## 歷程摘要（2026-12-11 ~ 12-12）
 
 ### 原廠解析（12-11）
