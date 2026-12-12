@@ -1,7 +1,9 @@
 # fpvOS for CADDX Ascent Goggles CX10 (F401)
 
+中文版 | [English](README.en.md)
+
 CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植歷程與工具。
-目前日常版 **lou-base r7**：顏色、方向、按鍵、圖傳（原廠與 fpvOS 天空端可切換）皆正常，雙天空端實測通過。
+目前日常版 **lou-base r9**（長按 REC 3 秒切換原廠/Open8030）：顏色、方向、按鍵、圖傳（原廠與 fpvOS 天空端可切換）皆正常，雙天空端實測通過。
 
 ## 歷程摘要（2026-12-11 ~ 12-12）
 
@@ -21,7 +23,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 ### lou A/B 與 bisect（12-12）
 - carabidulebabat (lou) 的 .fwu 在本機完全正常；組件二分：DTB 無辜（bisect4 正常、上下顛倒因 strap 無人驅動），差異在 kernel/rootfs
 
-### lou-base r1–r7（日常版）
+### lou-base r1–r9（日常版）
 - r1：lou kernel+rootfs + 我們 DTB（strap hog 修方向、adc-keys 節點、radio vqmmc）
 - r2：dev runtime 前板 i2c 按鍵路徑（adc-keys 為死路徑）
 - r3：DTB 補 i2c aliases（adapter 編號）
@@ -29,9 +31,11 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - r5：radio firmware 強制 Open8030（`/etc/default/ar9311-radio` 寫死 bb_demo，選單未生效）+ stored 設定遷移（864p120、150mW）
 - r6：選單可切換 STOCK/Open8030，重開機生效（S43 讀 receiver.conf）；選單項本身無反應，PC 工具 cx10-radio-switch 為正式切換方式
 - r7：stored 設定雙向同步（stock 1080p60/25mW、open8030 864p120/150mW）；原廠天空端重新配對後正常，雙天空端皆有影像
+- r8：選單變更監看自動重開機（S63）；但選單項在 native SDIO 板被禁用（按 OK 無選項列表）
+- r9：**長按 REC 3 秒**切換 stock/Open8030 自動重開機（S64 輪詢前板 ADC），不靠 PC；副作用同時觸發錄影開關
 
 ### 天空端
-- Ascent Lite+ 原廠 18.21.17 刷 fpvOS 映像（基底 18.21.10）被降級檢查拒絕（status -6，gehee/fpvOS#32）；改 ASW header 版本 byte 0x0a→0x11 + 檔名改 17 版可刷入
+- Ascent Lite+ 原廠 18.21.17 刷 fpvOS 映像（基底 18.21.10）被降級檢查拒絕（status -6，gehee/fpvOS#32）；改 ASW header 版本 byte 0x0a→0x11 + 檔名改 17 版可刷入；出廠 18.21.18 同法（byte 0x12、檔名 18 版）已驗證
 - fpvOS 天空端需眼鏡 Open8030；原廠天空端需 STOCK（r6 可切換）
 
 ## 目錄

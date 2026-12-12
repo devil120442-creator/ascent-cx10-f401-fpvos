@@ -1,0 +1,102 @@
+# fpvOS for CADDX Ascent Goggles CX10 (F401)
+
+[中文版](README.md) | English
+
+Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
+CX10 (F401 V2.0 mainboard, AR9311 platform). Current daily build is
+**lou-base r9**: normal colors and orientation, working keys, and switchable
+radio firmware for stock and fpvOS air units, both verified on hardware.
+
+## History (2026-12-11 to 12-13)
+
+### Stock firmware analysis (Dec 11)
+- Full extraction of stock `Ascent_L_Gnd_18_21_17`: UBI/SquashFS, NAND layout
+  (stock = userapp0, fpvOS = userapp1), 512 MiB DRAM
+- Display chain: 16-bit BT.1120 parallel video output (not MIPI-DSI) →
+  GM8827C TTL-to-LVDS bridge → 1920×1080 panel; i2c4 0x3e LCD bias ±6 V;
+  LCD GPIO sequence VCC→VS→RST→STBYB
+- Keys: front-panel ADC on I2C-1 slave 0x54, 8-key voltage table (the SoC ADC
+  key path is dead code)
+- Radio: reset GPIO3, 3V3 GPIO12, vqmmc GPIO35; all 704 bb_demo register
+  defaults recovered with a RISC-V simulator
+- Stock updates are RSA-2048 signed; fpvOS cannot be installed through the
+  stock update mechanism
+
+### Own build r13–r31 (Dec 12)
+- r13: first successful install (MTD partition parser fix, backend GPT/bank
+  detection)
+- r14: display lit but yellow/purple posterized colors; radio fixed in r19
+  (GPIO35 vqmmc)
+- Excluded one by one: PDWN pin, GM8827C init / 0x39, S45 shape, GPIO41,
+  runtime, straps (105 = UPDN), VO register values (r25), GE2D (r26),
+  modeset timing (r27), persist settings, ADC/MMC builtin (r29/r30),
+  wave5 timing (r31)
+- Own-build color root cause still unknown; kept as background research
+
+### lou A/B and component bisect (Dec 12)
+- carabidulebabat (lou)'s .fwu runs perfectly on this unit. Component
+  bisect: our DTB is innocent (bisect4 normal colors, upside down only
+  because the strap was undriven); the difference is in kernel/rootfs
+
+### lou-base r1–r9 (daily build)
+Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
+- r1: strap hog (orientation), adc-keys node, radio vqmmc — normal colors,
+  dead keys
+- r2: dev runtime with front-panel i2c key path (adc-keys is a dead path)
+- r3: DTB i2c aliases (adapter numbering)
+- r4: boot timing fix (i2c device nodes register late; S62 waits and restarts
+  kestrel) — keys working
+- r5: radio firmware forced to Open8030 (rootfs hardcoded stock bb_demo in
+  `/etc/default/ar9311-radio`, menu setting never applied) + stored settings
+  migration (864p120, 150 mW)
+- r6: switchable STOCK/Open8030 applied at boot (S43 reads receiver.conf);
+  the menu item itself does not respond, PC tool cx10-radio-switch is the
+  working switch
+- r7: bidirectional stored-settings sync (stock 1080p60/25 mW, open8030
+  864p120/150 mW); both air units verified after re-pairing the stock one
+- r8: menu-change watcher with auto-reboot (S63) — but the menu item turns
+  out to be disabled on native SDIO boards (no option list on OK)
+- r9: **long-press REC for 3 seconds** toggles stock/Open8030 and reboots
+  (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
+  recording
+
+### Switching radio firmware
+- STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
+  air unit. Mixing them links but shows no video.
+- On the goggles (r9): long-press REC 3 s → automatic reboot into the other
+  mode; stored video/power settings follow automatically.
+- From a PC: `cx10-radio-switch.exe` (source in `tools/`).
+
+### Air unit
+- Ascent Lite+ on stock 18.21.17 rejects the fpvOS image (based on 18.21.10)
+  as a downgrade (status -6, gehee/fpvOS#32). Workaround: change the ASW
+  header version byte at offset 0x10 (0x0a → 0x11) and rename the file to
+  `Ascent_H_Sky_18_21_17.img`; payload and signature untouched. Same trick
+  verified for a unit shipping with 18.21.18 (byte 0x12,
+  `Ascent_H_Sky_18_21_18.img`).
+- The image content remains fpvOS built on 18.21.10 stock components; only
+  the version label changes.
+
+### Analog receiver feasibility
+AnalogAscention (software analog 5.8 GHz reception) was evaluated for the
+CX10: unlikely feasible — demodulation needs roughly 3.4 Cortex-A55 cores
+at 2 GHz (CX10 is Cortex-A53) and a 17–33 MB/s sample stream (CX10 radio is
+SDIO, ~25 MB/s theoretical). See `docs/analog-ascention-cx10-feasibility.md`.
+
+## Layout
+- `docs/`: history documents (display-bringup, flash-package, port plan,
+  `updates/` per-build notes; English summaries in `docs/README.en.md`)
+- `board-401/`: own-build board files (DTS, S45 panel script, keys/radio
+  JSON, tests)
+- `tools/`: PC one-click tool sources (Go; install/diag/key/link/radio
+  switch; flashing auto-records the UART boot log into a single log file,
+  no confirmation prompts)
+- `lou-base/`, `bisect/`: reproducible packaging scripts
+- `patches/`, `lou-ab-backend/`: upstream integration patches and the
+  compatible install backend
+
+## License and provenance
+fpvOS and lou's fork are GPLv3. The lou-base kernel/rootfs are lou's
+delivered binaries (not included in this repo); request the corresponding
+source from lou before formal redistribution. Stock firmware and exe/fwu
+binaries are not included.
