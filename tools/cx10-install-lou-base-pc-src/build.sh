@@ -1,16 +1,22 @@
 #!/bin/sh
-# 重建 lou-base r15 安裝工具（Windows x64）。
+# 重建 lou-base r18 校準版安裝工具（Windows x64）。
+# 2026-12-13 r18 校準版：r16 基底，DTB temperature 節點加
+# artosyn,vin-channel=<1>、artosyn,vin-ratio-permille=<1000>，
+# 啟用 HUD RX SUPPLY；校準版 ratio=1.0，in0_input/HUD 顯示的是
+# ADC pin mV（非供電電壓，讀值偏低為正常），供 cx10-vin-calib
+# 量測分壓比後再做正式 r18。其餘與 r16 完全相同（kernel/rootfs
+# byte-identical）。r17 HUD 改動已取消，不含反烏龜/GPS。
 # 基底：lou kernel+rootfs + 我們 dtb（lou identity shim + strap hog + adc-keys
 # + i2c1/i2c4 aliases 固定 bus 編號，r3 修按鍵錯 bus），runtime 換 dev 版
 # （gnd401 前板按鍵 i2c-1 0x54；adc-keys/SoC ADC 為原廠死路徑）。
 # backend 用 lou-ab 相容版（entry goggles-l.dtb、self-verify）。
 set -e
 cd "$(dirname "$0")"
-FWU=../../analysis/lou-base/fpvos-cx10-lou-base-r15.fwu
+FWU=../../analysis/lou-base/fpvos-cx10-lou-base-r18-calib.fwu
 BACKEND=../lou-ab-backend/fpvos-update-lou-ab
-RELEASE=lou-base-r15
-TITLE="lou 版基底正式版 r15（中文化+DVR解鎖自動錄影+韌體顯示同步+DVR回放全格式+影像設定修復）"
-NOTE="驗證：選單繁體中文；DVR解鎖自動錄影開關；長按REC切stock後選單顯示STOCK。異常刷 cx10-install-lou.exe 回 lou 全版。"
+RELEASE=lou-base-r18-calib
+TITLE="lou 版基底 r18 校準版（r16+啟用HUD RX SUPPLY，ratio=1000顯示ADC pin mV，非正式版）"
+NOTE="校準版：HUD RX SUPPLY 顯示 ADC pin 電壓（偏低正常）。刷後電表量供電電壓，跑 cx10-vin-calib.exe 算 ratio 回報，再做正式 r18。異常刷 cx10-install-lou.exe 回 lou 全版。"
 OUT=../cx10-install-lou-base.exe
 mkdir -p embedded
 cp "$BACKEND" embedded/backend
@@ -22,8 +28,8 @@ cp "$FWU" embedded/firmware.fwu
   echo "const wantBackendSHA256 = \"$(sha256sum embedded/backend | cut -d' ' -f1)\""
   echo "const wantFirmwareSHA256 = \"$(sha256sum embedded/firmware.fwu | cut -d' ' -f1)\""
 } > embedded_hashes.go
-TITLE_EN="lou-base formal r15 (Chinese UI + DVR auto-record + fw display sync + DVR playback all formats + video controls fix) [English version]"
-NOTE_EN="Verify: Chinese menu UI, DVR Auto Record toggle, STOCK display after REC-hold switch. [English version]"
+TITLE_EN="lou-base r18 CALIBRATION (r16 + HUD RX SUPPLY enabled, ratio=1000 shows ADC pin mV, not final) [English version]"
+NOTE_EN="Calibration build: HUD RX SUPPLY shows ADC pin voltage (reads low, expected). Measure supply with a multimeter, run cx10-vin-calib-en.exe, report ratio for final r18. [English version]"
 {
   echo "//go:build !en"
   echo

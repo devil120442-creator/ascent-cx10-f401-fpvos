@@ -2,4 +2,4 @@
 package main
 
 const wantBackendSHA256 = "ad0aa37cfc12356da20cec94f60957de401414c7f605e522b276193f9fa2c07c"
-const wantFirmwareSHA256 = "2fb7ffbace223cff0830ba0a07a5258dbb5d1a25dcd84c0fb829ae8b771e84a4"
+const wantFirmwareSHA256 = "502ba4c47928407e5a7aa7afc3b824886d3cf64841dbb29278db9bee9d961a4d"
