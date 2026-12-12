@@ -1,16 +1,16 @@
 #!/bin/sh
-# 重建 lou-base r6 安裝工具（Windows x64）。
+# 重建 lou-base r7 安裝工具（Windows x64）。
 # 基底：lou kernel+rootfs + 我們 dtb（lou identity shim + strap hog + adc-keys
 # + i2c1/i2c4 aliases 固定 bus 編號，r3 修按鍵錯 bus），runtime 換 dev 版
 # （gnd401 前板按鍵 i2c-1 0x54；adc-keys/SoC ADC 為原廠死路徑）。
 # backend 用 lou-ab 相容版（entry goggles-l.dtb、self-verify）。
 set -e
 cd "$(dirname "$0")"
-FWU=../../analysis/lou-base/fpvos-cx10-lou-base-r6.fwu
+FWU=../../analysis/lou-base/fpvos-cx10-lou-base-r7.fwu
 BACKEND=../lou-ab-backend/fpvos-update-lou-ab
-RELEASE=lou-base-r6
-TITLE="lou 版基底正式版 r6（radio firmware 可切換（選單 STOCK/OPEN8030 + 重開機））"
-NOTE="驗證：顏色/方向/按鍵正常；選單 RADIO > VRX Radio Firmware 切換後重開機，boot log cx10-radio-fw 行與 dmesg 上傳對應 firmware（stock=bb_demo 配原廠天空端，open8030 配 fpvOS 天空端）。異常刷 cx10-install-lou.exe 回 lou 全版。"
+RELEASE=lou-base-r7
+TITLE="lou 版基底正式版 r7（radio 切換同步 stored 設定組）"
+NOTE="驗證：切 STOCK 重開機配原廠天空端、切 OPEN8030 配 fpvOS 天空端，boot log cx10-settings-migrate mode 與設定組對應。異常刷 cx10-install-lou.exe 回 lou 全版。"
 OUT=../cx10-install-lou-base.exe
 mkdir -p embedded
 cp "$BACKEND" embedded/backend
