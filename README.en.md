@@ -3,9 +3,12 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Current daily build is
-**lou-base r9**: normal colors and orientation, working keys, and switchable
-radio firmware for stock and fpvOS air units, both verified on hardware.
+CX10 (F401 V2.0 mainboard, AR9311 platform). Current daily build is **lou-base r23**: Chinese menu, DVR
+auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
+mode + live power), GE2D all-resolution HUD export, DVR Source FPV/SCREEN,
+numbered filenames, in-menu clock setting. The r24 recording-fix build
+failed to link on hardware, so we rolled back to r23 while r25 is being
+fixed. Fallback: r20.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -63,6 +66,20 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
 - r9: **long-press REC for 3 seconds** toggles stock/Open8030 and reboots
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
+
+### lou-base r10–r24 (Dec 13)
+- r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
+- r16b: record delay, no-link record block, link-loss continue (r16 black
+  screen fixed; r17 HUD metric-ID overflow reverted)
+- r18d: HUD GPS/ARMED/goggles-voltage calibration
+- r19–r20: GE2D, all-resolution HUD export, DVR SCREEN, 5 s seek steps,
+  auto-standby persistence
+- r21–r22: non-60 fps picture loss (screen-lock trim), 120 pacing, SCREEN
+  30 fps load cap, in-menu clock, numbered filenames
+- r23: HUD link mode + live TX power
+- r24: recording fix (numbered max+1, separated storage errors, no-SD
+  guard), but the video link failed on hardware — rolled back to r23, r25
+  fix in progress; link-delay/signal evaluation in docs/updates
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS

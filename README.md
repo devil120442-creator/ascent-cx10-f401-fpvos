@@ -3,7 +3,7 @@
 中文版 | [English](README.en.md)
 
 CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植歷程與工具。
-目前日常版 **lou-base r9**（長按 REC 3 秒切換原廠/Open8030）：顏色、方向、按鍵、圖傳（原廠與 fpvOS 天空端可切換）皆正常，雙天空端實測通過。
+目前日常版 **lou-base r23**：中文選單、DVR 自動錄影/延時、HUD（GPS 時速/高度、ARMED、眼鏡電壓、圖傳模式+即時功率）、GE2D 全解析度 HUD 匯出、DVR Source FPV/SCREEN、編號檔名、選單調時。r24 錄影修復版實機圖傳無法連線，已退回 r23，r25 修復中；回復保留 r20。
 
 ![CX10 F401 V2.0 主板與 USB 小板](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -37,6 +37,15 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - r7：stored 設定雙向同步（stock 1080p60/25mW、open8030 864p120/150mW）；原廠天空端重新配對後正常，雙天空端皆有影像
 - r8：選單變更監看自動重開機（S63）；但選單項在 native SDIO 板被禁用（按 OK 無選項列表）
 - r9：**長按 REC 3 秒**切換 stock/Open8030 自動重開機（S64 輪詢前板 ADC），不靠 PC；副作用同時觸發錄影開關
+
+### lou-base r10–r24（12-13）
+- r10–r15：解鎖自動錄影、中文選單、回放全格式、864p 可選修正
+- r16b：錄影延時、未連接禁錄、斷訊續錄（r16 黑畫面修復、r17 HUD metric ID 超限取消）
+- r18d：HUD GPS/ARMED/眼鏡電壓校準
+- r19–r20：GE2D、全解析度 HUD 匯出、DVR SCREEN、快進每撥 5 秒、自動待機持久化
+- r21–r22：非60畫面消失（screen lock trim）、120 pacing、SCREEN 30fps 降載、選單調時、編號檔名
+- r23：HUD 圖傳模式+即時功率
+- r24：錄影修復（編號 max+1、storage 錯誤分開、no-sd 防護），但實機圖傳無法連線，已退回 r23，r25 修復中；連線慢/訊號品質評估見 docs/updates
 
 ### 天空端
 - Ascent Lite+ 原廠 18.21.17 刷 fpvOS 映像（基底 18.21.10）被降級檢查拒絕（status -6，gehee/fpvOS#32）；改 ASW header 版本 byte 0x0a→0x11 + 檔名改 17 版可刷入；出廠 18.21.18 同法（byte 0x12、檔名 18 版）已驗證
