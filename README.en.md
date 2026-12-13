@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r30**, with the r31 packaging script synced (not yet hardware-confirmed): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r34** (SCREEN recording still lags on hardware, live view too; FPV mode is fine): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), GE2D all-resolution HUD export, DVR Source FPV/SCREEN,
 numbered filenames, in-menu clock setting, goggles-global air-unit
@@ -13,8 +13,7 @@ recording was still unusable; r26, r27 and r28 still did not record
 on hardware, so r29 fixes the dead Record key and the S62 restart
 breaking the front panel, r30 enables the SCREEN HEVC encoder
 (DTB `artosyn,enable-encoder`, plus an FPV-recording fallback when no
-encoder is found), and the r31 script addresses arm-instant short
-clips and the missing VRX temperature (see below). Fallback: r23.
+encoder is found), r31 addresses arm-instant short clips and the missing VRX temperature, r32 fixes the SCREEN time base, and r33/r34 cut compose load but still lag on hardware (see below). Fallback: r23.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -73,7 +72,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r31 (Dec 13)
+### lou-base r10–r34 (Dec 13)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -124,10 +123,25 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   encoder is found. See
   docs/updates/UPDATE-2026-12-13-record-force-log.md for the
   forced-trigger log analysis
-- r31 (packaging script, not yet hardware-confirmed): arm-instant
-  short clips (disarm debounce, SCREEN waits for a stable decoded
-  size, stall statistics in the log, FPV fallback keeps auto-record)
-  and VRX temperature (load the existing ar9311_temp module)
+- r31: arm-instant short clips (disarm debounce, SCREEN waits for a
+  stable decoded size) and VRX temperature (cause: ar9311_temp module
+  was never loaded; fix: modprobe it); on hardware the recording was
+  still a 0 MiB instant clip
+- r32: cause — SCREEN treated the live frame pts (air-unit frame
+  counter) as microseconds, so the 30 fps throttle waited 33333
+  frames before encoding a second frame; fix — use dec_end_ts
+  (monotonic microseconds) as the time base. On hardware it became
+  one frame every 1-2 seconds
+- r33: cause — each frame copied the HUD overlay into an uncached DRM
+  dumb buffer and scanned the whole surface back pixel by pixel;
+  fix — sparse blending from cached RAM. Audio: neither FPV nor
+  SCREEN records an audio track (no such native feature). On
+  hardware SCREEN recording and the live view both lagged; FPV was
+  completely fine
+- r34: cause — each encoded frame copied the 8.3 MB overlay inside a
+  shared mutex (priority inversion); fix — throttle HUD rebuilds to
+  250 ms and cache the decoder mapping. Still lags on hardware
+  (recording and live view); awaiting log analysis
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
