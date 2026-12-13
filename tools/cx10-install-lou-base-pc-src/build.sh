@@ -1,22 +1,20 @@
 #!/bin/sh
-# 重建 lou-base r18 校準版安裝工具（Windows x64）。
-# 2026-12-13 r18 校準版：r16 基底，DTB temperature 節點加
-# artosyn,vin-channel=<1>、artosyn,vin-ratio-permille=<1000>，
-# 啟用 HUD RX SUPPLY；校準版 ratio=1.0，in0_input/HUD 顯示的是
-# ADC pin mV（非供電電壓，讀值偏低為正常），供 cx10-vin-calib
-# 量測分壓比後再做正式 r18。其餘與 r16 完全相同（kernel/rootfs
-# byte-identical）。r17 HUD 改動已取消，不含反烏龜/GPS。
+# 重建 lou-base r16 安裝工具（Windows x64）——目前版／回復版。
+# 2026-12-13：r18 校準版（DTB vin-channel）兩次黑畫面（r18/r18b），
+# 取消 DTB vin 方案，install exe 換回內嵌 r16 .fwu 讓畫面回復。
+# 眼鏡電壓改方案 B：userspace 讀 ADC，不改 DTB（待實作）。
+# r17 HUD 改動已取消，不含反烏龜/GPS。
 # 基底：lou kernel+rootfs + 我們 dtb（lou identity shim + strap hog + adc-keys
 # + i2c1/i2c4 aliases 固定 bus 編號，r3 修按鍵錯 bus），runtime 換 dev 版
 # （gnd401 前板按鍵 i2c-1 0x54；adc-keys/SoC ADC 為原廠死路徑）。
 # backend 用 lou-ab 相容版（entry goggles-l.dtb、self-verify）。
 set -e
 cd "$(dirname "$0")"
-FWU=../../analysis/lou-base/fpvos-cx10-lou-base-r18-calib.fwu
+FWU=../../analysis/lou-base/fpvos-cx10-lou-base-r16.fwu
 BACKEND=../lou-ab-backend/fpvos-update-lou-ab
-RELEASE=lou-base-r18-calib
-TITLE="lou 版基底 r18 校準版（r16+啟用HUD RX SUPPLY，ratio=1000顯示ADC pin mV，非正式版）"
-NOTE="校準版：HUD RX SUPPLY 顯示 ADC pin 電壓（偏低正常）。刷後電表量供電電壓，跑 cx10-vin-calib.exe 算 ratio 回報，再做正式 r18。異常刷 cx10-install-lou.exe 回 lou 全版。"
+RELEASE=lou-base-r16
+TITLE="lou 版基底 r16（目前版／黑畫面回復版：中文選單+自動錄影+錄影延時）"
+NOTE="r16 為目前版。r18 校準版黑畫面者刷此版回復畫面。異常刷 cx10-install-lou.exe 回 lou 全版。"
 OUT=../cx10-install-lou-base.exe
 mkdir -p embedded
 cp "$BACKEND" embedded/backend
@@ -28,8 +26,8 @@ cp "$FWU" embedded/firmware.fwu
   echo "const wantBackendSHA256 = \"$(sha256sum embedded/backend | cut -d' ' -f1)\""
   echo "const wantFirmwareSHA256 = \"$(sha256sum embedded/firmware.fwu | cut -d' ' -f1)\""
 } > embedded_hashes.go
-TITLE_EN="lou-base r18 CALIBRATION (r16 + HUD RX SUPPLY enabled, ratio=1000 shows ADC pin mV, not final) [English version]"
-NOTE_EN="Calibration build: HUD RX SUPPLY shows ADC pin voltage (reads low, expected). Measure supply with a multimeter, run cx10-vin-calib-en.exe, report ratio for final r18. [English version]"
+TITLE_EN="lou-base r16 (current / black-screen recovery: zh menu + auto-record + record delay) [English version]"
+NOTE_EN="r16 is the current version. Flash this to recover from the r18 calibration black screen. [English version]"
 {
   echo "//go:build !en"
   echo

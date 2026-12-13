@@ -75,3 +75,40 @@ dtc 反編譯 diff 驗證僅新增兩行 vin 屬性。
 - 修法：S62 強化（等 i2c 節點上限 60s→120s、記錄 adapter 清單、bias 晚設或 ADC unavailable 都重啟 kestrel），kernel/DTB 與 r18 校準版 byte-identical（vin ch1 ratio1000 保留）。
 - 打包腳本 `analysis/lou-base/make-lou-base-r18b.py`；fwu SHA-256 `502ba4c4…961a4d`；install exe SHA-256 `082d4657…3799c`（英文版 `4b6027f8…5909`），go vet 中/英、go test PASS。
 - 裝置 SSH 仍可連（192.168.3.1），直接雙擊新 exe 刷修復版；開機等背光後 10–20 秒、panel-fix 最多再等約 1 分鐘判讀。
+
+## r18b 仍黑畫面（2026-12-13 10:55）→ 回 r16 + 方案 B
+
+- install 成功（fwu `502ba4c4…961a4d` 與交付一致），boot log 無
+  `cx10-panel-fix` 行。注意：所有正常版（r15/r17）log 也無
+  panel-fix 行——S62 背景執行、UART 錄製在 console prompt/60s
+  截斷前未及輸出，不能以此判 S62 未執行。
+- S45 `/dev/i2c-4 not present` 警告正常版亦有（deferred probe），
+  非 r18 獨有。DTB diff vs r16 僅 vin 兩屬性（aliases/i2c4 okay
+  皆在）；kernel/rootfs 除 S62 外與 r16 相同。兩次黑畫面
+  （r18、r18b）共同變因只剩 DTB vin 屬性啟用
+  `ar9311_temp` vin 路徑。
+- 反組譯 `ar9311_temp.ko`：probe vin 分支寫 ADC 暫存器
+  （window `0xa108000`：`+0x200=0`、`+0x2c` 清 bit3、
+  `+0x18=1`、`+0x00` set bit7），`ar9311_adc_code`：
+  `+0x24`=通道、`+0x18` 0/1 啟停、`+0x210 & 0x3ff` 資料
+  （10-bit，64 取樣去頭尾平均）。vin 啟用是否干擾 i2c4 probe
+  或 kestrel HUD 路徑，未證實，需黑畫面狀態 diag log。
+- 處置：install exe 換回內嵌 r16 .fwu
+  （`72883b12…cf9a7`）回復畫面；DTB vin 方案取消。
+- 診斷工具 `cx10-vin-diag.exe`（中/英，唯讀 SSH）：黑畫面狀態
+  先跑，收集 i2c 節點、bias 0x3e、panel ADC、hwmon、DT vin、
+  kestrel panel log、dmesg、ADC 暫存器 devmem 唯讀值。
+- 方案 B（userspace 讀 ADC，不改 DTB）：devmem 已在 rootfs；
+  以同一暫存器序列讀 ch1 raw code，校準分壓後由 kestrel
+  runtime 或 daemon 顯示 RX SUPPLY。注意與 kernel temp 讀取
+  共用 ADC 無鎖，偶發讀值干擾需評估；且 ADC 序列本身是否
+  造成黑畫面，須在 r16 畫面正常時先小步驗證再整合。
+- 補充：`ar9311_temp.c` 原始碼在
+  `.fpvos-build/br-external/package/ar9311-temp/src/`，與 .ko
+  反組譯一致（ADC_RESET 0x200、ADC_SAMPLE 0x18、ADC_CHAN 0x24、
+  ADC_CALIB 0x2c bit3 reference、ADC_DATA 0x210；pin mV =
+  887 + (code-ref)*1.98，ref 為 probe 時 reference code）。
+  kestrel `ascent_main.cpp` 以 hwmon `in0_input` 是否存在決定
+  RX SUPPLY。方案 B 優先改 kestrel runtime：in0 不存在時
+  userspace `/dev/mem` 同序列讀 ch1（含 reference 校準），
+  ratio 由設定檔提供，不改 DTB、不需 daemon/bind-mount。
