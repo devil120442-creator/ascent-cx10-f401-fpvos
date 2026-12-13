@@ -3,17 +3,17 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r36** (not yet hardware-confirmed; r35 SCREEN recording still lags on hardware, live view too; FPV mode is fine): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r39** (not yet hardware-confirmed; r38 export failed on hardware: the 864p glyph atlas was not in the loader whitelist and full-width punctuation was filtered out of the baked font; r39 fixes both): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
-mode + live power), GE2D all-resolution HUD export, DVR Source FPV/SCREEN,
-numbered filenames, in-menu clock setting, goggles-global air-unit
-settings. r25 is hardware-confirmed to link again (r24 link failure cause:
+mode + live power), fixed FPV full-resolution recording, gallery HUD export
+(multi-select/select-all, replaces the original file), numbered filenames,
+in-menu clock setting, goggles-global air-unit settings. r25 is hardware-confirmed to link again (r24 link failure cause:
 runtime rebuilt with zig/clang; fix: proper aarch64-gcc rebuild), but
 recording was still unusable; r26, r27 and r28 still did not record
 on hardware, so r29 fixes the dead Record key and the S62 restart
 breaking the front panel, r30 enables the SCREEN HEVC encoder
 (DTB `artosyn,enable-encoder`, plus an FPV-recording fallback when no
-encoder is found), r31 addresses arm-instant short clips and the missing VRX temperature, r32 fixes the SCREEN time base, r33–r35 cut compose load but still lag on hardware, and r36 switches SCREEN recording to half resolution at 15 fps and unpins the decoder buffers (see below). Fallback: r23.
+encoder is found), r31 addresses arm-instant short clips and the missing VRX temperature, r32 fixes the SCREEN time base, r33–r35 cut compose load but still lag on hardware, r36 switches SCREEN recording to half resolution at 15 fps and unpins the decoder buffers, r37 drops SCREEN direct recording for fixed FPV full-resolution recording and completes gallery HUD export (multi-select/select-all), r38 makes export replace the original file and fixes the CJK font subset, and r39 fixes the 864p glyph atlas and missing full-width punctuation (see below). Fallback: r23.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -72,7 +72,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r36 (Dec 13)
+### lou-base r10–r39 (Dec 13–14)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -156,6 +156,22 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   15 fps without pinning, record large sources at half resolution
   (1536x864 → 768x432@15 fps; FPV stays full quality), a 55 ms
   duty cycle to keep the live view first, and per-stage timing logs
+- r37: per user direction, SCREEN direct recording is dropped; recording
+  is fixed to FPV full resolution (SCREEN live compose pins decoder
+  buffers and uses over half of the dual-core A53, proven r33–r36).
+  Gallery HUD export already existed; r37 completes it: encoder node
+  re-checked live, CPU compose instead of GE2D, 60 fps export cap, plus
+  new multi-select/select-all export queue
+- r38: gallery showed `?` for missing glyphs (CJK subset only scanned 4
+  translation files, missing r37 strings; fix: scan all sources,
+  294 → 325 chars); export now replaces the original file in place
+  (no more `exports/` folder) with large Chinese done/failed messages,
+  and deletes the telemetry sidecar so HUD cannot be burned twice
+- r39 (not yet hardware-confirmed): hardware export failed with
+  `Invalid Betaflight glyph atlas` (864p atlas 28x43 not in the loader
+  whitelist; fix: accept all baked sizes) and full-width punctuation
+  showed as OO (font bake only kept ord>=0x2E80; fix: also keep
+  U+FF00–FFEF)
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
