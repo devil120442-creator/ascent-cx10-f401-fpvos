@@ -1,0 +1,52 @@
+//go:build !en
+
+package main
+
+const (
+	msgTitle      = " CX10 錄影診斷＋SSH 強制觸發 v2（會實際錄約 10 秒再停止）"
+	msgReadOnly   = " 先開天空端連上圖傳（有畫面）再執行；SSH 收集證據後強制觸發錄影"
+	msgPressEnter = "按 Enter 關閉..."
+	msgNoConnect  = "連不上：檢查 USB 線/供電、Windows USB 網路驅動，眼鏡需開機進 fpvOS"
+	msgDone       = "完成，把 log 傳回判讀："
+	msgVerdict    = "判讀摘要（詳細證據看上方各節）"
+
+	vNoMount             = "[SD-NOT-MOUNTED] /mnt/sd 未掛載 → recordings 落到 /run/kestrel-gnd/no-sd，storage_ready=false，畫面應顯示 Recording storage unavailable，不能錄影"
+	vMultiFS             = "[SD-MULTI-FS] 偵測到 %d 個支援檔案系統（vfat/exfat/ext4）：S45ar9311-sd 只在恰好 1 個時掛載 → 備份後把卡做成單一 exFAT 分割"
+	vNoFS                = "[SD-NO-FS] 有 mmcblk 裝置但 0 個支援檔案系統：卡未格式化或格式不支援（NTFS 等）→ 備份後格式化為單一 exFAT 分割"
+	vNoCard              = "[SD-NO-CARD] 沒有 mmcblk 裝置：卡未偵測到 → 重新插拔/換卡/清接點，看 dmesg mmc 行"
+	vMountRO             = "[SD-READONLY] /mnt/sd 掛成 ro（errors=remount-ro 已觸發，檔案系統有錯誤）→ 備份資料後在 PC 檢查修復或重新格式化 exFAT"
+	vMountRW             = "[SD-OK] /mnt/sd 已 rw 掛載"
+	vArgNoSD             = "[REC-DIR-NOSD] kestrel --recordings 指向 no-sd：kestrel 啟動時 /mnt/sd/fpvos/recordings 建不了或 symlink 指向卡外（on_card 檢查擋下）→ 看 ls -la /mnt/sd/fpvos 是否為 symlink/唯讀/損壞，修好後重開機（目錄只在 kestrel 啟動時決定）"
+	vArgSD               = "[REC-DIR-OK] kestrel --recordings = /mnt/sd/fpvos/recordings（正確）"
+	vArgMissing          = "[KESTREL-NOT-RUNNING] 找不到 kestrel 程序/cmdline：接收程式沒在跑，先看 kestrel log 節"
+	vWriteOK             = "[WRITE-OK] 1MB 測試寫入+sync+刪除成功：SD 寫入層正常"
+	vWriteFail           = "[WRITE-FAIL] 測試寫入失敗，看上方 errno：No space left=卡滿；Read-only=唯讀；Input/output error=卡/接點硬體問題，換卡"
+	vWriteSkipNotRW      = "[WRITE-SKIP] 未做寫入測試：SD 未 rw 掛載（not-rw-mounted），避免寫進 RAM rootfs 誤判"
+	vWriteSkipDirMissing = "[WRITE-SKIP] 未做寫入測試：recordings 目錄不存在（recordings-dir-missing）"
+	vWriteSkipExists     = "[WRITE-SKIP] 未做寫入測試：測試檔已存在（test-file-already-exists）——這是殘留檔，不是 SD 未掛載/目錄不存在；v2 已改唯一檔名並自動清殘留，重跑應可測"
+	vWriteSkipUnknown    = "[WRITE-SKIP] 未做寫入測試：原因看上方 WRITE_TEST=SKIP 行"
+	vWriteStaleCleaned   = "[WRITE-STALE-CLEANED] 已安全刪除 recordings 內殘留的 .cx10-write-test（確切路徑、一般檔案）"
+	vWriteStaleKept      = "[WRITE-STALE-KEPT] .cx10-write-test 存在但不是一般檔案（symlink/目錄），未刪除，請人工確認；寫入測試改用唯一檔名"
+	vAllStorageOK        = "[STORAGE-OK] 掛載/目錄/寫入都正常 → 問題不在儲存層，看 DVR 設定節與 kestrel log 錄影行（設定關閉、arm 自動錄影條件、編碼器錯誤）"
+	vFull                = "[SD-FULL?] df 顯示 /mnt/sd 使用率接近 100%，清舊錄影或換大卡"
+
+	msgForceTitle  = "SSH 強制觸發錄影（繞過前面板 REC）"
+	msgGalleryWarn = "注意：目前在相簿場景，record 鍵是相簿功能；請先回即時畫面再跑一次"
+	msgPressREC    = ">>> 現在請按眼鏡實體 REC 鍵一次（20 秒內），工具正在看 log <<<"
+	msgWaitVideo   = ">>> 目前無影像（video_fps=0）：請開天空端、等畫面出來，工具最多等 60 秒 <<<"
+	msgVideoReady  = "影像已出現（video_fps>0），開始強制觸發"
+
+	vAlreadyRecording  = "[FORCE-SKIP] 已經在錄影中，不觸發以免停掉；先停錄影再跑"
+	vForceOK           = "[FORCE-OK] SSH 強制觸發成功開始錄影 → 錄影路徑（儲存/編碼）正常，問題在前面板 REC 按鍵路徑"
+	vForceStopped      = "[FORCE-STOP-OK] 已停止並存檔，看上方 ls 檔案大小"
+	vForceStopFail     = "[FORCE-STOP-FAIL] 停止觸發後仍顯示錄影中，請按實體 REC 停止並回報"
+	vNoVideo           = "[NO-VIDEO] 無影像（video_fps=0 / No video link）被防誤按擋下：這是正確阻擋，不是錄影路徑/儲存/按鍵故障。先確認天空端開機、畫面出來、等連線穩定 10-20 秒再跑"
+	vForceNoStorage    = "[FORCE-NO-STORAGE] 被擋：storage unavailable → 看上方 SD 判讀"
+	vForcePlayback     = "[FORCE-PLAYBACK] 被擋：Playback busy → 先離開相簿播放再跑"
+	vForceDeadKey      = "[FORCE-DEAD-KEY] 有影像時 record 鍵有送達（keys 計數增加）但沒進錄影邏輯（無 record: toggle log）→ r28 以前 controller 死鍵 bug，刷 r29 修復（無影像時不會給此判讀）"
+	vForceUnknown      = "[FORCE-UNKNOWN] 強制觸發未開始錄影，原因看上方 log 節"
+	vPanelOK           = "[PANEL-OK] 實體 REC 有開始錄影 → 前面板按鍵正常"
+	vPanelStopManual   = "[PANEL-STOP] socket 停不掉，請再按一次實體 REC 停止"
+	vPanelSeenNoRecord = "[PANEL-SEEN] log 有 panel: key=rec 但沒錄影 → 按鍵有到，錄影邏輯擋下，看 record: toggle 行的 storage/video/arm 值"
+	vPanelNotSeen      = "[PANEL-NOT-SEEN] 20 秒內 log 無 panel: key=rec → 前面板 ADC 未恢復/按鍵全死，看 panel: ADC 行（unavailable/flock/open errno）；若沒按 REC 請重跑並按"
+)

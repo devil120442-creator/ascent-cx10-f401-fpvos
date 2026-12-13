@@ -3,15 +3,16 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r27** (not yet hardware-confirmed): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r29** (not yet hardware-confirmed): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), GE2D all-resolution HUD export, DVR Source FPV/SCREEN,
 numbered filenames, in-menu clock setting, goggles-global air-unit
 settings. r25 is hardware-confirmed to link again (r24 link failure cause:
 runtime rebuilt with zig/clang; fix: proper aarch64-gcc rebuild), but
-recording was still unusable; r26 still did not record on hardware, so
-r27 fixes SD mounting / recording directory and adds a one-click
-recording diagnostic tool (see below). Fallback: r23.
+recording was still unusable; r26, r27 and r28 still did not record
+on hardware, so r29 fixes the dead Record key and the S62 restart
+breaking the front panel, and adds the cx10-record-force
+forced-trigger diagnostic tool (see below). Fallback: r23.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -70,7 +71,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r27 (Dec 13)
+### lou-base r10–r29 (Dec 13)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -94,12 +95,26 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   Air-unit settings (power/resolution/refresh/channel) are now
   goggles-global and auto-applied on link, no per-air-unit setup;
   still did not record on hardware
-- r27 (not yet hardware-confirmed): cause — the recordings directory is
+- r27: cause — the recordings directory is
   fixed at boot; S45 rejected multi-partition SD cards and a mount race
   pinned recordings to no-sd, so REC was always blocked; fix — S45
   mounts the largest partition, startup retries the mount, errors show
   on-screen notices, plus the cx10-record-diag one-click diagnostic
-  tool (Chinese/English versions)
+  tool (Chinese/English versions); the on-device diagnostic showed
+  storage healthy but REC never reaching the recording logic
+- r28: cause — the front-panel ADC was opened only once at startup, so
+  late /dev/i2c-1 registration killed all keys (including REC) for the
+  session, and SCREEN waited for its first frame with no timeout,
+  failing silently; fix — the ADC retries opening every second and
+  recovers by itself, SCREEN times out after 5 s with an on-screen
+  error and falls back to FPV recording. Still could not record on
+  hardware
+- r29 (not yet hardware-confirmed): cause — the SSH/evdev Record key
+  was a dead key that silently did nothing, and S62 restarting kestrel
+  left the front-panel flock held so all keys died; fix — Record takes
+  the same path as the physical REC key, S62 no longer restarts
+  kestrel, plus the cx10-record-force forced-trigger diagnostic
+  (Chinese/English versions)
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS

@@ -1,0 +1,52 @@
+//go:build en
+
+package main
+
+const (
+	msgTitle      = " CX10 recording diagnostic + SSH force-trigger v2 [English version] (records ~10 s, then stops)"
+	msgReadOnly   = " Connect the air unit first (live picture), then run; SSH collects evidence and force-triggers recording"
+	msgPressEnter = "Press Enter to close..."
+	msgNoConnect  = "Cannot connect: check USB cable/power and USB network driver; goggles must be booted into fpvOS"
+	msgDone       = "Done, send back the log:"
+	msgVerdict    = "Verdict summary (see sections above for evidence)"
+
+	vNoMount             = "[SD-NOT-MOUNTED] /mnt/sd is not mounted -> recordings falls back to /run/kestrel-gnd/no-sd, storage_ready=false, UI should show Recording storage unavailable; recording impossible"
+	vMultiFS             = "[SD-MULTI-FS] %d supported filesystems (vfat/exfat/ext4) found: S45ar9311-sd mounts only when exactly 1 exists -> back up and make the card a single exFAT partition"
+	vNoFS                = "[SD-NO-FS] mmcblk device present but 0 supported filesystems: card unformatted or unsupported format (e.g. NTFS) -> back up and format as single exFAT partition"
+	vNoCard              = "[SD-NO-CARD] No mmcblk device: card not detected -> reseat/replace card, clean contacts, check dmesg mmc lines"
+	vMountRO             = "[SD-READONLY] /mnt/sd mounted ro (errors=remount-ro triggered, filesystem errors) -> back up, check/repair on PC or reformat exFAT"
+	vMountRW             = "[SD-OK] /mnt/sd mounted rw"
+	vArgNoSD             = "[REC-DIR-NOSD] kestrel --recordings points to no-sd: at kestrel start /mnt/sd/fpvos/recordings could not be created or a symlink points off-card (on_card check) -> check ls -la /mnt/sd/fpvos for symlink/read-only/corruption, fix then reboot (directory is decided only at kestrel start)"
+	vArgSD               = "[REC-DIR-OK] kestrel --recordings = /mnt/sd/fpvos/recordings (correct)"
+	vArgMissing          = "[KESTREL-NOT-RUNNING] No kestrel process/cmdline found: receiver not running, see kestrel log section"
+	vWriteOK             = "[WRITE-OK] 1MB test write+sync+delete succeeded: SD write path OK"
+	vWriteFail           = "[WRITE-FAIL] Test write failed, see errno above: No space left=card full; Read-only=read-only; Input/output error=card/contact hardware problem, replace card"
+	vWriteSkipNotRW      = "[WRITE-SKIP] Write test not run: SD not rw-mounted (not-rw-mounted); avoids writing into RAM rootfs and misjudging"
+	vWriteSkipDirMissing = "[WRITE-SKIP] Write test not run: recordings directory missing (recordings-dir-missing)"
+	vWriteSkipExists     = "[WRITE-SKIP] Write test not run: test file already exists (test-file-already-exists) -- a leftover file, not an unmounted SD/missing directory; v2 uses a unique filename and auto-cleans the leftover, rerun should test"
+	vWriteSkipUnknown    = "[WRITE-SKIP] Write test not run: see the WRITE_TEST=SKIP line above for the reason"
+	vWriteStaleCleaned   = "[WRITE-STALE-CLEANED] Safely removed leftover .cx10-write-test in recordings (exact path, regular file)"
+	vWriteStaleKept      = "[WRITE-STALE-KEPT] .cx10-write-test exists but is not a regular file (symlink/dir); left in place, check manually; write test used a unique filename"
+	vAllStorageOK        = "[STORAGE-OK] Mount/directory/write all OK -> problem is not storage; check DVR settings section and kestrel log recording lines (setting off, arm auto-record conditions, encoder errors)"
+	vFull                = "[SD-FULL?] df shows /mnt/sd near 100% used; delete old recordings or use a bigger card"
+
+	msgForceTitle  = "SSH force-trigger recording (bypasses front-panel REC)"
+	msgGalleryWarn = "Note: gallery scene; record key is a gallery action there. Return to live view and run again"
+	msgPressREC    = ">>> Press the physical REC button on the goggles once now (within 20 s); watching the log <<<"
+	msgWaitVideo   = ">>> No video yet (video_fps=0): power the air unit and wait for picture; waiting up to 60 s <<<"
+	msgVideoReady  = "Video present (video_fps>0); force-triggering now"
+
+	vAlreadyRecording  = "[FORCE-SKIP] Already recording; not toggling. Stop recording and run again"
+	vForceOK           = "[FORCE-OK] SSH force-trigger started recording -> recording path (storage/encoder) OK; fault is in the front-panel REC path"
+	vForceStopped      = "[FORCE-STOP-OK] Stopped and saved; check file size in ls above"
+	vForceStopFail     = "[FORCE-STOP-FAIL] Still recording after stop trigger; press physical REC to stop and report"
+	vNoVideo           = "[NO-VIDEO] No picture (video_fps=0 / No video link) blocked by the anti-mispress guard: correct behaviour, not a recording/storage/key fault. Power the air unit, wait for picture and a stable link (10-20 s), then run again"
+	vForceNoStorage    = "[FORCE-NO-STORAGE] Blocked: storage unavailable -> see SD verdict above"
+	vForcePlayback     = "[FORCE-PLAYBACK] Blocked: Playback busy -> leave gallery playback and run again"
+	vForceDeadKey      = "[FORCE-DEAD-KEY] With video present, record key arrived (keys count rose) but never reached recording logic (no record: toggle log) -> pre-r29 controller dead-key bug; flash r29 (never reported when there is no video)"
+	vForceUnknown      = "[FORCE-UNKNOWN] Force-trigger did not start recording; see log section above"
+	vPanelOK           = "[PANEL-OK] Physical REC started recording -> front panel keys OK"
+	vPanelStopManual   = "[PANEL-STOP] Socket could not stop it; press physical REC once more to stop"
+	vPanelSeenNoRecord = "[PANEL-SEEN] Log has panel: key=rec but no recording -> key arrives, recording logic blocks; check storage/video/arm in record: toggle line"
+	vPanelNotSeen      = "[PANEL-NOT-SEEN] No panel: key=rec in log within 20 s -> front-panel ADC not recovered/keys dead; check panel: ADC line (unavailable/flock/open errno). If REC was not pressed, run again and press it"
+)
