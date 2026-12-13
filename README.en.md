@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r39** (not yet hardware-confirmed; r38 export failed on hardware: the 864p glyph atlas was not in the loader whitelist and full-width punctuation was filtered out of the baked font; r39 fixes both): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r40** (not yet hardware-confirmed; r39 fixes the 864p glyph atlas and full-width punctuation, r40 scans aggressively before linking and restores the original pace once linked): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), fixed FPV full-resolution recording, gallery HUD export
 (multi-select/select-all, replaces the original file), numbered filenames,
@@ -13,7 +13,7 @@ recording was still unusable; r26, r27 and r28 still did not record
 on hardware, so r29 fixes the dead Record key and the S62 restart
 breaking the front panel, r30 enables the SCREEN HEVC encoder
 (DTB `artosyn,enable-encoder`, plus an FPV-recording fallback when no
-encoder is found), r31 addresses arm-instant short clips and the missing VRX temperature, r32 fixes the SCREEN time base, r33–r35 cut compose load but still lag on hardware, r36 switches SCREEN recording to half resolution at 15 fps and unpins the decoder buffers, r37 drops SCREEN direct recording for fixed FPV full-resolution recording and completes gallery HUD export (multi-select/select-all), r38 makes export replace the original file and fixes the CJK font subset, and r39 fixes the 864p glyph atlas and missing full-width punctuation (see below). Fallback: r23.
+encoder is found), r31 addresses arm-instant short clips and the missing VRX temperature, r32 fixes the SCREEN time base, r33–r35 cut compose load but still lag on hardware, r36 switches SCREEN recording to half resolution at 15 fps and unpins the decoder buffers, r37 drops SCREEN direct recording for fixed FPV full-resolution recording and completes gallery HUD export (multi-select/select-all), r38 makes export replace the original file and fixes the CJK font subset, r39 fixes the 864p glyph atlas and missing full-width punctuation, and r40 adds aggressive pre-link scanning (see below). Fallback: r23.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -72,7 +72,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r39 (Dec 13–14)
+### lou-base r10–r40 (Dec 13–14)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -172,6 +172,14 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   whitelist; fix: accept all baked sizes) and full-width punctuation
   showed as OO (font bake only kept ord>=0x2E80; fix: also keep
   U+FF00–FFEF)
+- r40 (not yet hardware-confirmed): aggressive scanning before linking,
+  original pace once linked; all other fpvOS ground devices use
+  auto_band 3/0/0 (stock: 10/3/10), so CX10 is no less aggressive.
+  Cause: auto_band is a load-time parameter and changing it after
+  linking would require reloading the radio and dropping the link;
+  fix: while unlinked, scan channels every 200 ms and poll link state
+  every 400 ms, restoring the original pace once linked so flight
+  behavior is unchanged
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
