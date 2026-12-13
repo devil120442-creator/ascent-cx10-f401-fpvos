@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r34** (SCREEN recording still lags on hardware, live view too; FPV mode is fine): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r36** (not yet hardware-confirmed; r35 SCREEN recording still lags on hardware, live view too; FPV mode is fine): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), GE2D all-resolution HUD export, DVR Source FPV/SCREEN,
 numbered filenames, in-menu clock setting, goggles-global air-unit
@@ -13,7 +13,7 @@ recording was still unusable; r26, r27 and r28 still did not record
 on hardware, so r29 fixes the dead Record key and the S62 restart
 breaking the front panel, r30 enables the SCREEN HEVC encoder
 (DTB `artosyn,enable-encoder`, plus an FPV-recording fallback when no
-encoder is found), r31 addresses arm-instant short clips and the missing VRX temperature, r32 fixes the SCREEN time base, and r33/r34 cut compose load but still lag on hardware (see below). Fallback: r23.
+encoder is found), r31 addresses arm-instant short clips and the missing VRX temperature, r32 fixes the SCREEN time base, r33–r35 cut compose load but still lag on hardware, and r36 switches SCREEN recording to half resolution at 15 fps and unpins the decoder buffers (see below). Fallback: r23.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -72,7 +72,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r34 (Dec 13)
+### lou-base r10–r36 (Dec 13)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -141,7 +141,21 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
 - r34: cause — each encoded frame copied the 8.3 MB overlay inside a
   shared mutex (priority inversion); fix — throttle HUD rebuilds to
   250 ms and cache the decoder mapping. Still lags on hardware
-  (recording and live view); awaiting log analysis
+  (recording and live view)
+- r35: log analysis showed encoded=2 fps, compose ~400 ms CPU per
+  frame, encoder healthy; causes — 449k HUD pixels blended point by
+  point in an uncached buffer, recording holding decoder buffers,
+  and nice 10 stretching every frame; fixes — cached-RAM staging
+  blend, drop frames while busy instead of pinning, nice back to 0.
+  Still lags on hardware (~10 fps, live view too)
+- r36 (not yet hardware-confirmed): cause — wait_frame returned a
+  copy, so the decoder buffer stayed pinned until encode finished
+  (only 1 of 3 buffers left rotating), and full-resolution compose
+  used over half of the dual-core A53; fixes — move the frame out,
+  release the decoder buffer right after copy-in, pace feed() at
+  15 fps without pinning, record large sources at half resolution
+  (1536x864 → 768x432@15 fps; FPV stays full quality), a 55 ms
+  duty cycle to keep the live view first, and per-stage timing logs
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
