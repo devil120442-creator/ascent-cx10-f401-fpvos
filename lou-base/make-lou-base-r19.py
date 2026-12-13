@@ -1,0 +1,187 @@
+"""lou-base r19: GE2D ko in rootfs + zh runtime (HUD export all sizes,
+DVR Source FPV/SCREEN, playback long-press seek).
+
+Based on r15 fwu (kernel/DTB unchanged, r18d recovery kept); rootfs cpio
+changes only:
+- usr/share/kestrel/runtime.squashfs (+ .sha256): clean cross-build-zh.sh
+  runtime with: export whitelist generalised (even <=1920x1080) + baked
+  1536x864 UI profile + nearest-profile HUD fallback; DVR Source menu
+  FPV/SCREEN (SCREEN = GE2D compose decoded video + HUD overlay ->
+  Wave5 encoder, max 60 fps); playback Left/Right long-press seek steps
+  5 -> 15 -> 30 s and forward seek past the last keyframe lands on it.
+  Voltage offset is the pre-existing HUD-tab "voltage_offset" choice
+  (unchanged, not reimplemented).
+- lib/modules/6.18.36-fpvos-ar9311/updates/ar9311_ge2d.ko added (vermagic
+  matches lou kernel; DTB ge2d node already present; lou rootfs
+  ar9311-media-start already runs `modprobe ar9311_ge2d`, only the ko was
+  missing). modules.dep/.bin, modules.alias/.bin, modules.symbols/.bin
+  regenerated with host depmod over the extracted module tree, and
+  ar9311-media-start gains an insmod fallback if modprobe still fails.
+  Colour risk: GE2D was absent in every colour-normal lou-base build;
+  loading it is required for export/SCREEN but must be verified on
+  hardware (normal colours + /dev/ar9311-ge2d present). If colours break,
+  fall back to r18d-hud.
+"""
+import gzip, hashlib, io, json, struct, subprocess, sys, tempfile, time, zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WS = ROOT.parent
+OUT = ROOT / "analysis/lou-base"
+BASE_FWU = OUT / "fpvos-cx10-lou-base-r15.fwu"
+ZH_RUNTIME = WS / ".fpvos-build/output/kestrel-runtime/runtime-zh.squashfs"
+GE2D_KO = (WS / ".fpvos-build/output/ascent-f401/target/lib/modules"
+           "/6.18.36-fpvos-ar9311/updates/ar9311_ge2d.ko")
+KVER = "6.18.36-fpvos-ar9311"
+MODDIR = f"lib/modules/{KVER}"
+sys.path.insert(0, str(WS / "fpvOS-upstream/tools/fpvos-update"))
+from package import build as build_package  # noqa: E402
+
+def sha256(b): return hashlib.sha256(b).hexdigest()
+
+dev = ZH_RUNTIME.read_bytes()
+ko = GE2D_KO.read_bytes()
+assert b"vermagic=" + KVER.encode() in ko, "GE2D ko vermagic mismatch"
+replacements = {
+    "usr/share/kestrel/runtime.squashfs": dev,
+    "usr/share/kestrel/runtime.sha256": f"{sha256(dev)}  runtime.squashfs\n".encode(),
+}
+print(f"zh runtime {len(dev)} sha256 {sha256(dev)}")
+print(f"ge2d ko {len(ko)} sha256 {sha256(ko)}")
+
+base = BASE_FWU.read_bytes()
+header = base[:512]
+assert header[:8] == b"FPVOSUP1"
+version, board_id, total, count = struct.unpack_from("<IIII", header, 8)
+assert (version, board_id, total, count) == (1, 401, len(base), 3)
+board = json.loads((ROOT / "upstream-integration/lou-ab-backend/profile.json").read_text())
+parts, offset = {}, 512
+for i in range(count):
+    name_raw, size, digest_raw, flags = struct.unpack_from("<32sI64sI", header, 96 + 104 * i)
+    name = name_raw.split(b"\0", 1)[0].decode()
+    digest = digest_raw.split(b"\0", 1)[0].decode()
+    blob = base[offset:offset + size]
+    assert name == board["names"][i] and flags == 0 and digest == sha256(blob)
+    parts[name] = blob
+    offset += size
+assert offset == len(base)
+kernel, dtb, rootfs_raw = (parts[board["names"][i]] for i in range(3))
+print(f"r15 base fwu {len(base)} sha256 {sha256(base)}")
+
+assert rootfs_raw[:4] == bytes.fromhex("27051956")
+cpio = gzip.decompress(rootfs_raw[64:])
+
+# Parse cpio entries, keep order/mode/ino for untouched files.
+entries = []  # [name, mode, ino, uid, gid, nlink, mtime, data]
+pos = 0
+while True:
+    assert cpio[pos:pos+6] == b"070701"
+    fields = [int(cpio[pos+6+i*8:pos+14+i*8], 16) for i in range(13)]
+    ino, mode, uid, gid, nlink, mtime, filesize = fields[:7]
+    namesize = fields[11]
+    name = cpio[pos+110:pos+110+namesize-1].decode()
+    data_start = pos + 110 + namesize
+    data_start += (-data_start) % 4
+    data = cpio[data_start:data_start+filesize]
+    entries.append([name, mode, ino, uid, gid, nlink, mtime, data])
+    pos = data_start + filesize
+    pos += (-pos) % 4
+    if name == "TRAILER!!!":
+        break
+
+by_name = {e[0]: e for e in entries}
+assert f"{MODDIR}/updates/ar9311_ge2d.ko" not in by_name
+
+# Regenerate module metadata with depmod over the extracted tree + new ko.
+with tempfile.TemporaryDirectory() as tmp:
+    tree = Path(tmp)
+    for name, mode, ino, uid, gid, nlink, mtime, data in entries:
+        if name.startswith(MODDIR + "/") and data:
+            p = tree / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+    ko_path = tree / MODDIR / "updates/ar9311_ge2d.ko"
+    ko_path.write_bytes(ko)
+    subprocess.run(["depmod", "-b", str(tree), KVER], check=True)
+    dep = (tree / MODDIR / "modules.dep").read_text()
+    assert "updates/ar9311_ge2d.ko:" in dep
+    for meta in ("modules.dep", "modules.dep.bin", "modules.alias",
+                 "modules.alias.bin", "modules.symbols", "modules.symbols.bin"):
+        replacements[f"{MODDIR}/{meta}"] = (tree / MODDIR / meta).read_bytes()
+    # Prove host modprobe resolves it from the regenerated metadata.
+    out = subprocess.run(["modprobe", "-d", str(tree), "-S", KVER,
+                          "--show-depends", "ar9311_ge2d"],
+                         check=True, capture_output=True, text=True).stdout
+    assert "ar9311_ge2d.ko" in out, out
+    print("depmod + modprobe --show-depends OK:", out.strip())
+
+# ar9311-media-start: insmod fallback behind the existing modprobe.
+media = by_name["usr/sbin/ar9311-media-start"][7].decode()
+old = """if ! modprobe ar9311_ge2d; then
+\techo "Media: HUD export compositor unavailable" >&2
+fi"""
+new = f"""if ! modprobe ar9311_ge2d && ! insmod /{MODDIR}/updates/ar9311_ge2d.ko; then
+\techo "Media: HUD export compositor unavailable" >&2
+fi"""
+assert old in media
+replacements["usr/sbin/ar9311-media-start"] = media.replace(old, new).encode()
+
+# Insert the ko right after the other updates/ modules.
+max_ino = max(e[2] for e in entries)
+ko_entry = [f"{MODDIR}/updates/ar9311_ge2d.ko", 0o100644, max_ino + 1, 0, 0, 1,
+            by_name[f"{MODDIR}/updates/arlink.ko"][6], ko]
+idx = max(i for i, e in enumerate(entries)
+          if e[0].startswith(f"{MODDIR}/updates/") and e[0].endswith(".ko"))
+entries.insert(idx + 1, ko_entry)
+
+out = io.BytesIO()
+replaced = set()
+for name, mode, ino, uid, gid, nlink, mtime, data in entries:
+    if name in replacements:
+        data = replacements[name]
+        replaced.add(name)
+        print(f"replaced {name}: -> {len(data)}")
+    namesize = len(name) + 1
+    hdr = b"070701" + b"".join(
+        f"{v:08x}".encode() for v in
+        [ino, mode, uid, gid, nlink, mtime, len(data), 0, 0, 0, 0, namesize, 0])
+    out.write(hdr); out.write(name.encode() + b"\0")
+    out.write(b"\0" * (-(110 + namesize) % 4))
+    out.write(data); out.write(b"\0" * (-len(data) % 4))
+assert replaced == set(replacements), replaced ^ set(replacements)
+gz = gzip.compress(out.getvalue(), compresslevel=9, mtime=0)
+hdr = struct.pack(">7I4B32s", 0x27051956, 0, int(time.time()), len(gz),
+                  0, 0, zlib.crc32(gz) & 0xffffffff, 5, 22, 3, 0, b"")
+hdr = hdr[:4] + struct.pack(">I", zlib.crc32(hdr) & 0xffffffff) + hdr[8:]
+rootfs = hdr + gz
+print(f"rootfs {len(rootfs)} sha256 {sha256(rootfs)} limit {board['limits'][2]}")
+assert len(rootfs) <= board["limits"][2]
+
+with tempfile.TemporaryDirectory() as tmp:
+    images = Path(tmp)
+    (images / "kernel.img").write_bytes(kernel)
+    (images / "goggles-l.dtb").write_bytes(dtb)
+    (images / "rootfs.cpio.uboot").write_bytes(rootfs)
+    payload = build_package(images, board, release="lou-base-r19")
+out_fwu = OUT / "fpvos-cx10-lou-base-r19.fwu"
+out_fwu.write_bytes(payload)
+
+header = payload[:512]
+version, board_id, total, count = struct.unpack_from("<IIII", header, 8)
+kind = struct.unpack_from("<I", header, 88)[0]
+saved_crc = struct.unpack_from("<I", header, 508)[0]
+crc_header = bytearray(header); struct.pack_into("<I", crc_header, 508, 0)
+assert (version, board_id, total, count, kind) == (1, 401, len(payload), 3, 0)
+assert zlib.crc32(crc_header) == saved_crc
+offset = 512
+for i, want_blob in enumerate([kernel, dtb, rootfs]):
+    name_raw, size, digest_raw, flags = struct.unpack_from("<32sI64sI", header, 96 + 104 * i)
+    name = name_raw.split(b"\0", 1)[0].decode()
+    digest = digest_raw.split(b"\0", 1)[0].decode()
+    assert name == board["names"][i] and flags == 0
+    assert payload[offset:offset + size] == want_blob and digest == sha256(want_blob)
+    assert size <= board["limits"][i], (name, size)
+    print(f"{name} {size} sha256 {digest}")
+    offset += size
+assert offset == len(payload)
+print(f"fwu {len(payload)} sha256 {sha256(payload)} -> {out_fwu}")
