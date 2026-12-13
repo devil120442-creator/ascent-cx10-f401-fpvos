@@ -137,10 +137,10 @@ func TestRebootWithBootLogMergedIntoInstallLog(t *testing.T) {
 	if !fake.closed {
 		t.Fatal("UART 未關閉")
 	}
-	if !strings.Contains(out.String(), "login:") || !strings.Contains(out.String(), "已併入本 install log") {
+	if !strings.Contains(out.String(), "login:") || !containsAny(out.String(), "已併入本 install log", "merged into this install log") {
 		t.Fatalf("boot log 應併入 install log 輸出：%s", out.String())
 	}
-	if !strings.Contains(out.String(), "關鍵行摘要") {
+	if !containsAny(out.String(), "關鍵行摘要", "key-line summary") {
 		t.Fatalf("應印關鍵行摘要：%s", out.String())
 	}
 }
@@ -159,7 +159,7 @@ func TestRebootWithBootLogUARTFailureDoesNotBlock(t *testing.T) {
 	if !rebooted {
 		t.Fatal("UART 開不了時 reboot 仍應執行")
 	}
-	if !strings.Contains(out.String(), "警告") {
+	if !containsAny(out.String(), "警告", "Warning") {
 		t.Fatalf("應印警告：%s", out.String())
 	}
 }

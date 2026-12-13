@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r29** (not yet hardware-confirmed): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r30**, with the r31 packaging script synced (not yet hardware-confirmed): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), GE2D all-resolution HUD export, DVR Source FPV/SCREEN,
 numbered filenames, in-menu clock setting, goggles-global air-unit
@@ -11,8 +11,10 @@ settings. r25 is hardware-confirmed to link again (r24 link failure cause:
 runtime rebuilt with zig/clang; fix: proper aarch64-gcc rebuild), but
 recording was still unusable; r26, r27 and r28 still did not record
 on hardware, so r29 fixes the dead Record key and the S62 restart
-breaking the front panel, and adds the cx10-record-force
-forced-trigger diagnostic tool (see below). Fallback: r23.
+breaking the front panel, r30 enables the SCREEN HEVC encoder
+(DTB `artosyn,enable-encoder`, plus an FPV-recording fallback when no
+encoder is found), and the r31 script addresses arm-instant short
+clips and the missing VRX temperature (see below). Fallback: r23.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -71,7 +73,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r29 (Dec 13)
+### lou-base r10–r31 (Dec 13)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -115,6 +117,17 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   the same path as the physical REC key, S62 no longer restarts
   kestrel, plus the cx10-record-force forced-trigger diagnostic
   (Chinese/English versions)
+- r30: cause — SCREEN recording needs the Wave5 HEVC encoder, but the
+  CX10 DTB lacked `artosyn,enable-encoder`, so the encoder device was
+  never registered and recording was refused; fix — add that DTB
+  property, and fall back to FPV recording with a notice when no
+  encoder is found. See
+  docs/updates/UPDATE-2026-12-13-record-force-log.md for the
+  forced-trigger log analysis
+- r31 (packaging script, not yet hardware-confirmed): arm-instant
+  short clips (disarm debounce, SCREEN waits for a stable decoded
+  size, stall statistics in the log, FPV fallback keeps auto-record)
+  and VRX temperature (load the existing ar9311_temp module)
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS

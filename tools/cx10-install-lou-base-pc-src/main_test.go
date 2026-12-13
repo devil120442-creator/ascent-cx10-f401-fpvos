@@ -157,6 +157,16 @@ func (m *mockRemote) index(substr string) int {
 	return -1
 }
 
+// containsAny: zh/en builds print different UI strings; tests accept either.
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func runFlow(t *testing.T, m *mockRemote, preflightOnly bool) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
@@ -357,7 +367,7 @@ func TestTruncatedMountsRetryRealSample(t *testing.T) {
 	if err != nil {
 		t.Fatalf("flow: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "root 掛載行：tmpfs / tmpfs") {
+	if !containsAny(out, "root 掛載行：tmpfs / tmpfs", "root mount line: tmpfs / tmpfs") {
 		t.Errorf("log 應含 root 掛載行:\n%s", out)
 	}
 	if m.index("nand install") < 0 {
@@ -397,7 +407,7 @@ func TestQuiesceTruncatedOutputStateOK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("flow: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "狀態確認") {
+	if !containsAny(out, "狀態確認", "status check") {
 		t.Errorf("log 應含狀態確認:\n%s", out)
 	}
 }

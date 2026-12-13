@@ -3,7 +3,7 @@
 中文版 | [English](README.en.md)
 
 CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植歷程與工具。
-目前最新候選版 **lou-base r29**（尚未實機確認）：中文選單、DVR 自動錄影/延時、HUD（GPS 時速/高度、ARMED、眼鏡電壓、圖傳模式+即時功率）、GE2D 全解析度 HUD 匯出、DVR Source FPV/SCREEN、編號檔名、選單調時、圖傳設定以眼鏡全域為主。r25 已實機確認圖傳可連線（r24 無法連線原因：runtime 以 zig/clang 重編；解法：aarch64 gcc 正規重編），但錄影仍無法用；r26、r27、r28 實機仍不錄影，r29 修 Record 死鍵與 S62 重啟害前面板，並附 cx10-record-force 強制觸發診斷工具（見下）。回復保留 r23。
+目前最新候選版 **lou-base r30**，r31 打包腳本已同步（尚未實機確認）：中文選單、DVR 自動錄影/延時、HUD（GPS 時速/高度、ARMED、眼鏡電壓、圖傳模式+即時功率）、GE2D 全解析度 HUD 匯出、DVR Source FPV/SCREEN、編號檔名、選單調時、圖傳設定以眼鏡全域為主。r25 已實機確認圖傳可連線（r24 無法連線原因：runtime 以 zig/clang 重編；解法：aarch64 gcc 正規重編），但錄影仍無法用；r26、r27、r28 實機仍不錄影，r29 修 Record 死鍵與 S62 重啟害前面板，r30 修 SCREEN HEVC encoder 未啟用（DTB `artosyn,enable-encoder` + 無 encoder 時退 FPV 錄影），r31 腳本處理 arm 瞬間短片與 VRX 溫度未顯示（見下）。回復保留 r23。
 
 ![CX10 F401 V2.0 主板與 USB 小板](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -38,7 +38,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - r8：選單變更監看自動重開機（S63）；但選單項在 native SDIO 板被禁用（按 OK 無選項列表）
 - r9：**長按 REC 3 秒**切換 stock/Open8030 自動重開機（S64 輪詢前板 ADC），不靠 PC；副作用同時觸發錄影開關
 
-### lou-base r10–r29（12-13）
+### lou-base r10–r31（12-13）
 - r10–r15：解鎖自動錄影、中文選單、回放全格式、864p 可選修正
 - r16b：錄影延時、未連接禁錄、斷訊續錄（r16 黑畫面修復、r17 HUD metric ID 超限取消）
 - r18d：HUD GPS/ARMED/眼鏡電壓校準
@@ -51,6 +51,8 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - r27：原因錄影目錄開機時決定，SD 多分割被 S45 拒掛或掛載競態使 recordings 固定 no-sd，REC 永遠被擋；解法 S45 選最大分割、啟動重跑掛載、錯誤跳畫面 notice，並附 cx10-record-diag 一鍵診斷（中/英）；實機診斷顯示儲存層正常、REC 未送到錄影邏輯
 - r28：原因前面板 ADC 只在啟動 open 一次，/dev/i2c-1 延遲註冊時整段按鍵（含 REC）全死，SCREEN 等第一幀無逾時靜默失敗；解法 ADC 每秒重試自恢復、SCREEN 5 秒逾時報錯並退 FPV 錄影。實機仍不能錄
 - r29（尚未實機確認）：原因 SSH/evdev Record 是死鍵靜默無作用，S62 重啟 kestrel 害前面板 flock 被占按鍵全死；解法 Record 走實體 REC 同路徑、S62 不再重啟 kestrel，並附 cx10-record-force 強制觸發診斷（中/英）
+- r30：原因 SCREEN 錄影需 Wave5 HEVC encoder，但 CX10 DTB 未帶 `artosyn,enable-encoder`，encoder 節點從未註冊而被拒；解法 DTB 加該 property，runtime 無 encoder 時自動退 FPV 錄影並跳 notice。強制診斷 log 判讀見 docs/updates/UPDATE-2026-12-13-record-force-log.md
+- r31（打包腳本，未實機確認）：arm 瞬間短片（disarm 去抖、SCREEN 等解碼尺寸穩定、stall 統計 log、FPV fallback 不清 auto-record）與 VRX 溫度（載入既有 ar9311_temp 模組）
 
 ### 天空端
 - Ascent Lite+ 原廠 18.21.17 刷 fpvOS 映像（基底 18.21.10）被降級檢查拒絕（status -6，gehee/fpvOS#32）；改 ASW header 版本 byte 0x0a→0x11 + 檔名改 17 版可刷入；出廠 18.21.18 同法（byte 0x12、檔名 18 版）已驗證
