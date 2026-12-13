@@ -3,12 +3,14 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Current daily build is **lou-base r23**: Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r26** (not yet hardware-confirmed): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), GE2D all-resolution HUD export, DVR Source FPV/SCREEN,
-numbered filenames, in-menu clock setting. The r24 recording-fix build
-failed to link on hardware, so we rolled back to r23 while r25 is being
-fixed. Fallback: r20.
+numbered filenames, in-menu clock setting, goggles-global air-unit
+settings. r25 is hardware-confirmed to link again (r24 link failure cause:
+runtime rebuilt with zig/clang; fix: proper aarch64-gcc rebuild), but
+recording was still unusable; r26 fixes the recording numbering scan and
+SCREEN file creation (see below). Fallback: r23.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -67,7 +69,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r24 (Dec 13)
+### lou-base r10–r26 (Dec 13)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -78,8 +80,18 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   30 fps load cap, in-menu clock, numbered filenames
 - r23: HUD link mode + live TX power
 - r24: recording fix (numbered max+1, separated storage errors, no-SD
-  guard), but the video link failed on hardware — rolled back to r23, r25
-  fix in progress; link-delay/signal evaluation in docs/updates
+  guard), but the video link failed on hardware — rolled back to r23;
+  link-delay/signal evaluation in docs/updates
+- r25: cause — r24's runtime was rebuilt with zig/clang, breaking the
+  video link; fix — proper aarch64-gcc rebuild keeping the recording
+  fixes. Hardware-confirmed linking again with varying power (25 mW
+  standby, 500 mW armed), but recording still unusable
+- r26 (not yet hardware-confirmed): cause — the numbering scan read old
+  timestamp filenames as a huge number so no file could ever open, and
+  SCREEN recording did not pre-create its file; fix — numbering only
+  recognizes the four-digit format, SCREEN pre-creates the file.
+  Air-unit settings (power/resolution/refresh/channel) are now
+  goggles-global and auto-applied on link, no per-air-unit setup
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
