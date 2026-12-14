@@ -148,7 +148,7 @@ fpvOS 天空端（Lite+）原本不送音頻，現已整合：麥克風 PCM 擷�
 [部署 v3 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3.exe)、[Deploy v3 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3-en.exe)（English version）、[退回 v2 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2.exe)、[Rollback v2 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2-en.exe)（English version）、[探測 v4 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-probe-v4.exe)、[擷取中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-capture.exe)。
 流程：Lite+ fpvOS 供電、刷機線接 PC、關 Flasher，雙擊部署 v3 → 眼鏡 r58 Open8030 確認畫面 → DVR「錄音」ON 錄 30 秒說話確認聲音。先 bench 測試勿直接裝機飛。逐階段紀錄見 `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`。
 
-## 目錄
+## 目錄結構
 - `docs/`：歷程文件（display-bringup、flash-package、port plan、updates/ 逐版紀錄）
 - `board-401/`：自製版 board 檔案（DTS、S45、keys/radio JSON、測試）
 - `tools/`：PC 一鍵工具原始碼（install、diag、key/link diag、radio switch 等 Go 工具；刷機自動錄 boot log、單一 log、無確認流程）
