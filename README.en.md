@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r43** (not yet hardware-confirmed; r43 is the link-time test build: cadence back to r40, single variable auto_band set to stock 10/3/10, after r40 measured 14/24/41/40 s and r41 faster re-handshake measured 35/37/36 s, worse, and was dropped; r42 is the audio-recording candidate, route A: stock air unit + STOCK radio mode, DVR Audio Record switch default off, when on recording sends sky cmd 43 to enable the air unit microphone and records G.726 decoded, upsampled and encoded as AAC-LC 16 kHz mono; r41 shortened the pre-first-video re-handshake cooldown 6s→3s): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r44** (link diagnostic build, no fix claimed, not yet hardware-confirmed; r43 measured cold 25/37/35 s and aircraft-only restart 43/39/44 s, so auto_band and re-handshake cadence are not the bottleneck; r44 returns to r40 cadence/auto_band 3/0/0 and adds timestamped diagnostic log only; r40 measured 14/24/41/40 s and r41 faster re-handshake measured 35/37/36 s, worse, and was dropped; r42 is the audio-recording candidate, route A: stock air unit + STOCK radio mode, DVR Audio Record switch default off, when on recording sends sky cmd 43 to enable the air unit microphone and records G.726 decoded, upsampled and encoded as AAC-LC 16 kHz mono; r41 shortened the pre-first-video re-handshake cooldown 6s→3s): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), fixed FPV full-resolution recording, gallery HUD export
 (multi-select/select-all, replaces the original file), numbered filenames,
@@ -72,7 +72,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r43 (Dec 13–14)
+### lou-base r10–r44 (Dec 13–14)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -208,6 +208,16 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   kernel/DTB/runtime identical to r40, JSON semantic diff proves
   only the three values changed. Time 3 cold starts the same way;
   fall back to r40/r23 if abnormal
+- r44 (link diagnostic build, no fix claimed, not yet
+  hardware-confirmed): r43 measured cold 25/37/35 s and
+  aircraft-only restart 43/39/44 s, so auto_band is not the
+  bottleneck; based on the r40 fwu with r40 cadence and auto_band
+  3/0/0, kernel/DTB unchanged, timestamped diagnostic log only
+  (1 Hz heartbeat, peer rotation, link transitions, handshake,
+  silent-check blocked reason, first video, reopen, rcS boot
+  segments); runtime also carries r42 audio recording (default
+  off) as a known difference. Test cold and aircraft-only restart
+  3 times each and return the log; fall back to r40/r23 if abnormal
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
