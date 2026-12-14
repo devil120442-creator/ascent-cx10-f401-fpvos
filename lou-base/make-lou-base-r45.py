@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WS = ROOT.parent
 OUT = ROOT / "analysis/lou-base"
-BASE_FWU = OUT / "fpvos-cx10-lou-base-r45.fwu"
+BASE_FWU = OUT / "fpvos-cx10-lou-base-r44.fwu"
 sys.path.insert(0, str(WS / "fpvOS-upstream/tools/fpvos-update"))
 from package import build as build_package  # noqa: E402
 

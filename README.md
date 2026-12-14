@@ -3,7 +3,7 @@
 中文版 | [English](README.en.md)
 
 CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植歷程與工具。
-目前最新候選版 **lou-base r44**（連線診斷版，不宣稱修復，尚未實機確認；r43 實測冷開機 25/37/35、只重開飛機 43/39/44，auto_band 與重送加速皆非瓶頸，r44 回 r40 節拍/auto_band 3/0/0 只加時間戳診斷 log；r40 實測 14/24/41/40 秒、r41 加速重送實測 35/37/36 秒更差已撤；r42 錄音候選版（路 A）：原廠天空端＋STOCK 模式，DVR「錄音」開關預設關，開後錄影送 sky cmd 43 啟用天空端麥克風，G.726 解碼升頻編 AAC-LC 16kHz mono 音軌；r41 首畫面前 re-handshake 冷卻 6s→3s）：中文選單、DVR 自動錄影/延時、HUD（GPS 時速/高度、ARMED、眼鏡電壓、圖傳模式+即時功率）、固定 FPV 全解析度錄影、相簿匯出含 HUD（多選/全選、取代原檔）、編號檔名、選單調時、圖傳設定以眼鏡全域為主。r25 已實機確認圖傳可連線（r24 無法連線原因：runtime 以 zig/clang 重編；解法：aarch64 gcc 正規重編），但錄影仍無法用；r26、r27、r28 實機仍不錄影，r29 修 Record 死鍵與 S62 重啟害前面板，r30 修 SCREEN HEVC encoder 未啟用（DTB `artosyn,enable-encoder` + 無 encoder 時退 FPV 錄影），r31 處理 arm 瞬間短片與 VRX 溫度未顯示，r32 修 SCREEN 時間基準、r33–r35 降 compose 負載但實機仍卡，r36 改半解析度 15fps SCREEN 錄影並解除解碼 buffer pin，r37 依使用者指示取消 SCREEN 直錄、固定 FPV 全解析度並完善相簿匯出含 HUD（多選/全選），r38 匯出改取代原檔並補 CJK 字型子集，r39 修 864p glyph atlas 與全形標點缺字，r40 連線前積極掃描（見下）。回復保留 r23。
+目前最新候選版 **lou-base r45**（peer 輪換加速，尚未實機確認；r44 diag log 證實慢連線原因是 6 個配對 peer 中 5 個殭屍 peer 每 8 秒輪換、最壞等 40 秒，r45 輪換改 3 秒＋上次連上 peer 優先持久化；r44 連線診斷版，不宣稱修復，尚未實機確認；r43 實測冷開機 25/37/35、只重開飛機 43/39/44，auto_band 與重送加速皆非瓶頸，r44 回 r40 節拍/auto_band 3/0/0 只加時間戳診斷 log；r40 實測 14/24/41/40 秒、r41 加速重送實測 35/37/36 秒更差已撤；r42 錄音候選版（路 A）：原廠天空端＋STOCK 模式，DVR「錄音」開關預設關，開後錄影送 sky cmd 43 啟用天空端麥克風，G.726 解碼升頻編 AAC-LC 16kHz mono 音軌；r41 首畫面前 re-handshake 冷卻 6s→3s）：中文選單、DVR 自動錄影/延時、HUD（GPS 時速/高度、ARMED、眼鏡電壓、圖傳模式+即時功率）、固定 FPV 全解析度錄影、相簿匯出含 HUD（多選/全選、取代原檔）、編號檔名、選單調時、圖傳設定以眼鏡全域為主。r25 已實機確認圖傳可連線（r24 無法連線原因：runtime 以 zig/clang 重編；解法：aarch64 gcc 正規重編），但錄影仍無法用；r26、r27、r28 實機仍不錄影，r29 修 Record 死鍵與 S62 重啟害前面板，r30 修 SCREEN HEVC encoder 未啟用（DTB `artosyn,enable-encoder` + 無 encoder 時退 FPV 錄影），r31 處理 arm 瞬間短片與 VRX 溫度未顯示，r32 修 SCREEN 時間基準、r33–r35 降 compose 負載但實機仍卡，r36 改半解析度 15fps SCREEN 錄影並解除解碼 buffer pin，r37 依使用者指示取消 SCREEN 直錄、固定 FPV 全解析度並完善相簿匯出含 HUD（多選/全選），r38 匯出改取代原檔並補 CJK 字型子集，r39 修 864p glyph atlas 與全形標點缺字，r40 連線前積極掃描（見下）。回復保留 r23。
 
 ![CX10 F401 V2.0 主板與 USB 小板](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -38,7 +38,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - r8：選單變更監看自動重開機（S63）；但選單項在 native SDIO 板被禁用（按 OK 無選項列表）
 - r9：**長按 REC 3 秒**切換 stock/Open8030 自動重開機（S64 輪詢前板 ADC），不靠 PC；副作用同時觸發錄影開關
 
-### lou-base r10–r44（12-13 ~ 12-14）
+### lou-base r10–r45（12-13 ~ 12-14）
 - r10–r15：解鎖自動錄影、中文選單、回放全格式、864p 可選修正
 - r16b：錄影延時、未連接禁錄、斷訊續錄（r16 黑畫面修復、r17 HUD metric ID 超限取消）
 - r18d：HUD GPS/ARMED/眼鏡電壓校準
@@ -67,6 +67,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - r42（錄音候選版，尚未實機確認）：原廠錄影有音軌而 fpvOS 不接音訊鏈；解法 DVR「錄音」開關（預設關，關＝單軌檔案不變），開後錄影啟停送 sky cmd 43（十進位）啟用/停用天空端麥克風，port2 type6 與 port3 PS type2 兩入口都接並 log 計數判讀，G.726 8kHz mono 解碼升頻 x2 編 AAC-LC 16kHz mono 32kbps（vo-aacenc）成第二音軌，pts_ms 對影像 capture stamp 同步；minimp4 per-track fragment、斷電恢復多軌、匯出音軌透傳。fmt2（AAC 8k）只計數丟棄，待實機 log 判讀
 - r43（連線測試候選版，尚未實機確認）：基底 r40 fwu，節拍回 r40（撤 r41 重送加速），單變數 Open8030 auto_band scan_count/scan_inr/round_inr 3/0/0→原廠 10/3/10（stock 設定本來即此值不動）；kernel/DTB/runtime 與 r40 相同，JSON 語意 diff 驗證只改三值。同條件計時 3 次判讀，異常退回 r40/r23
 - r44（連線診斷版，不宣稱修復，尚未實機確認）：r43 實測冷開機 25/37/35、眼鏡不關機只重開飛機 43/39/44，auto_band 非瓶頸；基底 r40 fwu、節拍回 r40、auto_band 3/0/0，kernel/DTB 不變，只加時間戳診斷 log（1Hz heartbeat、peer 輪換、link 轉換、handshake、silent_check 被擋原因、first video、reopen、rcS 開機各段）；runtime 含 r42 錄音（預設關）為已知差異。冷開機與只重開飛機各測 3 次回傳 log，異常退回 r40/r23
+- r45（peer 輪換加速候選版，尚未實機確認）：r44 diag log 證實 paired count=6、正確天空端 peer 0、5 個殭屍 peer 每 8 秒輪換最壞等 40 秒，輪回 peer 0 後 0.42 秒即 linked；解法輪換間隔 8s→3s（最壞等待 40→15 秒）＋開機把上次連上 peer（ar8030_last_peer）移到配對清單最前並持久化；其餘 r44 基底不變（r40 節拍、auto_band 3/0/0、diag log 保留、r42 錄音預設關）。冷開機與只重開飛機各測 3 次，異常退回 r44/r40/r23
 
 ### 天空端
 - Ascent Lite+ 原廠 18.21.17 刷 fpvOS 映像（基底 18.21.10）被降級檢查拒絕（status -6，gehee/fpvOS#32）；改 ASW header 版本 byte 0x0a→0x11 + 檔名改 17 版可刷入；出廠 18.21.18 同法（byte 0x12、檔名 18 版）已驗證
