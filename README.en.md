@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r41** (not yet hardware-confirmed; r40 aggressive pre-link scanning measured ~20 s to picture, r41 shortens the pre-first-video re-handshake cooldown 6s→3s): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r43** (not yet hardware-confirmed; r43 is the link-time test build: cadence back to r40, single variable auto_band set to stock 10/3/10, after r40 measured 14/24/41/40 s and r41 faster re-handshake measured 35/37/36 s, worse, and was dropped; r42 is the audio-recording candidate, route A: stock air unit + STOCK radio mode, DVR Audio Record switch default off, when on recording sends sky cmd 43 to enable the air unit microphone and records G.726 decoded, upsampled and encoded as AAC-LC 16 kHz mono; r41 shortened the pre-first-video re-handshake cooldown 6s→3s): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), fixed FPV full-resolution recording, gallery HUD export
 (multi-select/select-all, replaces the original file), numbered filenames,
@@ -72,7 +72,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r41 (Dec 13–14)
+### lou-base r10–r43 (Dec 13–14)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -181,12 +181,33 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   every 400 ms, restoring the original pace once linked so flight
   behavior is unchanged
 
-- r41 (candidate, not yet hardware-confirmed): the handshake itself
+- r41 (measured 35/37/36 s, worse than r40, dropped): the handshake itself
   is 10 frames at 250 ms PA spacing (~2.5 s, kept); if lost, the old
   cadence waited 5 s to call video gone plus 6 s cooldown before
   re-sending. Fix, pre-first-video only: gone 2.5 s, cooldown 3 s;
   original pace once video flows; auto_band unchanged; first-video
   timing log added
+- r42 (audio recording candidate, not yet hardware-confirmed): stock
+  recordings carry an audio track but fpvOS never connected the audio
+  chain. Fix: a DVR Audio Record switch (default off; off keeps the
+  single-track file unchanged); when on, recording start/stop sends
+  sky cmd 43 (decimal) to enable/disable the air unit microphone,
+  packets are taken from both entrances (port 2 com-msg type 6 and
+  port 3 PS frame type 2) with per-port log counts to tell which a
+  unit uses, G.726 8 kHz mono is decoded, upsampled x2 and encoded
+  AAC-LC 16 kHz mono 32 kbit/s (vo-aacenc) as a second track, synced
+  by packet pts_ms against the picture capture stamp; minimp4
+  fragment state is per track, power-cut recovery finalizes both
+  tracks, gallery export passes audio through. fmt 2 (AAC 8 kHz)
+  packets are counted and dropped pending hardware log evidence
+- r43 (link-time test candidate, not yet hardware-confirmed): based
+  on the r40 fwu with r40 cadence restored (r41 re-handshake speedup
+  dropped), single variable: Open8030 auto_band
+  scan_count/scan_inr/round_inr 3/0/0 -> stock 10/3/10 (the stock
+  config already carries these values and is untouched);
+  kernel/DTB/runtime identical to r40, JSON semantic diff proves
+  only the three values changed. Time 3 cold starts the same way;
+  fall back to r40/r23 if abnormal
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
