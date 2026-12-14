@@ -3,15 +3,15 @@
 中文版 | [English](FLASHING.en.md)
 
 > ⚠️ 非官方移植，刷機有變磚與保固失效風險。先讀完本頁再動手。
-> 本 repo 不含 lou 的二進位 `.fwu`、exe 與原廠韌體（GPL/授權因素）；
-> 沒有 lou 的 .fwu 就無法完成 lou-base 安裝，見「取得韌體」。
+> `.fwu` 與一鍵安裝 exe 已公開（見「取得韌體與工具」），經 lou 同意；
+> 原廠韌體不收入本 repo。
 
 ## 適用裝置
 
 - CADDX Ascent HD Goggles CX10，F401 V2.0 主板（board_id 401，AR9311）
 - 不是 Ascent VRX Pro、不是 Walksnail Avatar Goggles L
 - 原廠韌體基準：`Ascent_L_Gnd_18_21_17`
-- 目前版本：lou-base **r53**（時鐘修復候選版，尚未實機確認）；
+- 目前版本：lou-base **r55**（PCF8563 時鐘候選版，尚未實機確認）；
   r51 已實機確認開機約 18 秒、r46 連線約 10 秒。回復保留 r23。
 
 ![CX10 F401 V2.0 主板與 USB 小板](images/cx10-f401-mainboard-usb.jpg)
@@ -28,14 +28,29 @@
 
 ## 取得韌體與工具
 
-lou-base = lou 的 kernel+rootfs（二進位，未收入本 repo）+ 本 repo 的
-DTB 與打包腳本（`lou-base/make-lou-base-rXX.py`）。
+lou-base = lou 的 kernel+rootfs + 本 repo 的 DTB 與打包腳本
+（`lou-base/make-lou-base-rXX.py`）。
 
-- 向 lou（carabidulebabat）取得其 CX10 `.fwu`，或等官方 fpvOS 支援
-  CX10 target（lou 的 PR 已送出，待 gee_h 合併）。
-- 有 .fwu 後，用 `lou-base/make-lou-base-r53.py` 打包，再用
-  `tools/cx10-install-lou-base-pc-src/` 的 build 腳本建置一鍵安裝 exe
-  （需 Go；中英雙版，英文版檔名帶 `-en`）。
+**功勞標註：kernel/rootfs 出自 carabidulebabat（lou / egrlfpv）的
+CX10 Goggles L target，沒有他的工作就沒有這個移植。經 lou 同意公開
+（Discord 2026-12-15："Yes no issue feel free to use the fw"）。感謝 lou！**
+
+下載（r55，候選版尚未實機確認；release 頁：https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r55）：
+
+- [`cx10-install-lou-base-r55.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/cx10-install-lou-base-r55.exe)
+  Windows 一鍵安裝（中文版，內嵌韌體），SHA-256
+  `68d798a6962a013af19d6cefe7a8b052061c04e5414d11b0005e0d5bfb158f65`
+- [`cx10-install-lou-base-r55-en.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/cx10-install-lou-base-r55-en.exe)
+  Windows one-click installer (English version, firmware embedded), SHA-256
+  `3c1cf4903a1c6c09b57e69a309e79ca487cbf92090e84bbc41599a9f7cf913ae`
+- [`fpvos-cx10-lou-base-r55.fwu`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/fpvos-cx10-lou-base-r55.fwu)
+  韌體映像（21,618,825 bytes），SHA-256
+  `43271667bc8ade092ca5e0ce0e6a95282471f59dc6fe5add89304f0f41c420bb`
+
+也可自行建置：用 `lou-base/make-lou-base-r55.py` 打包，再用
+`tools/cx10-install-lou-base-pc-src/` 的 build 腳本建置一鍵安裝 exe
+（需 Go；中英雙版，英文版檔名帶 `-en`）。官方 fpvOS CX10 target
+（lou 的 PR）仍待 gee_h 合併。
 - 安裝工具內嵌韌體與 backend，刷前自動 preflight：board_id 401、
   header CRC、payload SHA-256、GPT/bank、壞塊檢查，寫後比對。
   任何檢查失敗都不會寫入。
@@ -68,11 +83,11 @@ DTB 與打包腳本（`lou-base/make-lou-base-rXX.py`）。
 - SSH 截斷 over USB 為已知現象；工具以完整性驗證與重讀處理。
 - 飛行安全：beta 韌體先 bench、視線內飛，直到信任為止。
 
-## 版本現況（r53）
+## 版本現況（r55）
 
 中文選單、DVR 自動錄影/延時、HUD（GPS 時速/高度、ARMED、眼鏡電壓、
 圖傳模式+即時功率）、固定 FPV 全解析度錄影、相簿匯出含 HUD
 （多選/全選、取代原檔）、編號檔名、選單調時、圖傳設定眼鏡全域、
 peer 輪換 1 秒（連線約 10 秒）、開機約 18 秒（r51）、
-錄音候選（r42，原廠天空端+STOCK，預設關）、時鐘修復候選（r53）。
+錄音候選（r42，原廠天空端+STOCK，預設關）、PCF8563 時鐘候選（r55，尚未實機確認）。
 逐版紀錄見 `docs/updates/`。
