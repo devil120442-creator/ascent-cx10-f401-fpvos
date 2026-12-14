@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r45** (faster peer rotation, not yet hardware-confirmed; the r44 diag log proved the slow link was 5 zombie peers of 6 paired units rotating every 8 s, worst wait 40 s, so r45 rotates every 3 s and puts the last linked peer first, persisted; r44 is the link diagnostic build, no fix claimed, not yet hardware-confirmed; r43 measured cold 25/37/35 s and aircraft-only restart 43/39/44 s, so auto_band and re-handshake cadence are not the bottleneck; r44 returns to r40 cadence/auto_band 3/0/0 and adds timestamped diagnostic log only; r40 measured 14/24/41/40 s and r41 faster re-handshake measured 35/37/36 s, worse, and was dropped; r42 is the audio-recording candidate, route A: stock air unit + STOCK radio mode, DVR Audio Record switch default off, when on recording sends sky cmd 43 to enable the air unit microphone and records G.726 decoded, upsampled and encoded as AAC-LC 16 kHz mono; r41 shortened the pre-first-video re-handshake cooldown 6s→3s): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r48** (boot diagnostic build, not yet hardware-confirmed; r47 measured about 27 s boot, its rcS log shows init ends at 13.26 s and kestrel starts at 13.16 s, so about 14 s sits in kestrel startup before keys respond; r48 adds an S66 watcher timestamping i2c/panel readiness and moves network/crond/dropbear after kestrel; r46 peer rotation 1 s was confirmed much faster and the link problem is solved, so r47 tackles the 26 s boot to keys responsive: S44 radio poll 1 s to 0.1 s and rcS segment log written to /run/cx10-boot.log for the fetch tool, since r44 rcS lines only echoed to console with a mangled cut and were never captured; r45 at 3 s measured mostly within 20 s, r46 uses 1 s, worst rotation wait 15 to 5 s; the r44 diag log proved the slow link was 5 zombie peers of 6 paired units rotating every 8 s, worst wait 40 s, so r45 rotates every 3 s and puts the last linked peer first, persisted; r44 is the link diagnostic build, no fix claimed, not yet hardware-confirmed; r43 measured cold 25/37/35 s and aircraft-only restart 43/39/44 s, so auto_band and re-handshake cadence are not the bottleneck; r44 returns to r40 cadence/auto_band 3/0/0 and adds timestamped diagnostic log only; r40 measured 14/24/41/40 s and r41 faster re-handshake measured 35/37/36 s, worse, and was dropped; r42 is the audio-recording candidate, route A: stock air unit + STOCK radio mode, DVR Audio Record switch default off, when on recording sends sky cmd 43 to enable the air unit microphone and records G.726 decoded, upsampled and encoded as AAC-LC 16 kHz mono; r41 shortened the pre-first-video re-handshake cooldown 6s→3s): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), fixed FPV full-resolution recording, gallery HUD export
 (multi-select/select-all, replaces the original file), numbered filenames,
@@ -72,7 +72,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r45 (Dec 13–14)
+### lou-base r10–r48 (Dec 13–14)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -230,6 +230,9 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   each; fall back to r44/r40/r23 if abnormal
 
 ### Switching radio firmware
+- r46 (peer rotation 1 s candidate, not yet hardware-confirmed): r45 measured mostly within 20 s; stock app-layer dwell was 0.5 s (dead code; stock hands the list to bb firmware), 0.5 s is marginal so 1 s was chosen, kTryMs 3000 to 1000, worst rotation wait 15 to 5 s; otherwise r45 base unchanged. Test cold boot and aircraft-only restart 3 times each; if slower, fall back to r45
+- r47 (boot-time candidate, not yet hardware-confirmed): link solved in r46; boot to keys responsive is 26 s. S44 wait_ready poll 1 s to 0.1 s (loop 20 to 200, same timeout, saves about 0.45 s on average), rcS segment uptime log now written to /run/cx10-boot.log with cut fixed, fetch tool updated to capture it; otherwise r46 base unchanged. Time 3 cold boots against 26 s, then run the fetch tool without powering off and return the log; fall back to r46 if abnormal
+- r48 (boot diagnostic candidate, not yet hardware-confirmed): r47 measured about 27 s; rcS starts at 9.46 s, init ends at 13.26 s, S40/S50 total about 0.1 s, so about 14 s is in kestrel startup. The S66 watcher polls every 0.2 s and logs i2c-1/i2c-4, kestrel log, panel ADC and first diag timestamps to /run/cx10-boot.log; network/crond/dropbear move to S70-S72 (USB gadget stays, S61/fetch depend on it); otherwise r47 base unchanged. Time 3 cold boots, then run fetch without powering off; fall back to r47 if abnormal
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
   air unit. Mixing them links but shows no video.
 - On the goggles (r9): long-press REC 3 s → automatic reboot into the other

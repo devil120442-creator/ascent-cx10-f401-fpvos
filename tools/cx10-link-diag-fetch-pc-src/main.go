@@ -80,7 +80,7 @@ var (
 	rePairedN   = regexp.MustCompile(`paired air units count=(\d+)`)
 )
 
-func summarize(diag, paired, boot string) string {
+func summarize(diag, paired, boot, i2cDmesg string) string {
 	lines := strings.Count(strings.TrimSpace(diag), "\n") + 1
 	if strings.TrimSpace(diag) == "" {
 		lines = 0
@@ -105,6 +105,7 @@ func summarize(diag, paired, boot string) string {
 		fmt.Fprintf(&b, "paired count (last): %s\n", m[len(m)-1][1])
 	}
 	fmt.Fprintf(&b, "boot segment lines: %d\n", strings.Count(boot, "cx10-diag boot"))
+	fmt.Fprintf(&b, "dmesg i2c/deferred lines: %d\n", strings.Count(strings.TrimSpace(i2cDmesg), "\n")+boolInt(strings.TrimSpace(i2cDmesg) != ""))
 	if lines == 0 {
 		b.WriteString(msgNoDiag + "\n")
 	}
@@ -182,8 +183,20 @@ func run(host string, console io.Writer) int {
 
 	section(r, log, "model/uptime", "cat /proc/device-tree/model 2>/dev/null; echo; uptime; ls -la /run/kestrel-gnd/ 2>&1; wc -c -l "+kestrelLog+" 2>&1")
 	paired := section(r, log, "paired", "grep -ai 'paired' "+kestrelLog+" 2>/dev/null | tail -20")
+	// r47+: rcS writes segment lines to /run/cx10-boot.log (tmpfs);
+	// older builds only echoed to console, so keep the grep fallback.
 	boot := section(r, log, "rcS boot uptime",
-		"grep -a 'cx10-diag boot' /var/log/messages "+kestrelLog+" 2>/dev/null; dmesg 2>/dev/null | grep -a 'cx10-diag boot'")
+		"cat /run/cx10-boot.log 2>/dev/null; grep -a 'cx10-diag boot' /var/log/messages "+kestrelLog+" 2>/dev/null; dmesg 2>/dev/null | grep -a 'cx10-diag boot'")
+	// i2c late-appearance diagnosis (r48: /dev/i2c-1 and /dev/i2c-4
+	// only appeared at uptime 23.66s): distinguish driver probe
+	// deferred vs module loaded late vs mdev node created late.
+	i2cDmesg := section(r, log, "dmesg i2c/deferred probe",
+		"dmesg 2>/dev/null | grep -aiE 'i2c|deferred|probe of .* failed|regulator|pinctrl' | head -300")
+	section(r, log, "devices_deferred",
+		"ls -la /sys/kernel/debug/ 2>&1 | head -20; echo ---; cat /sys/kernel/debug/devices_deferred 2>&1; echo ---; mount | grep -i debugfs")
+	section(r, log, "lsmod", "lsmod 2>&1; echo ---; grep -aiE 'i2c|pinctrl|regulator' /proc/modules 2>/dev/null")
+	section(r, log, "i2c sysfs/dev nodes",
+		"ls -la /sys/bus/i2c/devices/ 2>&1; echo ---; for d in /sys/bus/i2c/devices/*; do echo \"$d -> $(readlink $d 2>/dev/null) name=$(cat $d/name 2>/dev/null)\"; done; echo ---; ls -la /dev/i2c* 2>&1; echo ---; ls /sys/bus/i2c/drivers/ 2>&1")
 
 	// Diag lines in chunks of 200 so one SSH reply stays small.
 	countOut := section(r, log, "diag count",
@@ -203,7 +216,7 @@ func run(host string, console io.Writer) int {
 	section(r, log, "kestrel log tail", "tail -200 "+kestrelLog+" 2>/dev/null")
 	section(r, log, "ar8030 logs", "for f in /var/log/ar8030-boot.log /var/log/ar8030-chip.log; do echo \"--- $f:\"; tail -n 60 $f 2>&1; done")
 
-	fmt.Fprintf(log, "\n== %s\n%s", msgSummary, summarize(diag.String(), paired, boot))
+	fmt.Fprintf(log, "\n== %s\n%s", msgSummary, summarize(diag.String(), paired, boot, i2cDmesg))
 	fmt.Fprintf(log, "\n%s %s\n", msgDone, logName)
 	return 0
 }
