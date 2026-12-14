@@ -97,4 +97,4 @@ PC 工具中英雙版：主要工具（install-lou-base、radio-switch）原始�
 
 ## 刷機指南
 
-其他人刷入 CX10 請看 [docs/FLASHING.md](docs/FLASHING.md)（前置、USB 接線、下載、步驟、驗證、退回原廠、風險）。r55 下載：[release 頁](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r55) 或 `releases/lou-base-r55/`（安裝 exe 中文版／English version + .fwu，SHA-256 見刷機指南）。
+其他人刷入 CX10 請看 [docs/FLASHING.md](docs/FLASHING.md)（前置、USB 接線、下載、步驟、驗證、退回原廠、風險；英文版 [docs/FLASHING.en.md](docs/FLASHING.en.md)）。r55 下載：[中文安裝 exe](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/cx10-install-lou-base-r55.exe)、[English installer](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/cx10-install-lou-base-r55-en.exe)（English version）、[韌體 .fwu](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/fpvos-cx10-lou-base-r55.fwu)，或 [release 頁](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r55)（SHA-256 見刷機指南）。
