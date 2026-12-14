@@ -2,8 +2,54 @@
 
 中文版 | [English](README.en.md)
 
+CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）的 fpvOS 移植歷程與工具。
+目前最新版為 **lou-base r58**，音頻與時鐘皆已實機確認。
+
+> [!WARNING]
+> 非官方移植，刷機有變磚與保固失效風險。動手前請先讀完[刷機指南](docs/FLASHING.md)。
+
+## 快速開始
+
+1. 確認裝置是 CX10（F401 V2.0、board_id 401），不是 VRX Pro 或 Goggles L。
+2. 下載 r58 [中文安裝 exe](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58.exe)（English version 見下方刷機指南）。
+3. 依[刷機指南](docs/FLASHING.md)拆機接內部 USB、穩定供電，雙擊安裝 exe。
+4. 背光亮起後等 10–20 秒，驗證選單、按鍵與圖傳畫面。
+5. 長按 REC 3 秒切換 STOCK（原廠天空端）/ Open8030（fpvOS 天空端）。
+6. 先 bench 測試、近距離低空確認，再正式飛行。
+
+## 目前功能（r58）
+
+| 項目 | 狀態 |
+|---|---|
+| 中文選單 | ✅ |
+| DVR 解鎖自動錄影／上鎖結束／延時錄影 | ✅ |
+| DVR 錄音（原廠天空端 STOCK、fpvOS 天空端 Open8030） | ✅ 已實機確認聲音正確 |
+| HUD：GPS 時速/高度、ARMED、眼鏡電壓、圖傳模式＋即時功率 | ✅ |
+| 固定 FPV 全解析度錄影、相簿匯出含 HUD（多選/全選、取代原檔） | ✅ |
+| 連線時間 | 約 10 秒（r46 peer 輪換 1 秒） |
+| 開機到按鍵反應 | 約 18 秒（r51） |
+| 時鐘 | PCF8563 RTC，關機繼續走時（r56 已實機確認） |
+| 圖傳設定 | 眼鏡全域，連上自動套用 |
+| 回復保留版本 | r23 |
+
+## 目錄
+
+- [快速開始](#快速開始)
+- [目前功能（r58）](#目前功能r58)
+- [歷程摘要](#歷程摘要2026-12-11--12-12)
+- [Open8030 天空端音頻](#open8030-天空端音頻2026-12-15-已實機確認聲音正確)
+- [目錄結構](#目錄結構)
+- [授權與來源](#授權與來源)
+- [刷機指南](#刷機指南)
+- [FAQ](#faq)
+
+<details>
+<summary>📜 r58 以前逐版詳細歷程（點開展開）</summary>
+
 CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植歷程與工具。
 目前最新版 **lou-base r58**（DVR 錄音 fmt3 G.726LE 解包修正，已實機確認聲音正確；r57 實測原廠天空端＋STOCK 模式 port2 1090 包 fmt3=1090 aac_frames=516 offset 47ms、播放有聲音但全雜音，查 stock 地面程式證實 fmt3 是 G.726 24kbps 8kHz mono LSB-first 打包（AV_CODEC_ID_ADPCM_G726LE 0x11023、bit_rate 24000），我們誤用 MSB-first 解包，r58 只改解包順序，fmt2 透傳不變；r57 為 DVR 錄音 fmt2 AAC 透傳候選版，尚未實機確認；原廠天空端實際送 AAC-LC 8kHz mono fmt2、r42 只計數丟棄，r57 透傳 raw/ADTS 幀進 8kHz 音軌、pts 對齊補靜音、首包 hex log，fmt3 G.726 改編 8kHz 同軌，錄音開關預設關；r56 時鐘已實機確認 restored src=pcf8563、vl=0、關機時間前進；r55 實測晶片存在 ack=yes 但 vl=1、同步恆 pcf=busy-or-fail，flock -n /dev/i2c-1 被 kestrel panel 長期持有使寫入從未成功，r56 移除 flock 直接 i2ctransfer 並回讀驗證 VL 清除、log 區分 ok-skip/ok-write/fail-write/fail-verify；r55 為 PCF8563 時鐘候選版，尚未實機確認；r54 實測五種 SoC RTC 寫法皆無效、COUNT 恆 0，查 stock 主程式證實原廠用外接 PCF8563 RTC（i2c-1 位址 0x51，板上有備援電池），r55 改 S47 探測/還原/寫入 PCF8563（flock 非阻塞、清 STOP），tod 保存備援不變；r54 為 RTC 寫入探測修復候選版，尚未實機確認；r53 實測時間保留但關機不走、log rtc_now=0 恆定，LOAD 寫入未進 COUNT，已排除 devmem/printf 轉換與暫存器圖錯誤（對照原廠驅動 patch 0046），r54 log 原始暫存器並背景探測五種寫法（LOAD、INIT+LOAD、直寫 COUNT、CTRL=0+LOAD、MASK+LOAD），同步改用有效寫法，時分秒備援不變；r53 時鐘修復候選版，尚未實機確認；r52 實測仍重置、log rtc=0 saved=none，原因為系統日期開機 1970、選單只設時分使 epoch 太小被 r52 有效性檢查擋下，保存與 RTC 寫入都沒發生，r53 改存本地時分秒、5 秒同步偵測設時跳變、開機寫 RTC CTRL INIT；r52 時鐘開機重置修復候選版，lou kernel 未開 RTC_CLASS、/dev/rtc0 不存在，選單 hwclock -w 靜默失敗且開機無人讀 RTC，r52 新增 S47cx10-clock 以 devmem 直讀 RTC COUNT 還原、SD 保存 epoch 退路、每 60 秒同步回寫；r51 已實機確認開機約 18 秒、i2c uptime 13.31 秒出現，resets 移除成立；r50 觸發 drivers_probe 23 次無效、i2c 仍 23.4 秒出現，查 DTB 發現 lou i2c 帶 stock 沒有的 resets 依賴，r51 移除 i2c@1202000/1208000 resets 對齊 stock，需驗證 panel bias 顏色與按鍵；r50 開機 i2c probe 觸發測試版，r49 實測 i2c 仍 23.64 秒出現，fetch 證實 U-Boot 覆寫 bootargs、DTB 參數未進 kernel，r50 改 userspace S44 觸發 deferred probe、不寫 U-Boot env 避免變磚；r49 開機 deferred probe 測試版，r48 watcher log 定位 i2c-1/i2c-4 同在 uptime 23.66 秒才出現、晚 rcS 結束約 10.1 秒，panel ADC 不可用故按鍵無反應，判讀最可能 deferred probe timeout、module 晚載入已排除，r49 DTB bootargs 加 deferred_probe_timeout=1 單變數驗證、watcher 同查 sysfs 與 /dev 節點、panel ADC retry 改 200ms；r48 開機診斷版，r47 實測開機約 27 秒，rcS log 顯示 init 13.26 秒結束、kestrel 13.16 秒啟動，約 14 秒在 kestrel 啟動到按鍵反應，r48 加 S66 watcher 記錄 i2c/panel 就緒時刻定位，network/crond/dropbear 後移至 kestrel 之後；r46 peer 輪換 1 秒使用者實測連線快了很多、連線問題解決，r47 接著處理開機 26 秒：S44 radio 輪詢 1s→0.1s、rcS 分段 log 寫入 /run/cx10-boot.log 供抓 log 工具判讀，r44 rcS log 只 echo 到 console 且 cut 分隔符遺失故未抓到；r45 輪換 3 秒實測大多 20 秒內，r46 改 1 秒、最壞輪換等待 15→5 秒；r44 diag log 證實慢連線原因是 6 個配對 peer 中 5 個殭屍 peer 每 8 秒輪換、最壞等 40 秒，r45 輪換改 3 秒＋上次連上 peer 優先持久化；r44 連線診斷版，不宣稱修復，尚未實機確認；r43 實測冷開機 25/37/35、只重開飛機 43/39/44，auto_band 與重送加速皆非瓶頸，r44 回 r40 節拍/auto_band 3/0/0 只加時間戳診斷 log；r40 實測 14/24/41/40 秒、r41 加速重送實測 35/37/36 秒更差已撤；r42 錄音候選版（路 A）：原廠天空端＋STOCK 模式，DVR「錄音」開關預設關，開後錄影送 sky cmd 43 啟用天空端麥克風，G.726 解碼升頻編 AAC-LC 16kHz mono 音軌；r41 首畫面前 re-handshake 冷卻 6s→3s）：中文選單、DVR 自動錄影/延時、HUD（GPS 時速/高度、ARMED、眼鏡電壓、圖傳模式+即時功率）、固定 FPV 全解析度錄影、相簿匯出含 HUD（多選/全選、取代原檔）、編號檔名、選單調時、圖傳設定以眼鏡全域為主。r25 已實機確認圖傳可連線（r24 無法連線原因：runtime 以 zig/clang 重編；解法：aarch64 gcc 正規重編），但錄影仍無法用；r26、r27、r28 實機仍不錄影，r29 修 Record 死鍵與 S62 重啟害前面板，r30 修 SCREEN HEVC encoder 未啟用（DTB `artosyn,enable-encoder` + 無 encoder 時退 FPV 錄影），r31 處理 arm 瞬間短片與 VRX 溫度未顯示，r32 修 SCREEN 時間基準、r33–r35 降 compose 負載但實機仍卡，r36 改半解析度 15fps SCREEN 錄影並解除解碼 buffer pin，r37 依使用者指示取消 SCREEN 直錄、固定 FPV 全解析度並完善相簿匯出含 HUD（多選/全選），r38 匯出改取代原檔並補 CJK 字型子集，r39 修 864p glyph atlas 與全形標點缺字，r40 連線前積極掃描（見下）。回復保留 r23。
+
+</details>
 
 ![CX10 F401 V2.0 主板與 USB 小板](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -108,6 +154,20 @@ fpvOS 天空端（Lite+）原本不送音頻，現已整合：麥克風 PCM 擷�
 - `tools/`：PC 一鍵工具原始碼（install、diag、key/link diag、radio switch 等 Go 工具；刷機自動錄 boot log、單一 log、無確認流程）
 - `lou-base/`、`bisect/`：打包腳本
 - `patches/`、`lou-ab-backend/`：upstream 整合 patch 與相容 backend
+
+## FAQ
+
+**Q：可以直接從原廠刷到 r58 嗎？需要逐版升級嗎？**
+A：可以，每版都是完整韌體，可直接從原廠刷 r58，不需先裝舊版。但必須拆機接內部 USB 用安裝 exe，不能用原廠 SD 更新（RSA 簽章擋住）。
+
+**Q：眼鏡連不上天空端？**
+A：先確認模式對應：原廠天空端用 STOCK、fpvOS 天空端用 Open8030，長按 REC 3 秒切換。模式對了仍連不上，再依刷機指南重新配對。
+
+**Q：哪些天空端支援音頻？**
+A：Lite+ 有麥克風，支援；Lite 無麥克風，不支援。音頻與解析度無關，各解析度/幀率 FPV 錄影都帶音軌。
+
+**Q：刷壞了怎麼辦？**
+A：保留安裝 log，不要反覆刷。退回原廠與天空端退回方式見[刷機指南](docs/FLASHING.md)。
 
 ## 授權與來源
 fpvOS 與 lou fork 皆 GPLv3；lou-base 的 kernel/rootfs 出自 carabidulebabat（lou / egrlfpv）的 CX10 Goggles L target，沒有他的工作就沒有這個移植，感謝 lou！經 lou 同意（Discord 2026-12-15），r58 的 `.fwu` 與一鍵安裝 exe（中文版／English version）公開於 `releases/lou-base-r58/` 與 [release 頁](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r58)。原廠韌體不收入 repo。

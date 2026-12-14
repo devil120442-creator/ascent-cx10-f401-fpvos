@@ -3,6 +3,56 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r58**,
+with audio and clock hardware-confirmed.
+
+> [!WARNING]
+> Unofficial port. Flashing risks bricking the goggles and voiding the
+> warranty. Read the [flashing guide](docs/FLASHING.en.md) first.
+
+## Quick start
+
+1. Confirm the device is a CX10 (F401 V2.0, board_id 401) — not a VRX Pro
+   or Goggles L.
+2. Download the r58 [English installer](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58-en.exe) (English version; Chinese version in the flashing guide).
+3. Follow the [flashing guide](docs/FLASHING.en.md): open the goggles,
+   connect the internal USB, use stable power, double-click the installer.
+4. After the backlight comes on, wait 10–20 s, then verify menu, keys
+   and video.
+5. Long-press REC for 3 s to toggle STOCK (stock air unit) / Open8030
+   (fpvOS air unit).
+6. Bench-test first, then fly close and low before trusting it.
+
+## Current features (r58)
+
+| Item | State |
+|---|---|
+| Chinese menu | ✅ |
+| DVR arm auto-record / stop on disarm / record delay | ✅ |
+| DVR audio (stock air unit STOCK, fpvOS air unit Open8030) | ✅ hardware-confirmed correct |
+| HUD: GPS speed/altitude, ARMED, goggles voltage, link mode + live power | ✅ |
+| Fixed FPV full-resolution recording, gallery HUD export (multi-select/select-all, replaces original) | ✅ |
+| Link time | ~10 s (r46, 1 s peer rotation) |
+| Boot to keys responsive | ~18 s (r51) |
+| Clock | PCF8563 RTC, keeps time while powered off (r56 confirmed) |
+| Air-unit settings | Goggles-global, auto-applied on link |
+| Fallback build | r23 |
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Current features (r58)](#current-features-r58)
+- [History](#history-2026-12-11-to-12-13)
+- [Open8030 air-unit audio](#open8030-air-unit-audio-hardware-confirmed-correct-2026-12-15)
+- [Layout](#layout)
+- [License and provenance](#license-and-provenance)
+- [Flashing guide](#flashing-guide)
+- [FAQ](#faq)
+
+<details>
+<summary>📜 Detailed per-build history up to r58 (click to expand)</summary>
+
+Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
 CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build is **lou-base r58** (DVR audio fmt3 G.726LE unpacking fix, hardware-confirmed correct; r57 hardware test with stock air unit + STOCK mode gave port2 1090 packets fmt3=1090 aac_frames=516 offset 47ms with sound present but all noise, and the stock ground program proves fmt3 is G.726 24 kbit/s 8 kHz mono packed LSB-first (AV_CODEC_ID_ADPCM_G726LE 0x11023, bit_rate 24000) while we unpacked MSB-first, so r58 changes only the unpacking order, fmt2 passthrough unchanged; r57 was the DVR audio fmt2 AAC passthrough candidate; stock air units send AAC-LC 8 kHz mono fmt2 which r42 only counted and dropped, r57 passes raw/ADTS frames through into an 8 kHz track with pts alignment, silent-frame gap padding and first-packet hex log, fmt3 G.726 now encodes at 8 kHz into the same track, Audio Record switch default off; r56 clock is hardware-confirmed, restored src=pcf8563, vl=0, time advances while powered off; r55 field log shows the chip present ack=yes but vl=1 and every sync pcf=busy-or-fail because flock -n /dev/i2c-1 is held long term by kestrel panel so the write never happened, r56 drops flock for direct i2ctransfer with readback verification of VL cleared and log distinguishing ok-skip/ok-write/fail-write/fail-verify; r55 was the PCF8563 clock candidate, not yet hardware-confirmed; all five SoC RTC write variants failed on r54 with COUNT stuck at 0, and stock main program analysis proves the vendor uses an external PCF8563 RTC (i2c-1 address 0x51, backup battery on board), so r55 makes S47 probe/restore/write the PCF8563 (non-blocking flock, clears STOP) with the time-of-day fallback unchanged; r54 was the RTC write probe/fix candidate, not yet hardware-confirmed; r53 kept the time but it did not advance while powered off, log rtc_now=0 always, LOAD writes never reach COUNT; devmem/printf conversion and register map ruled out against vendor driver patch 0046; r54 logs raw registers and probes five write variants in background (LOAD, INIT+LOAD, COUNT direct, CTRL=0+LOAD, MASK+LOAD), sync uses the working method, time-of-day fallback unchanged; r53 was the clock fix candidate, not yet hardware-confirmed; r52 still reset with log rtc=0 saved=none because the system date boots at 1970 and the menu sets hour/minute only, so epoch stayed tiny and r52 validity gate rejected every save and RTC write, r53 saves local time-of-day, syncs every 5 s with menu-set jump detection, and writes RTC CTRL INIT at boot; r52 was the clock reset on boot fix candidate, lou kernel has no RTC_CLASS so /dev/rtc0 does not exist, menu hwclock -w fails silently and nothing reads the RTC at boot, so r52 adds S47cx10-clock reading RTC COUNT via devmem with an SD saved-epoch fallback and 60 s sync back; r51 is hardware-confirmed at about 18 s boot with i2c appearing at uptime 13.31 s, resets removal proven; r50 triggered drivers_probe 23 times with no effect and i2c still appeared at 23.4 s, DTB check found lou i2c carries a resets dependency stock does not have, so r51 removes resets from i2c@1202000/1208000 to match stock, panel bias/colors and keys to verify; r50 was the boot i2c-probe trigger test build, r49 measured i2c still appearing at 23.64 s and fetch proved U-Boot overwrites bootargs so the DTB param never reached the kernel, r50 instead triggers the deferred probe from userspace S44 without writing U-Boot env; r49 was the boot deferred-probe test build, the r48 watcher log located /dev/i2c-1 and /dev/i2c-4 both appearing only at uptime 23.66 s, about 10.1 s after rcS ends, with panel ADC unavailable so keys cannot respond; module-late-load is excluded and the timing matches a deferred probe timeout, so r49 adds deferred_probe_timeout=1 to the DTB bootargs as a single-variable test, timestamps sysfs adapters and /dev nodes separately in the watcher, and retries the panel ADC open every 200 ms; r48 was the boot diagnostic build, r47 measured about 27 s boot, its rcS log shows init ends at 13.26 s and kestrel starts at 13.16 s, so about 14 s sits in kestrel startup before keys respond; r48 adds an S66 watcher timestamping i2c/panel readiness and moves network/crond/dropbear after kestrel; r46 peer rotation 1 s was confirmed much faster and the link problem is solved, so r47 tackles the 26 s boot to keys responsive: S44 radio poll 1 s to 0.1 s and rcS segment log written to /run/cx10-boot.log for the fetch tool, since r44 rcS lines only echoed to console with a mangled cut and were never captured; r45 at 3 s measured mostly within 20 s, r46 uses 1 s, worst rotation wait 15 to 5 s; the r44 diag log proved the slow link was 5 zombie peers of 6 paired units rotating every 8 s, worst wait 40 s, so r45 rotates every 3 s and puts the last linked peer first, persisted; r44 is the link diagnostic build, no fix claimed, not yet hardware-confirmed; r43 measured cold 25/37/35 s and aircraft-only restart 43/39/44 s, so auto_band and re-handshake cadence are not the bottleneck; r44 returns to r40 cadence/auto_band 3/0/0 and adds timestamped diagnostic log only; r40 measured 14/24/41/40 s and r41 faster re-handshake measured 35/37/36 s, worse, and was dropped; r42 is the audio-recording candidate, route A: stock air unit + STOCK radio mode, DVR Audio Record switch default off, when on recording sends sky cmd 43 to enable the air unit microphone and records G.726 decoded, upsampled and encoded as AAC-LC 16 kHz mono; r41 shortened the pre-first-video re-handshake cooldown 6s→3s): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), fixed FPV full-resolution recording, gallery HUD export
@@ -14,6 +64,8 @@ on hardware, so r29 fixes the dead Record key and the S62 restart
 breaking the front panel, r30 enables the SCREEN HEVC encoder
 (DTB `artosyn,enable-encoder`, plus an FPV-recording fallback when no
 encoder is found), r31 addresses arm-instant short clips and the missing VRX temperature, r32 fixes the SCREEN time base, r33–r35 cut compose load but still lag on hardware, r36 switches SCREEN recording to half resolution at 15 fps and unpins the decoder buffers, r37 drops SCREEN direct recording for fixed FPV full-resolution recording and completes gallery HUD export (multi-select/select-all), r38 makes export replace the original file and fixes the CJK font subset, r39 fixes the 864p glyph atlas and missing full-width punctuation, and r40 adds aggressive pre-link scanning (see below). Fallback: r23.
+
+</details>
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](docs/images/cx10-f401-mainboard-usb.jpg)
 
@@ -292,6 +344,27 @@ The fpvOS air unit (Lite+) originally sent no audio; it is now integrated: micro
 Downloads (SHA-256 in the flashing guide):
 [Deploy v3 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3-en.exe) (English version), [deploy v3 Chinese](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3.exe), [rollback v2 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2-en.exe) (English version), [rollback v2 Chinese](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2.exe), [probe v4 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-probe-v4-en.exe), [capture English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-capture-en.exe).
 Flow: Lite+ powered in fpvOS mode, flashing cable to PC, close the Flasher, double-click deploy v3 -> goggles r58 Open8030 confirm picture -> DVR Audio Record ON, record 30 s speaking, confirm sound. Bench-test first, do not fly it untested. Per-phase notes in `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`.
+
+## FAQ
+
+**Q: Can I flash straight from stock to r58? Do I need to upgrade step by step?**
+A: Yes, each build is complete firmware; flash r58 directly from stock.
+You must open the goggles and use the installer over internal USB — the
+stock SD update cannot install it (RSA signature).
+
+**Q: The goggles will not link to the air unit?**
+A: Check the mode first: STOCK for a stock air unit, Open8030 for an
+fpvOS air unit; long-press REC for 3 s to toggle. If the mode is right
+and it still will not link, re-bind per the flashing guide.
+
+**Q: Which air units support audio?**
+A: Lite+ has a microphone and supports audio; Lite has none and does
+not. Audio is independent of resolution — every FPV resolution/frame
+rate carries an audio track.
+
+**Q: Something went wrong while flashing?**
+A: Keep the install log and do not flash repeatedly. Return-to-stock
+paths for goggles and air unit are in the [flashing guide](docs/FLASHING.en.md).
 
 ## License and provenance
 fpvOS and lou's fork are GPLv3. The lou-base kernel/rootfs are by

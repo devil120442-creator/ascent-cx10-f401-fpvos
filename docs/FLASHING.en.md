@@ -8,6 +8,38 @@
 > firmware and tools") with lou's permission. Stock firmware is not
 > included in this repo.
 
+## Contents
+
+- [Quick start](#quick-start)
+- [Supported device](#supported-device)
+- [Prerequisites](#prerequisites)
+- [Getting the firmware and tools](#getting-the-firmware-and-tools)
+- [Flashing steps](#flashing-steps)
+- [Returning to stock](#returning-to-stock)
+- [Risks and notes](#risks-and-notes)
+- [Current state (r58)](#current-state-r58)
+- [Open8030 air-unit audio](#open8030-air-unit-audio-hardware-confirmed-correct-2026-12-15)
+- [Air unit: stock to fpvOS](#air-unit-ascent-lite--lite-stock-to-fpvos)
+- [FAQ](#faq)
+
+## Quick start
+
+> [!IMPORTANT]
+> Order: **goggles r58 first → air unit fpvOS second → audio deploy
+> last**, bench-verifying each step. Do not do all three then test.
+
+1. Confirm the goggles are a CX10 (F401 V2.0, board_id 401); prepare a
+   Windows PC, stable power and a microSD card.
+2. Download the r58 English installer below, open the goggles, connect
+   the internal USB, and double-click (no prompt; it starts at once).
+3. Wait 10–20 s after the backlight, verify menu/keys/picture;
+   long-press REC for 3 s to toggle STOCK / Open8030.
+4. For Open8030 on the air unit, make the downgrade image in the
+   "Air unit" section and flash it with the official Flasher.
+5. Audio: double-click audio deploy v3, then DVR Audio Record ON and
+   record 30 s to confirm sound.
+6. Bench-test first, then fly close and low.
+
 ## Supported device
 
 - CADDX Ascent HD Goggles CX10, F401 V2.0 mainboard (board_id 401, AR9311)
@@ -48,18 +80,14 @@ Lou's project links:
 - Lou's upstream PR: [gehee/fpvOS#55 "goggles L defconfig"](https://github.com/gehee/fpvOS/pull/55) (awaiting gee_h's merge)
 - fpvOS upstream: [gehee/fpvOS](https://github.com/gehee/fpvOS) (gee_h)
 
-Downloads (r58, audio and clock hardware-confirmed; release page:
-https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r58):
+Downloads (r58, audio and clock hardware-confirmed;
+[release page](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r58)):
 
-- [`cx10-install-lou-base-r58-en.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58-en.exe)
-  Windows one-click installer (English version, firmware embedded),
-  SHA-256 `abe32b568896f917f1b9d6521f6fbe241df3cd5ab89759221658f98491f4dec1`
-- [`cx10-install-lou-base-r58.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58.exe)
-  Windows one-click installer (Chinese version, firmware embedded),
-  SHA-256 `7817894cd26e98271205d3813db17e03b79eb9a13cdd1344746b4cd108ad3364`
-- [`fpvos-cx10-lou-base-r58.fwu`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/fpvos-cx10-lou-base-r58.fwu)
-  firmware image (21,621,894 bytes), SHA-256
-  `75769b58b970d9c65edc3d5ff7346edaf316b7e5b0b01fc435ca889e99f99b47`
+| File | Description | SHA-256 |
+|---|---|---|
+| [`cx10-install-lou-base-r58-en.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58-en.exe) | Windows one-click installer (English version, firmware embedded) | `abe32b568896f917f1b9d6521f6fbe241df3cd5ab89759221658f98491f4dec1` |
+| [`cx10-install-lou-base-r58.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58.exe) | Windows one-click installer (Chinese version, firmware embedded) | `7817894cd26e98271205d3813db17e03b79eb9a13cdd1344746b4cd108ad3364` |
+| [`fpvos-cx10-lou-base-r58.fwu`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/fpvos-cx10-lou-base-r58.fwu) | Firmware image (21,621,894 bytes) | `75769b58b970d9c65edc3d5ff7346edaf316b7e5b0b01fc435ca889e99f99b47` |
 
 You can also build it yourself: pack with `lou-base/make-lou-base-r58.py`,
 then build the one-click installer from
@@ -106,13 +134,17 @@ is still awaiting gee_h's merge.
 
 ## Current state (r58)
 
-Chinese menu, DVR auto-record/delay, HUD (GPS speed/altitude, ARMED,
-goggles voltage, link mode + live power), fixed FPV full-resolution
-recording, gallery HUD export (multi-select/select-all, replaces original),
-numbered filenames, in-menu clock, goggles-global air-unit settings,
-1 s peer rotation (~10 s link), ~18 s boot (r51), DVR audio recording
-(stock air unit + STOCK, default off, r58 hardware-confirmed correct),
-PCF8563 clock (r56 hardware-confirmed, keeps time while powered off).
+| Item | State |
+|---|---|
+| Chinese menu | ✅ |
+| DVR | Arm auto-record/delay, fixed FPV full-resolution recording, numbered filenames |
+| HUD | GPS speed/altitude, ARMED, goggles voltage, link mode + live power |
+| Gallery | HUD export (multi-select/select-all, replaces original) |
+| Link / boot | ~10 s / ~18 s (r46 / r51) |
+| DVR audio | Stock air unit + STOCK, default off, r58 hardware-confirmed correct |
+| Clock | PCF8563, r56 confirmed keeps time powered off; in-menu setting |
+| Air-unit settings | Goggles-global, auto-applied on link |
+
 Per-version notes in `docs/updates/`.
 
 ## Open8030 air-unit audio (hardware-confirmed correct, 2026-12-15)
@@ -126,11 +158,16 @@ The fpvOS air unit (Lite+) originally sent no audio; it is now integrated: micro
 - **softfp warning**: the air-unit binary must be softfp (`/lib/ld-musl-arm.so.1`, `-mfloat-abi=softfp`); a hard-float build has no loader on device and cannot exec, breaking the link (seen on v1/v2). v3 is softfp and trial-runs from `/tmp` before installing.
 - Rollback: rollback v2 restores the original kestrel-air in one click (judged by on-device size/md5, immune to SSH truncation); worst case reflash the fpvOS image over USB serial.
 
-Downloads (SHA-256 in the flashing guide):
-[Deploy v3 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3-en.exe) (English version), [deploy v3 Chinese](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3.exe), [rollback v2 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2-en.exe) (English version), [rollback v2 Chinese](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2.exe), [probe v4 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-probe-v4-en.exe), [capture English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-capture-en.exe).
-Flow: Lite+ powered in fpvOS mode, flashing cable to PC, close the Flasher, double-click deploy v3 -> goggles r58 Open8030 confirm picture -> DVR Audio Record ON, record 30 s speaking, confirm sound. Bench-test first, do not fly it untested. Per-phase notes in `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`.
+Downloads:
 
-SHA-256: deploy-v3 `87feb44eb19215006458c1aee4034cfbd57f4e6685bae5f7092c94ad611bf4b2`、deploy-v3-en `88a530d8110fc5bab6d50955d03c00f996f7e0fe7005dbe5a60d95363ea467f3`、rollback-v2 `2faf479b02ed58e8f850559180aae3ace89d67cc791d05a983d1c3a1771c1a6e`、rollback-v2-en `5bcf873941d8af70dd758360b0cf87c842210fc39bd65cc111da9699c09269e6`、probe-v4 `8f5e633d8f6756e3bd90915fc371008a4e4f620814b8d8081503cabae388783e`、capture `7ab2f8aab76921550356dfac33a2b6e05a000c9b2efa5b1c01b95852669d187a`。
+| Tool | English version | Chinese version | SHA-256 (English / Chinese) |
+|---|---|---|---|
+| Audio deploy v3 | [Download](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3-en.exe) | [下載](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3.exe) | `88a530d8110fc5bab6d50955d03c00f996f7e0fe7005dbe5a60d95363ea467f3` / `87feb44eb19215006458c1aee4034cfbd57f4e6685bae5f7092c94ad611bf4b2` |
+| Rollback v2 | [Download](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2-en.exe) | [下載](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2.exe) | `5bcf873941d8af70dd758360b0cf87c842210fc39bd65cc111da9699c09269e6` / `2faf479b02ed58e8f850559180aae3ace89d67cc791d05a983d1c3a1771c1a6e` |
+| Probe v4 | [Download](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-probe-v4-en.exe) | — | `8f5e633d8f6756e3bd90915fc371008a4e4f620814b8d8081503cabae388783e` |
+| Capture | [Download](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-capture-en.exe) | — | `7ab2f8aab76921550356dfac33a2b6e05a000c9b2efa5b1c01b95852669d187a` |
+
+Flow: Lite+ powered in fpvOS mode, flashing cable to PC, close the Flasher, double-click deploy v3 -> goggles r58 Open8030 confirm picture -> DVR Audio Record ON, record 30 s speaking, confirm sound. Bench-test first, do not fly it untested. Per-phase notes in `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`.
 
 ## Air unit (Ascent Lite / Lite+): stock to fpvOS
 
@@ -252,3 +289,28 @@ never-bound unit, or one that will not link after flashing, re-bind:
   fpvOS.
 - After returning to stock, switch the goggles to STOCK mode and
   re-bind if needed (above).
+
+## FAQ
+
+**Q: Can I flash straight from stock to r58?**
+A: Yes, each build is complete firmware, no step-by-step upgrades;
+but you must open the goggles for internal USB — the stock SD update
+cannot install it.
+
+**Q: No picture after flashing?**
+A: Wait 10–20 s after the backlight, then check the mode: STOCK for a
+stock air unit, Open8030 for an fpvOS air unit; long-press REC 3 s.
+
+**Q: Air unit flash rejected (status -6)?**
+A: Stock 18.21.17/18.21.18 needs the downgrade image first (version
+byte at offset 0x10, file name matching the version); see "Making the
+downgrade image".
+
+**Q: Which air units support audio? Every resolution?**
+A: Lite+ yes, Lite has no microphone; audio is independent of
+resolution, every resolution/frame rate carries a track, in both
+STOCK and Open8030 modes.
+
+**Q: How do I return to stock?**
+A: Goggles: "Returning to stock"; air unit: "Air unit back to stock";
+undo only audio with rollback v2.

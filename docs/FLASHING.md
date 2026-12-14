@@ -6,6 +6,32 @@
 > `.fwu` 與一鍵安裝 exe 已公開（見「取得韌體與工具」），經 lou 同意；
 > 原廠韌體不收入本 repo。
 
+## 目錄
+
+- [快速開始](#快速開始)
+- [適用裝置](#適用裝置)
+- [前置準備](#前置準備)
+- [取得韌體與工具](#取得韌體與工具)
+- [刷機步驟](#刷機步驟)
+- [退回原廠](#退回原廠)
+- [風險與注意](#風險與注意)
+- [版本現況（r58）](#版本現況r58)
+- [Open8030 天空端音頻](#open8030-天空端音頻2026-12-15-已實機確認聲音正確)
+- [天空端從原廠刷到 fpvOS](#天空端ascent-lite--lite-從原廠刷到-fpvos)
+- [FAQ](#faq)
+
+## 快速開始
+
+> [!IMPORTANT]
+> 順序：**先刷眼鏡 r58 → 再刷天空端 fpvOS → 最後部署音頻**，每步 bench 驗證，不要三步一次做完才測。
+
+1. 確認眼鏡是 CX10（F401 V2.0、board_id 401），準備 Windows PC、穩定供電、microSD。
+2. 下載下方 r58 中文安裝 exe，拆機接內部 USB，雙擊安裝（無確認流程，雙擊即開始）。
+3. 背光亮起等 10–20 秒，驗證選單/按鍵/畫面；長按 REC 3 秒切換 STOCK / Open8030。
+4. 天空端要 Open8030：依「天空端」章節做降版映像，用官方 Flasher 刷入。
+5. 音頻：雙擊音頻部署 v3，DVR「錄音」ON 錄 30 秒確認聲音。
+6. 先 bench、近距離低空，再正式飛行。
+
 ## 適用裝置
 
 - CADDX Ascent HD Goggles CX10，F401 V2.0 主板（board_id 401，AR9311）
@@ -43,17 +69,13 @@ lou 的項目地址：
 - lou 的上游 PR：[gehee/fpvOS#55「goggles L defconfig」](https://github.com/gehee/fpvOS/pull/55)（仍待 gee_h 合併）
 - fpvOS 上游：[gehee/fpvOS](https://github.com/gehee/fpvOS)（gee_h）
 
-下載（r58，音頻與時鐘已實機確認；release 頁：https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r58）：
+下載（r58，音頻與時鐘已實機確認；[release 頁](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r58)）：
 
-- [`cx10-install-lou-base-r58.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58.exe)
-  Windows 一鍵安裝（中文版，內嵌韌體），SHA-256
-  `7817894cd26e98271205d3813db17e03b79eb9a13cdd1344746b4cd108ad3364`
-- [`cx10-install-lou-base-r58-en.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58-en.exe)
-  Windows one-click installer (English version, firmware embedded), SHA-256
-  `abe32b568896f917f1b9d6521f6fbe241df3cd5ab89759221658f98491f4dec1`
-- [`fpvos-cx10-lou-base-r58.fwu`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/fpvos-cx10-lou-base-r58.fwu)
-  韌體映像（21,621,894 bytes），SHA-256
-  `75769b58b970d9c65edc3d5ff7346edaf316b7e5b0b01fc435ca889e99f99b47`
+| 檔案 | 說明 | SHA-256 |
+|---|---|---|
+| [`cx10-install-lou-base-r58.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58.exe) | Windows 一鍵安裝（中文版，內嵌韌體） | `7817894cd26e98271205d3813db17e03b79eb9a13cdd1344746b4cd108ad3364` |
+| [`cx10-install-lou-base-r58-en.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58-en.exe) | Windows one-click installer (English version, firmware embedded) | `abe32b568896f917f1b9d6521f6fbe241df3cd5ab89759221658f98491f4dec1` |
+| [`fpvos-cx10-lou-base-r58.fwu`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/fpvos-cx10-lou-base-r58.fwu) | 韌體映像（21,621,894 bytes） | `75769b58b970d9c65edc3d5ff7346edaf316b7e5b0b01fc435ca889e99f99b47` |
 
 也可自行建置：用 `lou-base/make-lou-base-r58.py` 打包，再用
 `tools/cx10-install-lou-base-pc-src/` 的 build 腳本建置一鍵安裝 exe
@@ -93,11 +115,17 @@ lou 的項目地址：
 
 ## 版本現況（r58）
 
-中文選單、DVR 自動錄影/延時、HUD（GPS 時速/高度、ARMED、眼鏡電壓、
-圖傳模式+即時功率）、固定 FPV 全解析度錄影、相簿匯出含 HUD
-（多選/全選、取代原檔）、編號檔名、選單調時、圖傳設定眼鏡全域、
-peer 輪換 1 秒（連線約 10 秒）、開機約 18 秒（r51）、
-DVR 錄音（原廠天空端+STOCK，預設關，r58 已實機確認聲音正確）、PCF8563 時鐘（r56 已實機確認關機走時）。
+| 項目 | 狀態 |
+|---|---|
+| 中文選單 | ✅ |
+| DVR | 解鎖自動錄影/延時、固定 FPV 全解析度錄影、編號檔名 |
+| HUD | GPS 時速/高度、ARMED、眼鏡電壓、圖傳模式＋即時功率 |
+| 相簿 | 匯出含 HUD（多選/全選、取代原檔） |
+| 連線 / 開機 | 約 10 秒 / 約 18 秒（r46 / r51） |
+| DVR 錄音 | 原廠天空端＋STOCK，預設關，r58 已實機確認聲音正確 |
+| 時鐘 | PCF8563，r56 已實機確認關機走時；選單可調時 |
+| 圖傳設定 | 眼鏡全域，連上自動套用 |
+
 逐版紀錄見 `docs/updates/`。
 
 ## Open8030 天空端音頻（2026-12-15 已實機確認聲音正確）
@@ -111,11 +139,16 @@ fpvOS 天空端（Lite+）原本不送音頻，現已整合：麥克風 PCM 擷�
 - **softfp 注意**：天空端 binary 必須 softfp（`/lib/ld-musl-arm.so.1`、`-mfloat-abi=softfp`）；hard-float 版裝置無 loader、exec 不起來會連不上（v1/v2 已實測），v3 改 softfp 並加 `/tmp` 試跑驗證才安裝。
 - 退回：rollback v2 一鍵還原原版 kestrel-air（以裝置 size/md5 狀態判讀，防 SSH 截斷誤判）；最壞情況 USB serial 重刷 fpvOS 映像。
 
-下載（SHA-256 見刷機指南）：
-[部署 v3 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3.exe)、[Deploy v3 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3-en.exe)（English version）、[退回 v2 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2.exe)、[Rollback v2 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2-en.exe)（English version）、[探測 v4 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-probe-v4.exe)、[擷取中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-capture.exe)。
-流程：Lite+ fpvOS 供電、刷機線接 PC、關 Flasher，雙擊部署 v3 → 眼鏡 r58 Open8030 確認畫面 → DVR「錄音」ON 錄 30 秒說話確認聲音。先 bench 測試勿直接裝機飛。逐階段紀錄見 `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`。
+下載：
 
-SHA-256：deploy-v3 `87feb44eb19215006458c1aee4034cfbd57f4e6685bae5f7092c94ad611bf4b2`、deploy-v3-en `88a530d8110fc5bab6d50955d03c00f996f7e0fe7005dbe5a60d95363ea467f3`、rollback-v2 `2faf479b02ed58e8f850559180aae3ace89d67cc791d05a983d1c3a1771c1a6e`、rollback-v2-en `5bcf873941d8af70dd758360b0cf87c842210fc39bd65cc111da9699c09269e6`、probe-v4 `8f5e633d8f6756e3bd90915fc371008a4e4f620814b8d8081503cabae388783e`、capture `7ab2f8aab76921550356dfac33a2b6e05a000c9b2efa5b1c01b95852669d187a`。
+| 工具 | 中文版 | English version | SHA-256（中文 / English） |
+|---|---|---|---|
+| 音頻部署 v3 | [下載](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3.exe) | [Download](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3-en.exe) | `87feb44eb19215006458c1aee4034cfbd57f4e6685bae5f7092c94ad611bf4b2` / `88a530d8110fc5bab6d50955d03c00f996f7e0fe7005dbe5a60d95363ea467f3` |
+| 退回 v2 | [下載](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2.exe) | [Download](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2-en.exe) | `2faf479b02ed58e8f850559180aae3ace89d67cc791d05a983d1c3a1771c1a6e` / `5bcf873941d8af70dd758360b0cf87c842210fc39bd65cc111da9699c09269e6` |
+| 探測 v4 | [下載](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-probe-v4.exe) | — | `8f5e633d8f6756e3bd90915fc371008a4e4f620814b8d8081503cabae388783e` |
+| 擷取 | [下載](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-capture.exe) | — | `7ab2f8aab76921550356dfac33a2b6e05a000c9b2efa5b1c01b95852669d187a` |
+
+流程：Lite+ fpvOS 供電、刷機線接 PC、關 Flasher，雙擊部署 v3 → 眼鏡 r58 Open8030 確認畫面 → DVR「錄音」ON 錄 30 秒說話確認聲音。先 bench 測試勿直接裝機飛。逐階段紀錄見 `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`。
 
 ## 天空端（Ascent Lite / Lite+）從原廠刷到 fpvOS
 
@@ -218,3 +251,20 @@ fpvOS 天空端映像基底版本是 18.21.10
 - **只停用音頻部署**：跑 rollback v2 還原原版 kestrel-air
   （見音頻段），天空端仍是 fpvOS。
 - 退回原廠後眼鏡切 STOCK 模式，必要時依上文重新配對。
+
+## FAQ
+
+**Q：可以直接從原廠刷到 r58 嗎？**
+A：可以，每版完整韌體，不需逐版升級；但要拆機接內部 USB，不能用原廠 SD 更新。
+
+**Q：刷完沒畫面？**
+A：背光亮起先等 10–20 秒；再確認模式：原廠天空端 STOCK、fpvOS 天空端 Open8030，長按 REC 3 秒切換。
+
+**Q：天空端刷 fpvOS 被拒絕（status -6）？**
+A：原廠 18.21.17/18.21.18 需先做降版映像（改 offset 0x10 版本 byte、檔名對應版本），見「降版映像製作」。
+
+**Q：哪些天空端支援音頻？各解析度都有音軌嗎？**
+A：Lite+ 支援、Lite 無麥克風不支援；音頻與解析度無關，各解析度/幀率都帶音軌，STOCK 與 Open8030 都支援。
+
+**Q：怎麼退回原廠？**
+A：眼鏡見「退回原廠」、天空端見「天空端退回原廠」；只停用音頻用 rollback v2。
