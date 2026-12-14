@@ -119,6 +119,7 @@ Per-version notes in `docs/updates/`.
 
 The fpvOS air unit (Lite+) originally sent no audio; it is now integrated: microphone PCM capture -> software G.726LE 24 kbit/s encode -> stock fmt3 packets (port2 type 6, 512 samples/192 bytes/64 ms) -> goggles r58 in Open8030 mode decode into the DVR recording. Hardware-confirmed: recordings carry correct sound.
 
+- **Support**: Lite+ has a microphone and supports audio; Lite has no microphone and does not. Audio is independent of resolution — FPV recordings at every resolution/frame rate carry an audio track, in both STOCK and Open8030 modes.
 - Phase 0 probe: the air unit boots in USB serial flashing mode; the tool auto-switches to network mode (cmd58) and SSH-checks audio modules read-only.
 - Phase 1 capture: AI ioctl shim records 10 s PCM/WAV to verify the microphone (RMS 242, peak 7758).
 - Phase 2 send: patched kestrel-air, capture only when cmd43 enables it, default off; the deploy tool auto-switches network mode, checks board 472, backs up the original as `kestrel-air.orig-phase2`, trial-runs before atomic replace, and verifies after reboot.

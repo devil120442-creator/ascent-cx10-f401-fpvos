@@ -91,6 +91,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 
 fpvOS 天空端（Lite+）原本不送音頻，現已整合：麥克風 PCM 擷取 → 軟體 G.726LE 24kbps 編碼 → 原廠 fmt3 封包（port2 type6、512 samples/192 bytes/64ms）→ 眼鏡 r58 Open8030 模式 DVR 錄音解碼。實機確認錄影有聲音且正確。
 
+- **支援範圍**：Lite+ 有麥克風，支援音頻；Lite 無麥克風，不支援。音頻與解析度無關，各解析度/幀率 FPV 錄影都帶音軌，STOCK 與 Open8030 模式都支援。
 - phase 0 探測：天空端開機 USB 預設 serial 刷機模式，工具自動切網路模式（cmd58）+ SSH 唯讀檢查音頻模組。
 - phase 1 擷取：AI ioctl shim 錄 10 秒 PCM/WAV 驗證麥克風（RMS 242、peak 7758）。
 - phase 2 傳送：修補 kestrel-air，cmd43 啟用才開擷取，預設關；部署工具自動切網路模式、board 472 檢查、備份原版 `kestrel-air.orig-phase2`、試跑驗證後原子替換、重開驗證。
