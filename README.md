@@ -3,7 +3,7 @@
 中文版 | [English](README.en.md)
 
 CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）的 fpvOS 移植歷程與工具。
-目前最新版為 **lou-base r58**，音頻與時鐘皆已實機確認。
+目前最新版為 **lou-base r59**（斷電誤觸錄影修復候選版，未實機確認；r58 音頻與時鐘已實機確認）。
 
 > [!WARNING]
 > 非官方移植，刷機有變磚與保固失效風險。動手前請先讀完[刷機指南](docs/FLASHING.md)。
@@ -17,7 +17,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）的 fpvOS 移�
 5. 長按 REC 3 秒切換 STOCK（原廠天空端）/ Open8030（fpvOS 天空端）。
 6. 先 bench 測試、近距離低空確認，再正式飛行。
 
-## 目前功能（r58）
+## 目前功能（r59）
 
 | 項目 | 狀態 |
 |---|---|
@@ -35,7 +35,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）的 fpvOS 移�
 ## 目錄
 
 - [快速開始](#快速開始)
-- [目前功能（r58）](#目前功能r58)
+- [目前功能（r59）](#目前功能r59)
 - [歷程摘要](#歷程摘要2026-12-11--12-12)
 - [Open8030 天空端音頻](#open8030-天空端音頻2026-12-15-已實機確認聲音正確)
 - [目錄結構](#目錄結構)
@@ -84,7 +84,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - r8：選單變更監看自動重開機（S63）；但選單項在 native SDIO 板被禁用（按 OK 無選項列表）
 - r9：**長按 REC 3 秒**切換 stock/Open8030 自動重開機（S64 輪詢前板 ADC），不靠 PC；副作用同時觸發錄影開關
 
-### lou-base r10–r58（12-13 ~ 12-15）
+### lou-base r10–r59（12-13 ~ 12-15）
 - r10–r15：解鎖自動錄影、中文選單、回放全格式、864p 可選修正
 - r16b：錄影延時、未連接禁錄、斷訊續錄（r16 黑畫面修復、r17 HUD metric ID 超限取消）
 - r18d：HUD GPS/ARMED/眼鏡電壓校準
@@ -122,6 +122,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - r55（PCF8563 時鐘候選版，尚未實機確認）：r54 五種 SoC RTC 寫法皆無效、COUNT 恆 0；stock 主程式證實原廠用外接 PCF8563（i2c-1 0x51，備援電池）。解法 S47 探測暫存器 log 原始值、ACK 且 VL=0 還原完整日期時間、同步迴圈 flock 非阻塞寫入清 STOP，tod 備援不變。設時等 10 秒，關機 1 分鐘重開確認前進，fetch 看 clock pcf probe 與 restored src=pcf8563；異常退回 r54
 - r56（PCF8563 時鐘寫入修復候選版，尚未實機確認）：r55 實測 probe ack=yes 晶片存在、vl=1、raw=0x08 0xc0 0xc9 0xd2 0xd5 0xe8 0xcb 0x50 0x00，同步恆 pcf=busy-or-fail。原因 flock -n /dev/i2c-1 被 kestrel panel 長期持有，寫入從未成功、VL 未清。解法移除 flock 直接 i2ctransfer（kernel i2c 交易序列化、0x51 與按鍵 0x54 不同 slave），寫入後回讀驗證 VL=0 與時間同步，log 區分 ok-skip/ok-write/fail-write/fail-verify，VL=1 開機即早寫。設時等 10 秒，關機 1 分鐘重開確認前進，fetch 看 clock pcf early-write 與 restored src=pcf8563；異常退回 r55
 - r57（DVR 錄音 fmt2 AAC 透傳候選版，尚未實機確認）：基底 r56（時鐘已實機確認）。原廠天空端送 AAC-LC 8kHz mono fmt2、r42 只計數丟棄；r57 透傳 raw/ADTS 幀進 8kHz 音軌（DSI 0x15 0x88）、pts 對齊、靜音幀補 gap、首包 hex log，fmt3 改編 8kHz 同軌，錄音開關預設關。原廠天空端＋STOCK 模式錄音開 ON 錄 30 秒，fetch 看 fmt2 計數與 head，SD 檔應有 AAC 8kHz mono 音軌；異常退回 r56
+- r59（斷電誤觸錄影修復，候選版未實機確認）：基底 r58。飛機斷電偶爾觸發錄影，原因是 arm 邊緣跨未知期間保留、斷電假 armed 訊號被當新解鎖；修法 arm 未知 >5 秒重置邊緣、啟動需 arm=1 持續 1 秒且 link 連上。異常退回 r58
 - r58（DVR 錄音 fmt3 G.726LE 解包修正，已實機確認聲音正確）：基底 r57。r57 實測 fmt3=1090 aac_frames=516 offset 47ms，播放有聲音但全雜音；stock 地面程式證實 fmt3 為 G.726 24kbps 8kHz mono LSB-first（AV_CODEC_ID_ADPCM_G726LE），我們誤用 MSB-first，r58 只改解包順序（ffmpeg g726le 向量 LSB SNR +7.7dB vs MSB −20.1dB），fmt2 透傳不變。原廠天空端＋STOCK 模式錄音開 ON 錄 30 秒，SD 檔應聽到正常聲音；異常退回 r57
 - r53（時鐘修復候選版，尚未實機確認）：r52 實測仍重置回 00:00，log rtc=0 saved=none；原因系統日期開機 1970、選單只設時分，epoch 太小被 r52 valid(>2020) 擋下，保存與 RTC 寫入都沒發生，60 秒同步太慢，RTC CTRL INIT 未寫。解法改存本地時分秒 clock-tod、5 秒同步偵測設時跳變、開機寫 CTRL INIT、RTC 寫基準日期 epoch。選單設時等 10 秒後重開確認，跑 fetch 看 clock saved/restored；異常退回 r52
 - r52（時鐘開機重置修復候選版，實測仍重置）：lou kernel 未開 RTC_CLASS、/dev/rtc0 不存在，選單 hwclock -w 靜默失敗、開機無人讀 RTC；S47cx10-clock 以 devmem 直讀 RTC COUNT（0xa10c000）還原系統時間，SD 保存 epoch 退路，每 60 秒同步回 RTC 與保存檔。選單設時等 1 分鐘後重開確認保留，跑 fetch 看 src=rtc/saved；異常退回 r51

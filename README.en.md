@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r58**,
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r59** (power-off false-record guard candidate, not hardware-confirmed; r58 audio/clock confirmed),
 with audio and clock hardware-confirmed.
 
 > [!WARNING]
@@ -23,7 +23,7 @@ with audio and clock hardware-confirmed.
    (fpvOS air unit).
 6. Bench-test first, then fly close and low before trusting it.
 
-## Current features (r58)
+## Current features (r59)
 
 | Item | State |
 |---|---|
@@ -41,7 +41,7 @@ with audio and clock hardware-confirmed.
 ## Contents
 
 - [Quick start](#quick-start)
-- [Current features (r58)](#current-features-r58)
+- [Current features (r59)](#current-features-r59)
 - [History](#history-2026-12-11-to-12-13)
 - [Open8030 air-unit audio](#open8030-air-unit-audio-hardware-confirmed-correct-2026-12-15)
 - [Layout](#layout)
@@ -124,7 +124,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r58 (Dec 13–15)
+### lou-base r10–r59 (Dec 13–15)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -290,6 +290,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
 - r55 (PCF8563 clock candidate, not yet hardware-confirmed): all five SoC RTC write variants failed on r54, COUNT stuck at 0; stock main program proves the vendor uses an external PCF8563 (i2c-1 0x51, backup battery). Fix: S47 probes registers with raw log, restores full date/time on ACK with VL=0, sync loop writes the chip under non-blocking flock clearing STOP, tod fallback unchanged. Set time, wait 10 s, power off 1 minute, check time advanced, fetch for clock pcf probe and restored src=pcf8563; fall back to r54
 - r56 (PCF8563 clock write fix candidate, not yet hardware-confirmed): r55 field log probe ack=yes chip present, vl=1, raw=0x08 0xc0 0xc9 0xd2 0xd5 0xe8 0xcb 0x50 0x00, every sync pcf=busy-or-fail. Cause: flock -n /dev/i2c-1 held long term by kestrel panel, write never happened, VL never cleared. Fix: drop flock, direct i2ctransfer (kernel i2c transactions serialized; 0x51 vs keys 0x54 different slaves), readback-verify VL=0 and time in sync, log ok-skip/ok-write/fail-write/fail-verify distinctly, early write at boot when VL=1. Set time, wait 10 s, power off 1 minute, check time advanced, fetch for clock pcf early-write and restored src=pcf8563; fall back to r55
 - r57 (DVR audio fmt2 AAC passthrough candidate, not yet hardware-confirmed): based on r56 (clock hardware-confirmed). Stock air units send AAC-LC 8 kHz mono fmt2, which r42 only counted and dropped; r57 passes raw/ADTS frames through into an 8 kHz track (DSI 0x15 0x88) with pts alignment, silent-frame gap padding and first-packet hex log, fmt3 now encodes at 8 kHz into the same track, Audio Record switch default off. Stock air unit + STOCK mode, Audio Record ON, record 30 s, fetch for fmt2 counts and head; SD file should carry an AAC 8 kHz mono track; fall back to r56
+- r59 (power-off false-record guard, candidate not hardware-confirmed): based on r58. Aircraft power-off occasionally started recording because the arm edge survived the unknown gap and a spurious armed word counted as a fresh arming; fix resets the edge after 5 s unknown and requires arm=1 held 1 s with link up. Fall back to r58
 - r58 (DVR audio fmt3 G.726LE unpacking fix, hardware-confirmed correct): based on r57. r57 measured fmt3=1090 aac_frames=516 offset 47ms, sound present but all noise; the stock ground program proves fmt3 is G.726 24 kbit/s 8 kHz mono LSB-first (AV_CODEC_ID_ADPCM_G726LE) and we unpacked MSB-first, so r58 changes only the unpacking order (ffmpeg g726le vector LSB SNR +7.7 dB vs MSB -20.1 dB), fmt2 passthrough unchanged. Stock air unit + STOCK mode, Audio Record ON, record 30 s; SD file should sound normal; fall back to r57
 - r53 (clock fix candidate, not yet hardware-confirmed): r52 still reset to 00:00, log rtc=0 saved=none; system date boots at 1970 and menu sets hour/minute only, so epoch was too small and r52 valid(>2020) gate blocked all saves and RTC writes, 60 s sync too slow, RTC CTRL INIT never written. Fix saves local time-of-day clock-tod, 5 s sync with set-time jump detection, CTRL INIT at boot, base-date epoch to RTC. Set time, wait 10 s, power cycle, run fetch to see clock saved/restored; fall back to r52
 - r52 (clock reset on boot fix candidate, still reset in testing): lou kernel has no RTC_CLASS, /dev/rtc0 does not exist, menu hwclock -w fails silently and nothing reads the RTC at boot; S47cx10-clock reads RTC COUNT (0xa10c000) via devmem to restore system time, SD saved-epoch fallback, syncs back every 60 s. Set time in menu, wait 1 minute, power cycle to verify, run fetch to see src=rtc/saved; fall back to r51 if abnormal
