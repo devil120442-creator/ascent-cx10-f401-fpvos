@@ -124,3 +124,5 @@ PC 工具中英雙版：主要工具（install-lou-base、radio-switch）原始�
 ## 刷機指南
 
 其他人刷入 CX10 請看 [docs/FLASHING.md](docs/FLASHING.md)（前置、USB 接線、下載、步驟、驗證、退回原廠、風險；英文版 [docs/FLASHING.en.md](docs/FLASHING.en.md)）。r58 下載：[中文安裝 exe](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58.exe)、[English installer](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58-en.exe)（English version）、[韌體 .fwu](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/fpvos-cx10-lou-base-r58.fwu)，或 [release 頁](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r58)（SHA-256 見刷機指南）。
+
+天空端從原廠刷到 fpvOS（降版映像製作、官方 Flasher 步驟、配對、刷機順序、退回原廠）見 [docs/FLASHING.md](docs/FLASHING.md)「天空端」章節。

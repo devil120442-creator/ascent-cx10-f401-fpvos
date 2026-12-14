@@ -130,3 +130,124 @@ Downloads (SHA-256 in the flashing guide):
 Flow: Lite+ powered in fpvOS mode, flashing cable to PC, close the Flasher, double-click deploy v3 -> goggles r58 Open8030 confirm picture -> DVR Audio Record ON, record 30 s speaking, confirm sound. Bench-test first, do not fly it untested. Per-phase notes in `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`.
 
 SHA-256: deploy-v3 `87feb44eb19215006458c1aee4034cfbd57f4e6685bae5f7092c94ad611bf4b2`、deploy-v3-en `88a530d8110fc5bab6d50955d03c00f996f7e0fe7005dbe5a60d95363ea467f3`、rollback-v2 `2faf479b02ed58e8f850559180aae3ace89d67cc791d05a983d1c3a1771c1a6e`、rollback-v2-en `5bcf873941d8af70dd758360b0cf87c842210fc39bd65cc111da9699c09269e6`、probe-v4 `8f5e633d8f6756e3bd90915fc371008a4e4f620814b8d8081503cabae388783e`、capture `7ab2f8aab76921550356dfac33a2b6e05a000c9b2efa5b1c01b95852669d187a`。
+
+## Air unit (Ascent Lite / Lite+): stock to fpvOS
+
+Goggles r58 works with a stock air unit (STOCK mode, with audio
+recording) or an fpvOS air unit (Open8030 mode, with the audio
+deploy). For the full Open8030 feature set, flash the air unit too.
+
+### Order and checkpoints (recommended)
+
+1. **Goggles r58 first** (steps above). Verify: menu/keys work, stock
+   air unit gives picture in STOCK mode. The system is usable at this
+   point, so every later step has a fallback.
+2. **Air unit fpvOS second** (below). Verify: switch the goggles to
+   Open8030 (hold REC 3 s), picture links in ~10 s.
+3. **Air-unit audio deploy last** (deploy v3, audio section above).
+   Verify: DVR Audio Record ON, record 30 s speaking, SD file sound
+   is correct.
+Bench-verify each step before the next; do not do all three then test.
+
+### Making the downgrade image (stock 18.21.17 / 18.21.18)
+
+The fpvOS air image is based on version 18.21.10
+(`Ascent_H_Sky_18_21_10.img`, from
+[gehee/fpvOS releases](https://github.com/gehee/fpvOS/releases/latest);
+the file name may carry a `fpvOS-<version>-` prefix). If the stock
+air unit runs 18.21.17 or shipped with 18.21.18, the stock updater
+rejects it as a downgrade (status -6,
+[gehee/fpvOS#32](https://github.com/gehee/fpvOS/issues/32)).
+Hardware-verified workaround: change only the ASW header version
+byte; payload/CRC/signature untouched; rename the file to match the
+unit's current stock version.
+
+| Unit's current stock version | Byte at offset 0x10 | Change to | Flash file name (do not rename) |
+|---|---|---|---|
+| 18.21.17 | `0x0a` | `0x11` | `Ascent_H_Sky_18_21_17.img` |
+| 18.21.18 | `0x0a` | `0x12` | `Ascent_H_Sky_18_21_18.img` |
+
+How to make it (either way):
+
+- **Python** (recommended, self-verifying):
+
+  ```python
+  import hashlib, sys
+  src, ver = sys.argv[1], int(sys.argv[2])   # ver = 17 or 18
+  data = bytearray(open(src, 'rb').read())
+  assert data[0x10] == 0x0a, hex(data[0x10])  # stop if not 0x0a; do not force it
+  data[0x10] = ver
+  out = f'Ascent_H_Sky_18_21_{ver}.img'
+  open(out, 'wb').write(data)
+  print(out, len(data), hashlib.sha256(data).hexdigest())
+  ```
+
+  Usage: `python make.py Ascent_H_Sky_18_21_10.img 17` (or `18`).
+- **Hex editor**: open the image, go to offset `0x10`, change `0A`
+  to `11` (for 17) or `12` (for 18), save as the file name above.
+  Change that one byte only.
+
+Verification (beta1-based image, 16,954,273 bytes): patched 17
+SHA-256
+`63548ca86f1f94d29fee482a5e193756d4c8f9c3db45fbf52e74773ad5e27d3a`;
+patched 18 SHA-256
+`e6b1e975730f11e203d7d802a50d6d725581c58b39996d8af930f333f191c8b9`.
+Newer upstream images will hash differently; the rule is "differs
+from the original in the single byte at offset 0x10". This repo does
+not ship the patched image; make it yourself.
+
+### Flashing steps (official tool)
+
+Hardware-verified path (Caddx official PC tool):
+
+1. Antennas fitted, battery power on the air unit (never cut power
+   while flashing), USB data cable to the PC.
+2. Open the Caddx PC tool (official Flasher), pick the **Ascent
+   Lite+** profile (Lite for a Lite; same image, the unit tells them
+   apart itself).
+3. Click **CHOOSE A LOCAL FILE** and pick the
+   `Ascent_H_Sky_18_21_17.img` (or `_18`) you made above. **Do not
+   rename the file**; the tool checks name and version.
+4. Start flashing and wait for the done message; the unit restarts
+   during the process. Do not unplug or cut power.
+5. After reboot the air unit runs fpvOS. Switch the goggles to
+   Open8030 mode and verify picture.
+
+Alternative: the [fpvOS Flasher](https://gehee.github.io/fpvOS_flasher/)
+(open in Chrome/Edge, Connect and pick the device port, drop the
+`.img`, press Flash; close the Caddx PC tool and any serial terminal
+so the port is free). Units on stock 18.21.10 or older can flash the
+original file name directly, no downgrade patch needed.
+
+### Binding (if it does not link after flashing)
+
+An air unit bound to these goggles under stock firmware is read from
+the goggles' existing pairing list and usually links directly. For a
+never-bound unit, or one that will not link after flashing, re-bind:
+
+1. Goggles: **AIR UNIT › RADIO › Bind**, press OK, or press the
+   goggles BIND/match button (works with the menu closed).
+2. Air unit: hold its bind button until the LED turns red.
+3. The goggles count down (`BINDING 120s`); success shows `BOUND`
+   and picture. Press BIND again to cancel.
+4. Make sure the goggles are in Open8030 mode (fpvOS air unit) or
+   STOCK mode (stock air unit); the wrong mode will not link.
+
+### Air unit back to stock
+
+- **Switch to the stock bank** (fpvOS installs on the bank stock is
+  not running from, so stock is still there): connect to the
+  [fpvOS Flasher](https://gehee.github.io/fpvOS_flasher/), open
+  Advanced/Tools and press **Switch to stock firmware**; it restarts
+  into stock, and flashing the fpvOS image brings fpvOS back. Note:
+  an fpvOS update flash may overwrite the stock bank, in which case
+  this option reports no stock firmware.
+- **Reflash the stock image**: download the matching Caddx air-unit
+  stock update (`.img`/`.zip`) from Caddx and flash it the same way
+  with the official PC tool or the fpvOS Flasher (the Flasher takes
+  Caddx's `.zip` as it is). Keep the file name unchanged.
+- **Undo only the audio deploy**: run rollback v2 to restore the
+  original kestrel-air (audio section above); the unit stays on
+  fpvOS.
+- After returning to stock, switch the goggles to STOCK mode and
+  re-bind if needed (above).

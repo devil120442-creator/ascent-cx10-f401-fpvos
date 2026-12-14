@@ -115,3 +115,105 @@ fpvOS 天空端（Lite+）原本不送音頻，現已整合：麥克風 PCM 擷�
 流程：Lite+ fpvOS 供電、刷機線接 PC、關 Flasher，雙擊部署 v3 → 眼鏡 r58 Open8030 確認畫面 → DVR「錄音」ON 錄 30 秒說話確認聲音。先 bench 測試勿直接裝機飛。逐階段紀錄見 `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`。
 
 SHA-256：deploy-v3 `87feb44eb19215006458c1aee4034cfbd57f4e6685bae5f7092c94ad611bf4b2`、deploy-v3-en `88a530d8110fc5bab6d50955d03c00f996f7e0fe7005dbe5a60d95363ea467f3`、rollback-v2 `2faf479b02ed58e8f850559180aae3ace89d67cc791d05a983d1c3a1771c1a6e`、rollback-v2-en `5bcf873941d8af70dd758360b0cf87c842210fc39bd65cc111da9699c09269e6`、probe-v4 `8f5e633d8f6756e3bd90915fc371008a4e4f620814b8d8081503cabae388783e`、capture `7ab2f8aab76921550356dfac33a2b6e05a000c9b2efa5b1c01b95852669d187a`。
+
+## 天空端（Ascent Lite / Lite+）從原廠刷到 fpvOS
+
+眼鏡 r58 可搭配原廠天空端（STOCK 模式，含錄音）或 fpvOS 天空端
+（Open8030 模式，含音頻部署）。要 Open8030 全部功能，天空端也要刷。
+
+### 刷機順序與驗證點（建議）
+
+1. **先刷眼鏡 r58**（上文步驟），驗證：選單/按鍵正常、原廠天空端
+   STOCK 模式有畫面。此時系統已可用，任一步失敗都有退路。
+2. **再刷天空端 fpvOS**（下文），驗證：眼鏡切 Open8030
+   （長按 REC 3 秒）連線出畫面約 10 秒。
+3. **最後部署天空端音頻**（上文音頻段 deploy v3），驗證：DVR 錄音
+   ON 錄 30 秒說話，SD 檔聲音正確。
+每步都先 bench 確認再下一步，不要三步一次做完才測。
+
+### 降版映像製作（原廠 18.21.17 / 18.21.18 必看）
+
+fpvOS 天空端映像基底版本是 18.21.10
+（`Ascent_H_Sky_18_21_10.img`，自
+[gehee/fpvOS releases](https://github.com/gehee/fpvOS/releases/latest)
+下載，檔名可能帶 `fpvOS-<version>-` 前綴）。原廠天空端若是
+18.21.17 或出廠 18.21.18，原廠更新器會以「降級」拒絕
+（status -6，[gehee/fpvOS#32](https://github.com/gehee/fpvOS/issues/32)）。
+已實機驗證的解法：只改 ASW header 的版本 byte，payload/CRC/簽章
+不動，檔名改成與裝置現行版本一致。
+
+| 裝置現行原廠版本 | offset 0x10 原值 | 改為 | 刷入檔名（不可改） |
+|---|---|---|---|
+| 18.21.17 | `0x0a` | `0x11` | `Ascent_H_Sky_18_21_17.img` |
+| 18.21.18 | `0x0a` | `0x12` | `Ascent_H_Sky_18_21_18.img` |
+
+製作方式（任一）：
+
+- **Python**（推薦，可驗證）：
+
+  ```python
+  import hashlib, sys
+  src, ver = sys.argv[1], int(sys.argv[2])   # ver = 17 或 18
+  data = bytearray(open(src, 'rb').read())
+  assert data[0x10] == 0x0a, hex(data[0x10])  # 不是 0x0a 就停，不要硬改
+  data[0x10] = ver
+  out = f'Ascent_H_Sky_18_21_{ver}.img'
+  open(out, 'wb').write(data)
+  print(out, len(data), hashlib.sha256(data).hexdigest())
+  ```
+
+  用法：`python make.py Ascent_H_Sky_18_21_10.img 17`（或 `18`）。
+- **Hex editor**：開啟映像，跳到 offset `0x10`，把 `0A` 改成
+  `11`（17 版）或 `12`（18 版），另存為上表檔名。只改這一個 byte。
+
+驗證（基底 beta1 映像，16,954,273 bytes）：改好的 17 版 SHA-256
+`63548ca86f1f94d29fee482a5e193756d4c8f9c3db45fbf52e74773ad5e27d3a`；
+18 版 SHA-256
+`e6b1e975730f11e203d7d802a50d6d725581c58b39996d8af930f333f191c8b9`。
+上游出新版映像時 hash 會不同，以「只差 offset 0x10 一個 byte」為準。
+本 repo 不收入改好的映像，請自行製作。
+
+### 刷入步驟（官方工具）
+
+已實機驗證路徑（Caddx 官方 PC 工具）：
+
+1. 天空端裝天線、電池供電（刷機中不可斷電），USB 數據線接 PC。
+2. 開 Caddx PC 工具（官方 Flasher），選 **Ascent Lite+** profile
+   （Lite 選 Lite；兩者同一映像，裝置自行分辨）。
+3. 點 **CHOOSE A LOCAL FILE**，選上文做好的
+   `Ascent_H_Sky_18_21_17.img`（或 `_18`）。**檔名不可更改**，
+   工具會檢查檔名與版本。
+4. 開始刷入，等完成提示；過程中裝置會重開，不要拔線/斷電。
+5. 完成後天空端重開即 fpvOS。眼鏡切 Open8030 模式驗證畫面。
+
+替代路徑：[fpvOS Flasher](https://gehee.github.io/fpvOS_flasher/)
+（Chrome/Edge 開啟，Connect 選裝置 port，拖入 `.img`，按 Flash；
+關閉 Caddx PC 工具與序列終端，避免 port 被佔）。原廠 18.21.10
+以下版本可直接刷原檔名映像，不需降版製作。
+
+### 配對（刷完連不上時）
+
+原廠時期已與這副眼鏡配對過的天空端，fpvOS 會讀眼鏡既有配對清單，
+通常直接連線。沒配對過、或刷完連不上時重新配對：
+
+1. 眼鏡：**AIR UNIT › RADIO › Bind** 按 OK，或按眼鏡 BIND/match 鍵
+   （選單關閉時也可）。
+2. 天空端：長按 bind 鍵直到 LED 變紅。
+3. 眼鏡顯示倒數（`BINDING 120s`），成功顯示 `BOUND` 並出畫面；
+   再按一次 BIND 可取消。
+4. 確認眼鏡在 Open8030 模式（fpvOS 天空端）或 STOCK 模式
+   （原廠天空端），模式不對不會連線。
+
+### 天空端退回原廠
+
+- **切回原廠 bank**（fpvOS 刷在原廠未用的 bank，原廠還在）：
+  [fpvOS Flasher](https://gehee.github.io/fpvOS_flasher/) 連上裝置，
+  Advanced/Tools 按 **Switch to stock firmware**，重開即原廠；
+  再刷 fpvOS 映像可回來。注意：刷過 fpvOS 更新版可能覆蓋原廠 bank，
+  此時此選項會顯示無原廠韌體。
+- **重刷原廠映像**：自 Caddx 官網下載對應天空端原廠更新
+  （`.img`/`.zip`），用官方 PC 工具或 fpvOS Flasher 同法刷入
+  （Flasher 可直接吃 Caddx 的 `.zip`）。檔名保持原樣。
+- **只停用音頻部署**：跑 rollback v2 還原原版 kestrel-air
+  （見音頻段），天空端仍是 fpvOS。
+- 退回原廠後眼鏡切 STOCK 模式，必要時依上文重新配對。

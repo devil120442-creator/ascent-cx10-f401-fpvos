@@ -313,3 +313,5 @@ PC tools are bilingual: main tools (install-lou-base, radio-switch) split zh/en 
 ## Flashing guide
 
 To flash a CX10 yourself, see [docs/FLASHING.en.md](docs/FLASHING.en.md) (prerequisites, USB wiring, downloads, steps, verification, return to stock, risks). r58 downloads: [English installer `cx10-install-lou-base-r58-en.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58-en.exe) (English version, firmware embedded), [Chinese installer](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58.exe), [firmware `fpvos-cx10-lou-base-r58.fwu`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/fpvos-cx10-lou-base-r58.fwu), or the [release page](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r58) (SHA-256 in the flashing guide).
+
+Flashing the air unit from stock to fpvOS (downgrade-image making, official Flasher steps, binding, order/checkpoints, back to stock) is in the "Air unit" section of [docs/FLASHING.en.md](docs/FLASHING.en.md).
