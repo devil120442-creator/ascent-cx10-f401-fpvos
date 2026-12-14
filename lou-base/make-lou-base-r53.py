@@ -1,0 +1,179 @@
+"""lou-base r53: clock still resets (r52 field log rtc=0 saved=none).
+
+Why r52 saved nothing: system date boots at 1970 (sys epoch ~13),
+menu sets only hour/minute, so epoch stays tiny; r52 valid() gate
+(>2020) rejected every save and RTC write. Also 60 s loop may not
+have run before reboot, and RTC CTRL INIT (bit2, vendor probe
+write per patch 0046) was never written.
+Fix: save local time-of-day (clock-tod) + epoch when valid, sync
+every 5 s with jump detection (menu set), write CTRL INIT at
+start, RTC LOAD gets base-date epoch for tod so a counting RTC
+keeps time across power-off, log every save result/path.
+Base r52. Candidate, not hardware-confirmed. Recovery r52/r51/r23.
+"""
+import gzip, hashlib, io, json, struct, sys, tempfile, time, zlib
+from pathlib import Path
+ROOT=Path.home()/"workspace/fpvOS-ascent-goggles"; WS=ROOT.parent; OUT=ROOT/"analysis/lou-base"
+sys.path.insert(0,str(WS/"fpvOS-upstream/tools/fpvos-update"))
+from package import build as build_package
+def sha(b): return hashlib.sha256(b).hexdigest()
+base=(OUT/"fpvos-cx10-lou-base-r52.fwu").read_bytes()
+assert base[:8]==b"FPVOSUP1"
+version,board_id,total,count=struct.unpack_from("<IIII",base,8)
+assert (version,board_id,total,count)==(1,401,len(base),3)
+board=json.loads((ROOT/"upstream-integration/lou-ab-backend/profile.json").read_text())
+parts={}; offset=512
+for i in range(count):
+    name_raw,size,digest_raw,flags=struct.unpack_from("<32sI64sI",base,96+104*i)
+    name=name_raw.split(b"\0",1)[0].decode(); blob=base[offset:offset+size]
+    assert name==board["names"][i] and digest_raw.split(b"\0",1)[0].decode()==sha(blob)
+    parts[name]=blob; offset+=size
+kernel,dtb,rootfs_raw=(parts[board["names"][i]] for i in range(3))
+print(f"r52 base {len(base)} {sha(base)}")
+assert rootfs_raw[:4]==bytes.fromhex("27051956")
+cpio=gzip.decompress(rootfs_raw[64:])
+entries=[]; pos=0
+while True:
+    assert cpio[pos:pos+6]==b"070701"
+    f=[int(cpio[pos+6+i*8:pos+14+i*8],16) for i in range(13)]
+    ino,mode,uid,gid,nlink,mtime,filesize=f[:7]; namesize=f[11]
+    name=cpio[pos+110:pos+110+namesize-1].decode()
+    ds=pos+110+namesize; ds+=(-ds)%4
+    entries.append([name,mode,ino,uid,gid,nlink,mtime,cpio[ds:ds+filesize]])
+    pos=ds+filesize; pos+=(-pos)%4
+    if name=="TRAILER!!!": break
+by_name={e[0]:e for e in entries}
+assert "etc/init.d/S47cx10-clock" in by_name
+
+CLOCK=r'''#!/bin/sh
+# r53: clock restore/sync. r52 saved nothing (log rtc=0 saved=none):
+# system date boots 1970, menu sets hour/minute only, epoch tiny,
+# r52 valid(>2020) gate rejected save+RTC write; 60s loop too slow;
+# RTC CTRL INIT never written. Fix: save local time-of-day, 5s sync
+# with jump detection, CTRL INIT (bit2) at start, RTC LOAD base-date
+# epoch for tod. RTC 0xa10c000: COUNT+0 LOAD+8 CTRL+c (patch 0046).
+case "${1:-start}" in
+    start) ;;
+    *) exit 0 ;;
+esac
+log=/run/cx10-boot.log
+up() { cut -d' ' -f1 /proc/uptime; }
+dir=/var/lib/kestrel
+epoch_file=$dir/clock-epoch
+tod_file=$dir/clock-tod
+min_epoch=1577836800
+max_epoch=4102444800
+base_epoch=1767225600
+valid() { [ -n "$1" ] && [ "$1" -gt "$min_epoch" ] 2>/dev/null && [ "$1" -lt "$max_epoch" ] 2>/dev/null; }
+num() { v=$(printf '%s' "$1" | sed 's/^0*//'); echo "${v:-0}"; }
+tod_now() { date +%H:%M:%S; }
+tod_secs() {
+    h=$(num "$(date +%H)"); m=$(num "$(date +%M)"); s=$(num "$(date +%S)")
+    echo $((h*3600+m*60+s))
+}
+tz_secs() {
+    z=$(date +%z 2>/dev/null)
+    case "$z" in
+        +*) sign=1; z=${z#+} ;;
+        -*) sign=-1; z=${z#-} ;;
+        *) echo 0; return ;;
+    esac
+    zh=$(num "$(printf '%s' "$z" | cut -c1-2)"); zm=$(num "$(printf '%s' "$z" | cut -c3-4)")
+    echo $((sign*(zh*3600+zm*60)))
+}
+rtc_read() { v=$(devmem 0xa10c000 32 2>/dev/null) || return 1; printf '%d' "$v" 2>/dev/null; }
+ctrl_read() { v=$(devmem 0xa10c00c 32 2>/dev/null) || return 1; printf '%d' "$v" 2>/dev/null; }
+rtc_write() {
+    devmem 0xa10c008 32 "$1" >/dev/null 2>&1
+    devmem 0xa10c008 32 >/dev/null 2>&1
+}
+write_file() {
+    mkdir -p "$dir" 2>/dev/null
+    if echo "$2" > "$1.tmp" 2>/dev/null && mv "$1.tmp" "$1" 2>/dev/null; then
+        sync
+        return 0
+    fi
+    return 1
+}
+save_all() {
+    now=$(date +%s); tod=$(tod_now); ok=1
+    write_file "$tod_file" "$tod" || ok=0
+    if valid "$now"; then
+        write_file "$epoch_file" "$now" || ok=0
+        rtc_write "$now"
+    else
+        rtc_write $((base_epoch - $(tz_secs) + $(tod_secs)))
+    fi
+    echo "cx10-diag boot uptime=$(up) clock saved tod=$tod epoch=$now ok=$ok rtc_now=$(rtc_read) dir=$(readlink $dir 2>/dev/null || echo $dir)" >> "$log"
+    return $((1-ok))
+}
+ctrl_before=$(ctrl_read)
+devmem 0xa10c00c 32 4 >/dev/null 2>&1
+rtc=$(rtc_read)
+saved=$(cat "$epoch_file" 2>/dev/null)
+saved_tod=$(cat "$tod_file" 2>/dev/null)
+echo "cx10-diag boot uptime=$(up) clock rtc=${rtc:-none} saved=${saved:-none} tod=${saved_tod:-none} sys=$(date +%s) ctrl=${ctrl_before:-none}->$(ctrl_read) dir=$(readlink $dir 2>/dev/null || echo $dir)" >> "$log"
+pick=; src=
+if valid "$rtc"; then pick=$rtc; src=rtc; fi
+if valid "$saved" && { ! valid "$rtc" || [ "$saved" -gt $((rtc + 120)) ]; }; then
+    pick=$saved; src=saved
+fi
+restored=0
+if [ -n "$pick" ]; then
+    if date -s "@$pick" >/dev/null 2>&1; then
+        restored=1
+        echo "cx10-diag boot uptime=$(up) clock restored src=$src epoch=$pick tod=$(tod_now)" >> "$log"
+    fi
+elif [ -n "$saved_tod" ]; then
+    if date -s "$saved_tod" >/dev/null 2>&1; then
+        restored=1
+        echo "cx10-diag boot uptime=$(up) clock restored src=tod tod=$(tod_now)" >> "$log"
+    fi
+fi
+if [ "$restored" = 0 ]; then
+    echo "cx10-diag boot uptime=$(up) clock no valid rtc/saved/tod, leaving system time" >> "$log"
+fi
+(
+    armed=$restored
+    prev=$(tod_secs); prev_up=$(num "$(cut -d. -f1 /proc/uptime)")
+    while true; do
+        sleep 5
+        now=$(date +%s); cur=$(tod_secs)
+        cur_up=$(num "$(cut -d. -f1 /proc/uptime)")
+        expect=$((prev + cur_up - prev_up))
+        diff=$((cur - expect)); [ "$diff" -lt 0 ] && diff=$((-diff))
+        if [ "$diff" -gt 10 ] && [ "$diff" -lt 86390 ]; then armed=1; fi
+        if valid "$now" || [ "$armed" = 1 ]; then save_all; fi
+        prev=$cur; prev_up=$cur_up
+    done
+) &
+exit 0
+'''
+by_name["etc/init.d/S47cx10-clock"][7]=CLOCK.encode()
+print(f"replaced S47cx10-clock size={len(CLOCK)}")
+out=io.BytesIO()
+for name,mode,ino,uid,gid,nlink,mtime,data in entries:
+    namesize=len(name)+1
+    hdr=b"070701"+b"".join(f"{v:08x}".encode() for v in [ino,mode,uid,gid,nlink,mtime,len(data),0,0,0,0,namesize,0])
+    out.write(hdr); out.write(name.encode()+b"\0"); out.write(b"\0"*(-(110+namesize)%4))
+    out.write(data); out.write(b"\0"*(-len(data)%4))
+gz=gzip.compress(out.getvalue(),compresslevel=9,mtime=0)
+hdr=struct.pack(">7I4B32s",0x27051956,0,int(time.time()),len(gz),0,0,zlib.crc32(gz)&0xffffffff,5,22,3,0,b"")
+hdr=hdr[:4]+struct.pack(">I",zlib.crc32(hdr)&0xffffffff)+hdr[8:]
+rootfs=hdr+gz
+print(f"rootfs {len(rootfs)} {sha(rootfs)} limit {board['limits'][2]}")
+assert len(rootfs)<=board["limits"][2]
+with tempfile.TemporaryDirectory() as tmp:
+    im=Path(tmp); (im/"kernel.img").write_bytes(kernel); (im/"goggles-l.dtb").write_bytes(dtb); (im/"rootfs.cpio.uboot").write_bytes(rootfs)
+    payload=build_package(im,board,release="lou-base-r53")
+out_fwu=OUT/"fpvos-cx10-lou-base-r53.fwu"; out_fwu.write_bytes(payload)
+hdr=payload[:512]; v,b,t,c=struct.unpack_from("<IIII",hdr,8); kind=struct.unpack_from("<I",hdr,88)[0]
+crc=struct.unpack_from("<I",hdr,508)[0]; ch=bytearray(hdr); struct.pack_into("<I",ch,508,0)
+assert (v,b,t,c,kind)==(1,401,len(payload),3,0) and zlib.crc32(ch)==crc
+off=512
+for i,blob in enumerate([kernel,dtb,rootfs]):
+    name_raw,size,digest_raw,flags=struct.unpack_from("<32sI64sI",hdr,96+104*i)
+    assert payload[off:off+size]==blob and digest_raw.split(b"\0",1)[0].decode()==sha(blob) and size<=board["limits"][i]
+    print(board["names"][i],size,sha(blob)); off+=size
+assert off==len(payload)
+print(f"fwu {len(payload)} {sha(payload)} -> {out_fwu}")

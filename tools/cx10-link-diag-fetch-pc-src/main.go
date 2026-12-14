@@ -26,7 +26,9 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-type runner interface{ run(cmd string) (string, error) }
+type runner interface {
+	run(cmd string) (string, error)
+}
 
 // runChecked wraps cmd with an end sentinel; missing sentinel means
 // the SSH output was truncated, so re-read (read-only, safe).
@@ -75,9 +77,10 @@ func section(r runner, log io.Writer, title, cmd string) string {
 }
 
 var (
-	reDiagCount = regexp.MustCompile(`(?m)^DIAG_COUNT=(\d+)`)
-	rePeerIdx   = regexp.MustCompile(`peer=(\d+)/(\d+)`)
-	rePairedN   = regexp.MustCompile(`paired air units count=(\d+)`)
+	reDiagCount  = regexp.MustCompile(`(?m)^DIAG_COUNT=(\d+)`)
+	reDmesgCount = regexp.MustCompile(`(?m)^DMESG_COUNT=(\d+)`)
+	rePeerIdx    = regexp.MustCompile(`peer=(\d+)/(\d+)`)
+	rePairedN    = regexp.MustCompile(`paired air units count=(\d+)`)
 )
 
 func summarize(diag, paired, boot, i2cDmesg string) string {
@@ -182,6 +185,10 @@ func run(host string, console io.Writer) int {
 	r := sshRunner{client}
 
 	section(r, log, "model/uptime", "cat /proc/device-tree/model 2>/dev/null; echo; uptime; ls -la /run/kestrel-gnd/ 2>&1; wc -c -l "+kestrelLog+" 2>&1")
+	// r49 deferred_probe_timeout=1 had no effect; verify the parameter
+	// actually reached the kernel (U-Boot env may override DTB bootargs).
+	section(r, log, "kernel cmdline / DTB bootargs",
+		"echo '--- /proc/cmdline:'; cat /proc/cmdline 2>&1; echo; echo '--- /proc/device-tree/chosen/bootargs:'; cat /proc/device-tree/chosen/bootargs 2>&1; echo")
 	paired := section(r, log, "paired", "grep -ai 'paired' "+kestrelLog+" 2>/dev/null | tail -20")
 	// r47+: rcS writes segment lines to /run/cx10-boot.log (tmpfs);
 	// older builds only echoed to console, so keep the grep fallback.
@@ -192,6 +199,18 @@ func run(host string, console io.Writer) int {
 	// deferred vs module loaded late vs mdev node created late.
 	i2cDmesg := section(r, log, "dmesg i2c/deferred probe",
 		"dmesg 2>/dev/null | grep -aiE 'i2c|deferred|probe of .* failed|regulator|pinctrl' | head -300")
+	// Full dmesg in chunks of 300 lines (SSH truncation guard), so the
+	// event that finally triggers i2c probe around uptime 23.6s is visible.
+	dmesgCount := section(r, log, "dmesg count", "echo DMESG_COUNT=$(dmesg 2>/dev/null | wc -l)")
+	dtotal := 0
+	if m := reDmesgCount.FindStringSubmatch(dmesgCount); m != nil {
+		dtotal, _ = strconv.Atoi(m[1])
+	}
+	for start := 1; start <= dtotal; start += 300 {
+		end := start + 299
+		section(r, log, fmt.Sprintf("dmesg full %d-%d", start, end),
+			fmt.Sprintf("dmesg 2>/dev/null | sed -n '%d,%dp'", start, end))
+	}
 	section(r, log, "devices_deferred",
 		"ls -la /sys/kernel/debug/ 2>&1 | head -20; echo ---; cat /sys/kernel/debug/devices_deferred 2>&1; echo ---; mount | grep -i debugfs")
 	section(r, log, "lsmod", "lsmod 2>&1; echo ---; grep -aiE 'i2c|pinctrl|regulator' /proc/modules 2>/dev/null")
