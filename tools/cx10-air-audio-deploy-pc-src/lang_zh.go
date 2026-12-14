@@ -3,8 +3,8 @@
 package main
 
 const (
-	msgTitle = " CX10 天空端音頻 phase2 部署（候選版，未實機確認）"
-	msgReadOnly = " 天空端接 PC USB 後雙擊即可；自動切網路模式、SSH 備份原版 kestrel-air、部署音頻版並重開機。原版備份保留，可退回。"
+	msgTitle         = " CX10 天空端音頻 phase2 部署（候選版，未實機確認）"
+	msgReadOnly      = " 天空端接 PC USB 後雙擊即可；自動切網路模式、SSH 備份原版 kestrel-air、部署音頻版並重開機。原版備份保留，可退回。"
 	msgPressEnter    = "按 Enter 關閉..."
 	msgTarget        = "目標"
 	msgAttempt       = "嘗試"
@@ -41,8 +41,9 @@ const (
 )
 
 const (
-	msgUpload = "上傳音頻版 kestrel-air 到天空端..."
-	msgRecord = "開始錄音 %d 秒：請對天空端說話/敲擊！\n"
-	msgVerdictOK = "判讀：有明顯聲音訊號，麥克風擷取成立。請播放 wav 確認可辨識，並把 log+wav 傳回。"
+	msgUpload       = "上傳音頻版 kestrel-air 到天空端..."
+	msgBackupWarn   = "警告：部署本體 size+md5 已確認吻合，但備份檔大小讀不到（SSH 輸出空白/截斷，或備份不存在）；部署視為成功，繼續重開機。退回前請先確認備份存在。"
+	msgRecord       = "開始錄音 %d 秒：請對天空端說話/敲擊！\n"
+	msgVerdictOK    = "判讀：有明顯聲音訊號，麥克風擷取成立。請播放 wav 確認可辨識，並把 log+wav 傳回。"
 	msgVerdictQuiet = "判讀：訊號太弱/無聲。請把 log 傳回判讀 ioctl 回傳與 frame 欄位。"
 )

@@ -103,6 +103,23 @@ func cstr(p []byte, off, n int) string {
 
 type deviceInfo struct{ name, firmware, hardware, detail string }
 
+// serialBoard is the board number from the cmd60 serial identity
+// (hardware "FPV-Ascent-Sky-472-V1.3-1.1" -> "472"), captured during
+// the auto network switch. It is the authoritative identity: SSH
+// board-type reads over the USB gadget truncate recurrently and can
+// return empty on a genuine Lite+ (observed 2026-12-15).
+var serialBoard string
+
+var hardwareBoard = regexp.MustCompile(`-Sky-(\d+)-`)
+
+func boardFromHardware(hardware string) string {
+	m := hardwareBoard.FindStringSubmatch(hardware)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
 func parseDeviceInfo(p []byte) deviceInfo {
 	return deviceInfo{cstr(p, 36, 64), cstr(p, 104, 64), cstr(p, 200, 32), cstr(p, 236, 64)}
 }
@@ -227,8 +244,9 @@ func switchOnPort(log io.Writer, port serialPort) (bool, error) {
 	if !ok {
 		return false, fmt.Errorf("no FIND_DEVICE reply (not an Ascent updater serial, or still booting)")
 	}
-	fmt.Fprintf(log, "%sname=%q firmware=%q hardware=%q detail=%q\n",
-		msgAutoIdentity, info.name, info.firmware, info.hardware, info.detail)
+	serialBoard = boardFromHardware(info.hardware)
+	fmt.Fprintf(log, "%sname=%q firmware=%q hardware=%q detail=%q board=%q\n",
+		msgAutoIdentity, info.name, info.firmware, info.hardware, info.detail, serialBoard)
 	if !isFpvosAir(info) {
 		return false, fmt.Errorf("identity mismatch: not a Lite/Lite+ in fpvOS normal mode; refusing to send switch")
 	}

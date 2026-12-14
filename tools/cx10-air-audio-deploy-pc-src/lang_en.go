@@ -3,8 +3,8 @@
 package main
 
 const (
-	msgTitle = " CX10 air-unit audio phase2 deploy (English version, candidate, not hardware-verified)"
-	msgReadOnly = " Connect the air unit via USB and double-click; auto network-mode switch, SSH backup of stock kestrel-air, deploy audio build and reboot. Backup kept for rollback."
+	msgTitle         = " CX10 air-unit audio phase2 deploy (English version, candidate, not hardware-verified)"
+	msgReadOnly      = " Connect the air unit via USB and double-click; auto network-mode switch, SSH backup of stock kestrel-air, deploy audio build and reboot. Backup kept for rollback."
 	msgPressEnter    = "Press Enter to close..."
 	msgTarget        = "Target"
 	msgAttempt       = "Attempt"
@@ -41,8 +41,9 @@ const (
 )
 
 const (
-	msgUpload = "Uploading audio kestrel-air to the air unit..."
-	msgRecord = "Recording %ds: speak/tap near the air unit!\n"
-	msgVerdictOK = "Verdict: clear audio signal; mic capture works. Play the wav to confirm and send log+wav back."
+	msgUpload       = "Uploading audio kestrel-air to the air unit..."
+	msgBackupWarn   = "WARNING: deployed binary size+md5 confirmed matching, but backup size could not be read (blank/truncated SSH output, or backup missing); treating deploy as successful and rebooting. Verify the backup exists before rollback."
+	msgRecord       = "Recording %ds: speak/tap near the air unit!\n"
+	msgVerdictOK    = "Verdict: clear audio signal; mic capture works. Play the wav to confirm and send log+wav back."
 	msgVerdictQuiet = "Verdict: signal too weak/silent. Send the log back for ioctl/frame analysis."
 )

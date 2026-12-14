@@ -39,6 +39,14 @@
 - 最壞情況（新 binary 起不來、無畫面）：天空端仍可 USB serial 刷機模式重刷 fpvOS 映像；備份與部署都不碰 kernel/DTB/radio/GPT。
 - 風險：替換的是天空端應用程式本體，若 binary 與機上 vendor libs 不相容會無影像（run-kestrel-air.sh 崩潰重開上限 3 次後停在 serial 可刷狀態）；部署前先確認眼鏡/天空端 bench 環境、不要裝機飛行測試。
 
+## v3 修復（2026-12-15 凌晨，候選版未實機確認）
+
+- **原因**：v1/v2 部署後天空端連不上。部署 binary 是 hard-float 建置（interpreter `/lib/ld-musl-armhf.so.1`、VFP register arguments），但 Lite+ 原版是 softfp（`/lib/ld-musl-arm.so.1`、NEON/VFPv4、無 VFP args）。裝置上沒有 armhf loader，kestrel-air 根本 exec 不起來，影像與 USB 網路 gadget 一起起不來；與音頻路徑無關（cmd43 未啟用前就死）。原版已用 rollback v2 退回並確認有畫面。
+- **解法**：以 softfp 重新交叉編譯（arm-linux-musleabi sysroot、`-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=softfp`、interpreter `/lib/ld-musl-arm.so.1`），ELF 屬性與原版一致、NEEDED 清單相同、未定義符號全可在裝置 vendor libs＋libc 解析（僅 weak TM clone 除外）。新 binary 124,972 bytes，SHA-256 `6f3eb89d12c3eae9d538302a32d3126bbc3c33830ea53a6412ddc4ae4929a630`。
+- **防再犯**：deploy v3 上傳到 `/tmp` 後先試跑 `--help`（走 loader＋全部 vendor libs BIND_NOW、不碰相機管線），`TRIAL-RC=0` 才替換安裝；試跑失敗中止且不動現行 binary。
+- 檔案：`upstream-integration/cx10-air-audio-deploy-v3.exe`（中文，自用）SHA-256 `87feb44eb19215006458c1aee4034cfbd57f4e6685bae5f7092c94ad611bf4b2`；`cx10-air-audio-deploy-v3-en.exe`（English version）SHA-256 `88a530d8110fc5bab6d50955d03c00f996f7e0fe7005dbe5a60d95363ea467f3`。go vet 中英＋test PASS。
+- 判讀：雙擊中文 v3，log 應出現 `trial run OK` 後才 `DEPLOY-OK`，重開後眼鏡 Open8030 確認畫面，再 DVR 錄音 ON 錄 30 秒。退回用 rollback v2。
+
 ## 實機確認結果
 
 deploy v3 部署成功（trial run OK、DEPLOY-OK、重開 SSH 驗證通過），眼鏡 r58 Open8030 + DVR 錄音 ON 錄影有聲音且正確。退回工具 rollback v2 亦已實機驗證可還原原版並恢復畫面。
