@@ -35,6 +35,14 @@ lou-base = lou 的 kernel+rootfs + 本 repo 的 DTB 與打包腳本
 CX10 Goggles L target，沒有他的工作就沒有這個移植。經 lou 同意公開
 （Discord 2026-12-15："Yes no issue feel free to use the fw"）。感謝 lou！**
 
+lou 的項目地址：
+
+- lou GitHub：[carabidulebabat](https://github.com/carabidulebabat)（lou / egrlfpv）
+- lou 的 fpvOS fork：[carabidulebabat/fpvOS](https://github.com/carabidulebabat/fpvOS)
+- CX10 Goggles L target 分枝：[carabidulebabat-goggle-L-target](https://github.com/carabidulebabat/fpvOS/tree/carabidulebabat-goggle-L-target)
+- lou 的上游 PR：[gehee/fpvOS#55「goggles L defconfig」](https://github.com/gehee/fpvOS/pull/55)（仍待 gee_h 合併）
+- fpvOS 上游：[gehee/fpvOS](https://github.com/gehee/fpvOS)（gee_h）
+
 下載（r55，候選版尚未實機確認；release 頁：https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r55）：
 
 - [`cx10-install-lou-base-r55.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/cx10-install-lou-base-r55.exe)

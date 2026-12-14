@@ -282,6 +282,14 @@ r55 `.fwu` and one-click installers (Chinese / English version) are
 published in `releases/lou-base-r55/` and on the
 [release page](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r55). Stock firmware is not included.
 
+Lou's project links:
+
+- Lou on GitHub: [carabidulebabat](https://github.com/carabidulebabat) (lou / egrlfpv)
+- Lou's fpvOS fork: [carabidulebabat/fpvOS](https://github.com/carabidulebabat/fpvOS)
+- CX10 Goggles L target branch: [carabidulebabat-goggle-L-target](https://github.com/carabidulebabat/fpvOS/tree/carabidulebabat-goggle-L-target)
+- Lou's upstream PR: [gehee/fpvOS#55 "goggles L defconfig"](https://github.com/gehee/fpvOS/pull/55) (awaiting gee_h's merge)
+- fpvOS upstream: [gehee/fpvOS](https://github.com/gehee/fpvOS) (gee_h)
+
 PC tools are bilingual: main tools (install-lou-base, radio-switch) split zh/en sources by build tag (`main_zh.go` / `main_en.go`); `build.sh` builds both the Chinese exe and the English `-en.exe` (English version).
 
 ## Flashing guide

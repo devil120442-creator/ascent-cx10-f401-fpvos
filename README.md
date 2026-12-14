@@ -93,6 +93,14 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 ## 授權與來源
 fpvOS 與 lou fork 皆 GPLv3；lou-base 的 kernel/rootfs 出自 carabidulebabat（lou / egrlfpv）的 CX10 Goggles L target，沒有他的工作就沒有這個移植，感謝 lou！經 lou 同意（Discord 2026-12-15），r55 的 `.fwu` 與一鍵安裝 exe（中文版／English version）公開於 `releases/lou-base-r55/` 與 [release 頁](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r55)。原廠韌體不收入 repo。
 
+lou 的項目地址：
+
+- lou GitHub：[carabidulebabat](https://github.com/carabidulebabat)（lou / egrlfpv）
+- lou 的 fpvOS fork：[carabidulebabat/fpvOS](https://github.com/carabidulebabat/fpvOS)
+- CX10 Goggles L target 分枝：[carabidulebabat-goggle-L-target](https://github.com/carabidulebabat/fpvOS/tree/carabidulebabat-goggle-L-target)
+- lou 的上游 PR：[gehee/fpvOS#55「goggles L defconfig」](https://github.com/gehee/fpvOS/pull/55)（仍待 gee_h 合併）
+- fpvOS 上游：[gehee/fpvOS](https://github.com/gehee/fpvOS)（gee_h）
+
 PC 工具中英雙版：主要工具（install-lou-base、radio-switch）原始碼以 build tag 分中/英（`main_zh.go` / `main_en.go`），`build.sh` 同時產出中文版 exe 與英文版 `-en.exe`（English version）。
 
 ## 刷機指南

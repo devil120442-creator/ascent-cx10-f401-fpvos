@@ -40,6 +40,14 @@ CX10 Goggles L target made this port possible. Published with lou's
 permission (Discord, 2026-12-15: "Yes no issue feel free to use the fw").
 Thank you, lou!**
 
+Lou's project links:
+
+- Lou on GitHub: [carabidulebabat](https://github.com/carabidulebabat) (lou / egrlfpv)
+- Lou's fpvOS fork: [carabidulebabat/fpvOS](https://github.com/carabidulebabat/fpvOS)
+- CX10 Goggles L target branch: [carabidulebabat-goggle-L-target](https://github.com/carabidulebabat/fpvOS/tree/carabidulebabat-goggle-L-target)
+- Lou's upstream PR: [gehee/fpvOS#55 "goggles L defconfig"](https://github.com/gehee/fpvOS/pull/55) (awaiting gee_h's merge)
+- fpvOS upstream: [gehee/fpvOS](https://github.com/gehee/fpvOS) (gee_h)
+
 Downloads (r55, candidate, not yet hardware-confirmed; release page:
 https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r55):
 
