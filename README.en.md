@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r40** (not yet hardware-confirmed; r39 fixes the 864p glyph atlas and full-width punctuation, r40 scans aggressively before linking and restores the original pace once linked): Chinese menu, DVR
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest candidate build is **lou-base r41** (not yet hardware-confirmed; r40 aggressive pre-link scanning measured ~20 s to picture, r41 shortens the pre-first-video re-handshake cooldown 6s→3s): Chinese menu, DVR
 auto-record/delay, HUD (GPS speed/altitude, ARMED, goggles voltage, link
 mode + live power), fixed FPV full-resolution recording, gallery HUD export
 (multi-select/select-all, replaces the original file), numbered filenames,
@@ -72,7 +72,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r40 (Dec 13–14)
+### lou-base r10–r41 (Dec 13–14)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -172,7 +172,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   whitelist; fix: accept all baked sizes) and full-width punctuation
   showed as OO (font bake only kept ord>=0x2E80; fix: also keep
   U+FF00–FFEF)
-- r40 (not yet hardware-confirmed): aggressive scanning before linking,
+- r40 (measured ~20 s to picture, still slow): aggressive scanning before linking,
   original pace once linked; all other fpvOS ground devices use
   auto_band 3/0/0 (stock: 10/3/10), so CX10 is no less aggressive.
   Cause: auto_band is a load-time parameter and changing it after
@@ -180,6 +180,13 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   fix: while unlinked, scan channels every 200 ms and poll link state
   every 400 ms, restoring the original pace once linked so flight
   behavior is unchanged
+
+- r41 (candidate, not yet hardware-confirmed): the handshake itself
+  is 10 frames at 250 ms PA spacing (~2.5 s, kept); if lost, the old
+  cadence waited 5 s to call video gone plus 6 s cooldown before
+  re-sending. Fix, pre-first-video only: gone 2.5 s, cooldown 3 s;
+  original pace once video flows; auto_band unchanged; first-video
+  timing log added
 
 ### Switching radio firmware
 - STOCK (bb_demo) pairs with a stock air unit; OPEN8030 pairs with an fpvOS
