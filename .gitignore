@@ -7,3 +7,4 @@ downloads/
 !releases/lou-base-r55/*.fwu
 !releases/lou-base-r58/*.exe
 !releases/lou-base-r58/*.fwu
+!releases/air-audio/*.exe

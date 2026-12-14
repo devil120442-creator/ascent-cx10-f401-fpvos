@@ -277,6 +277,21 @@ SDIO, ~25 MB/s theoretical). See `docs/analog-ascention-cx10-feasibility.md`.
 - `patches/`, `lou-ab-backend/`: upstream integration patches and the
   compatible install backend
 
+
+## Open8030 air-unit audio (hardware-confirmed correct, 2026-12-15)
+
+The fpvOS air unit (Lite+) originally sent no audio; it is now integrated: microphone PCM capture -> software G.726LE 24 kbit/s encode -> stock fmt3 packets (port2 type 6, 512 samples/192 bytes/64 ms) -> goggles r58 in Open8030 mode decode into the DVR recording. Hardware-confirmed: recordings carry correct sound.
+
+- Phase 0 probe: the air unit boots in USB serial flashing mode; the tool auto-switches to network mode (cmd58) and SSH-checks audio modules read-only.
+- Phase 1 capture: AI ioctl shim records 10 s PCM/WAV to verify the microphone (RMS 242, peak 7758).
+- Phase 2 send: patched kestrel-air, capture only when cmd43 enables it, default off; the deploy tool auto-switches network mode, checks board 472, backs up the original as `kestrel-air.orig-phase2`, trial-runs before atomic replace, and verifies after reboot.
+- **softfp warning**: the air-unit binary must be softfp (`/lib/ld-musl-arm.so.1`, `-mfloat-abi=softfp`); a hard-float build has no loader on device and cannot exec, breaking the link (seen on v1/v2). v3 is softfp and trial-runs from `/tmp` before installing.
+- Rollback: rollback v2 restores the original kestrel-air in one click (judged by on-device size/md5, immune to SSH truncation); worst case reflash the fpvOS image over USB serial.
+
+Downloads (SHA-256 in the flashing guide):
+[Deploy v3 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3-en.exe) (English version), [deploy v3 Chinese](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3.exe), [rollback v2 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2-en.exe) (English version), [rollback v2 Chinese](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2.exe), [probe v4 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-probe-v4-en.exe), [capture English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-capture-en.exe).
+Flow: Lite+ powered in fpvOS mode, flashing cable to PC, close the Flasher, double-click deploy v3 -> goggles r58 Open8030 confirm picture -> DVR Audio Record ON, record 30 s speaking, confirm sound. Bench-test first, do not fly it untested. Per-phase notes in `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`.
+
 ## License and provenance
 fpvOS and lou's fork are GPLv3. The lou-base kernel/rootfs are by
 carabidulebabat (lou / egrlfpv) — his CX10 Goggles L target made this port

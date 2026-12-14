@@ -86,6 +86,21 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）fpvOS 移植�
 - Ascent Lite+ 原廠 18.21.17 刷 fpvOS 映像（基底 18.21.10）被降級檢查拒絕（status -6，gehee/fpvOS#32）；改 ASW header 版本 byte 0x0a→0x11 + 檔名改 17 版可刷入；出廠 18.21.18 同法（byte 0x12、檔名 18 版）已驗證
 - fpvOS 天空端需眼鏡 Open8030；原廠天空端需 STOCK（r6 可切換）
 
+
+## Open8030 天空端音頻（2026-12-15 已實機確認聲音正確）
+
+fpvOS 天空端（Lite+）原本不送音頻，現已整合：麥克風 PCM 擷取 → 軟體 G.726LE 24kbps 編碼 → 原廠 fmt3 封包（port2 type6、512 samples/192 bytes/64ms）→ 眼鏡 r58 Open8030 模式 DVR 錄音解碼。實機確認錄影有聲音且正確。
+
+- phase 0 探測：天空端開機 USB 預設 serial 刷機模式，工具自動切網路模式（cmd58）+ SSH 唯讀檢查音頻模組。
+- phase 1 擷取：AI ioctl shim 錄 10 秒 PCM/WAV 驗證麥克風（RMS 242、peak 7758）。
+- phase 2 傳送：修補 kestrel-air，cmd43 啟用才開擷取，預設關；部署工具自動切網路模式、board 472 檢查、備份原版 `kestrel-air.orig-phase2`、試跑驗證後原子替換、重開驗證。
+- **softfp 注意**：天空端 binary 必須 softfp（`/lib/ld-musl-arm.so.1`、`-mfloat-abi=softfp`）；hard-float 版裝置無 loader、exec 不起來會連不上（v1/v2 已實測），v3 改 softfp 並加 `/tmp` 試跑驗證才安裝。
+- 退回：rollback v2 一鍵還原原版 kestrel-air（以裝置 size/md5 狀態判讀，防 SSH 截斷誤判）；最壞情況 USB serial 重刷 fpvOS 映像。
+
+下載（SHA-256 見刷機指南）：
+[部署 v3 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3.exe)、[Deploy v3 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-deploy-v3-en.exe)（English version）、[退回 v2 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2.exe)、[Rollback v2 English](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-rollback-v2-en.exe)（English version）、[探測 v4 中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-probe-v4.exe)、[擷取中文](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/air-audio/cx10-air-audio-capture.exe)。
+流程：Lite+ fpvOS 供電、刷機線接 PC、關 Flasher，雙擊部署 v3 → 眼鏡 r58 Open8030 確認畫面 → DVR「錄音」ON 錄 30 秒說話確認聲音。先 bench 測試勿直接裝機飛。逐階段紀錄見 `docs/updates/UPDATE-2026-12-15-air-audio-phase*.md`。
+
 ## 目錄
 - `docs/`：歷程文件（display-bringup、flash-package、port plan、updates/ 逐版紀錄）
 - `board-401/`：自製版 board 檔案（DTS、S45、keys/radio JSON、測試）

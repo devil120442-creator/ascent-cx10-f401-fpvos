@@ -1,6 +1,6 @@
 # 8030 天空端音頻 phase2：kestrel-air 音頻傳送候選版（2026-12-15）
 
-**候選版，未實機確認。**
+**已實機確認聲音正確（2026-12-15，deploy v3）。**
 
 ## 原因
 
@@ -38,3 +38,7 @@
 - 或 SSH 手動：`cp /usrdata/fpv/air/kestrel-air.orig-phase2 /usrdata/fpv/air/kestrel-air && sync && reboot`。
 - 最壞情況（新 binary 起不來、無畫面）：天空端仍可 USB serial 刷機模式重刷 fpvOS 映像；備份與部署都不碰 kernel/DTB/radio/GPT。
 - 風險：替換的是天空端應用程式本體，若 binary 與機上 vendor libs 不相容會無影像（run-kestrel-air.sh 崩潰重開上限 3 次後停在 serial 可刷狀態）；部署前先確認眼鏡/天空端 bench 環境、不要裝機飛行測試。
+
+## 實機確認結果
+
+deploy v3 部署成功（trial run OK、DEPLOY-OK、重開 SSH 驗證通過），眼鏡 r58 Open8030 + DVR 錄音 ON 錄影有聲音且正確。退回工具 rollback v2 亦已實機驗證可還原原版並恢復畫面。
