@@ -13,8 +13,8 @@
 - CADDX Ascent HD Goggles CX10, F401 V2.0 mainboard (board_id 401, AR9311)
 - Not the Ascent VRX Pro, not the Walksnail Avatar Goggles L
 - Stock firmware baseline: `Ascent_L_Gnd_18_21_17`
-- Current build: lou-base **r55** (PCF8563 clock candidate, not yet
-  hardware-confirmed); r51 is confirmed at ~18 s boot, r46 links in ~10 s.
+- Current build: lou-base **r58** (audio hardware-confirmed correct,
+  clock confirmed in r56); r51 is confirmed at ~18 s boot, r46 links in ~10 s.
   Fallback: r23.
 
 ![CX10 F401 V2.0 mainboard and USB daughterboard](images/cx10-f401-mainboard-usb.jpg)
@@ -48,20 +48,20 @@ Lou's project links:
 - Lou's upstream PR: [gehee/fpvOS#55 "goggles L defconfig"](https://github.com/gehee/fpvOS/pull/55) (awaiting gee_h's merge)
 - fpvOS upstream: [gehee/fpvOS](https://github.com/gehee/fpvOS) (gee_h)
 
-Downloads (r55, candidate, not yet hardware-confirmed; release page:
-https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r55):
+Downloads (r58, audio and clock hardware-confirmed; release page:
+https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/releases/tag/lou-base-r58):
 
-- [`cx10-install-lou-base-r55-en.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/cx10-install-lou-base-r55-en.exe)
+- [`cx10-install-lou-base-r58-en.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58-en.exe)
   Windows one-click installer (English version, firmware embedded),
-  SHA-256 `3c1cf4903a1c6c09b57e69a309e79ca487cbf92090e84bbc41599a9f7cf913ae`
-- [`cx10-install-lou-base-r55.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/cx10-install-lou-base-r55.exe)
+  SHA-256 `abe32b568896f917f1b9d6521f6fbe241df3cd5ab89759221658f98491f4dec1`
+- [`cx10-install-lou-base-r58.exe`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/cx10-install-lou-base-r58.exe)
   Windows one-click installer (Chinese version, firmware embedded),
-  SHA-256 `68d798a6962a013af19d6cefe7a8b052061c04e5414d11b0005e0d5bfb158f65`
-- [`fpvos-cx10-lou-base-r55.fwu`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r55/fpvos-cx10-lou-base-r55.fwu)
-  firmware image (21,618,825 bytes), SHA-256
-  `43271667bc8ade092ca5e0ce0e6a95282471f59dc6fe5add89304f0f41c420bb`
+  SHA-256 `7817894cd26e98271205d3813db17e03b79eb9a13cdd1344746b4cd108ad3364`
+- [`fpvos-cx10-lou-base-r58.fwu`](https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/raw/main/releases/lou-base-r58/fpvos-cx10-lou-base-r58.fwu)
+  firmware image (21,621,894 bytes), SHA-256
+  `75769b58b970d9c65edc3d5ff7346edaf316b7e5b0b01fc435ca889e99f99b47`
 
-You can also build it yourself: pack with `lou-base/make-lou-base-r55.py`,
+You can also build it yourself: pack with `lou-base/make-lou-base-r58.py`,
 then build the one-click installer from
 `tools/cx10-install-lou-base-pc-src/` (needs Go; Chinese and English
 builds, English marked `-en`). The official fpvOS CX10 target (lou's PR)
@@ -104,13 +104,13 @@ is still awaiting gee_h's merge.
 - Flight safety: bench-test beta firmware and fly line-of-sight until you
   trust it.
 
-## Current state (r55)
+## Current state (r58)
 
 Chinese menu, DVR auto-record/delay, HUD (GPS speed/altitude, ARMED,
 goggles voltage, link mode + live power), fixed FPV full-resolution
 recording, gallery HUD export (multi-select/select-all, replaces original),
 numbered filenames, in-menu clock, goggles-global air-unit settings,
-1 s peer rotation (~10 s link), ~18 s boot (r51), audio-recording candidate
-(r42, stock air unit + STOCK, default off), PCF8563 clock candidate
-(r55, not yet hardware-confirmed).
+1 s peer rotation (~10 s link), ~18 s boot (r51), DVR audio recording
+(stock air unit + STOCK, default off, r58 hardware-confirmed correct),
+PCF8563 clock (r56 hardware-confirmed, keeps time while powered off).
 Per-version notes in `docs/updates/`.
