@@ -37,10 +37,18 @@ func runChecked(r runner, cmd string, log io.Writer) (string, error) {
 			return out[:idx], nil
 		}
 		fmt.Fprintf(log, "retry %d (err=%v)\n", attempt, err)
+		if err != nil && strings.Contains(err.Error(), "command timeout") && attempt >= 2 {
+			break
+		}
 		time.Sleep(600 * time.Millisecond)
 	}
 	return "", fmt.Errorf("output incomplete x5: %s", cmd)
 }
+
+// Per-command hard timeout: a single slow device command (e.g. a grep
+// wandering into large files on SD) must never hang the whole tool.
+// On timeout the session is closed, which kills the remote command.
+const cmdTimeout = 12 * time.Second
 
 type sshRunner struct{ client *ssh.Client }
 
@@ -53,8 +61,15 @@ func (s sshRunner) run(cmd string) (string, error) {
 	var buf bytes.Buffer
 	sess.Stdout = &buf
 	sess.Stderr = &buf
-	err = sess.Run(cmd)
-	return buf.String(), err
+	done := make(chan error, 1)
+	go func() { done <- sess.Run(cmd) }()
+	select {
+	case err := <-done:
+		return buf.String(), err
+	case <-time.After(cmdTimeout):
+		sess.Close()
+		return buf.String(), fmt.Errorf("command timeout after %s (session closed, remote command killed)", cmdTimeout)
+	}
 }
 
 const kestrelLog = "/run/kestrel-gnd/current.log"
@@ -230,7 +245,7 @@ func run(host string, monitorSec int, console io.Writer) int {
 	fmt.Fprintln(console, "========================================")
 	exe, _ := os.Executable()
 	logName := filepath.Join(filepath.Dir(exe),
-		"cx10-120fps-diag-"+time.Now().Format("20060102-150405")+".log")
+		"cx10-120fps-diag-v2-"+time.Now().Format("20060102-150405")+".log")
 	logFile, err := os.Create(logName)
 	if err != nil {
 		fmt.Fprintf(console, "log create failed: %v\n", err)
@@ -284,23 +299,23 @@ func run(host string, monitorSec int, console io.Writer) int {
 	}
 	var obs observation
 	obs.observe(section(r, log, "refresh-sync setting",
-		"grep -ra 'display_lock' /persist/fpvos /var/lib/kestrel /mnt/sd/fpvos 2>/dev/null | head -20; grep -aiE 'refresh sync|display_lock|sync.*lead|lead.*sync' "+kestrelLog+" 2>/dev/null | tail -20"))
+		"find /persist/fpvos /mnt/sd/fpvos -maxdepth 2 -type f -size -256k 2>/dev/null | head -40 | while read f; do grep -aH 'display_lock' \"$f\" 2>/dev/null; done | head -20; tail -n 3000 "+kestrelLog+" 2>/dev/null | grep -aiE 'refresh sync|display_lock|sync.*lead|lead.*sync' | tail -20"))
 	obs.observe(section(r, log, "screen lock / pacing (history)",
-		"grep -aE 'screen lock|cx10 pacing|trim held' "+kestrelLog+" 2>/dev/null | tail -30"))
+		"tail -n 3000 "+kestrelLog+" 2>/dev/null | grep -aE 'screen lock|cx10 pacing|trim held' | tail -30"))
 
 	fmt.Fprintf(log, "\n%s\n", msgWatchNow)
 	end := time.Now().Add(time.Duration(monitorSec) * time.Second)
 	for time.Now().Before(end) {
 		time.Sleep(5 * time.Second)
 		obs.observe(section(r, log, "monitor pacing/link",
-			"grep -aE 'cx10 pacing|screen lock' "+kestrelLog+" 2>/dev/null | tail -10; grep -a 'Mbps video=' "+kestrelLog+" 2>/dev/null | tail -3"))
+			"tail -n 3000 "+kestrelLog+" 2>/dev/null | grep -aE 'cx10 pacing|screen lock' | tail -10; tail -n 3000 "+kestrelLog+" 2>/dev/null | grep -a 'Mbps video=' | tail -3"))
 	}
 	obs.observe(section(r, log, "stats/latency/spacing lines",
-		"grep -aiE 'p50|p99|spacing|latency|smooth|shown|decoded|skipped|keyframe' "+kestrelLog+" 2>/dev/null | tail -30"))
+		"tail -n 3000 "+kestrelLog+" 2>/dev/null | grep -aiE 'p50|p99|spacing|latency|smooth|shown|decoded|skipped|keyframe' | tail -30"))
 	obs.observe(section(r, log, "diag tail",
-		"grep -a 'ar8030: diag' "+kestrelLog+" 2>/dev/null | tail -10"))
+		"tail -n 3000 "+kestrelLog+" 2>/dev/null | grep -aE 'ar8030: diag' | tail -10"))
 	obs.observe(section(r, log, "final pacing/link",
-		"grep -aE 'cx10 pacing|screen lock' "+kestrelLog+" 2>/dev/null | tail -20; grep -a 'Mbps video=' "+kestrelLog+" 2>/dev/null | tail -10"))
+		"tail -n 3000 "+kestrelLog+" 2>/dev/null | grep -aE 'cx10 pacing|screen lock' | tail -20; tail -n 3000 "+kestrelLog+" 2>/dev/null | grep -a 'Mbps video=' | tail -10"))
 
 	fmt.Fprintf(log, "\n== %s\n", msgSummary)
 	summarize(log, obs)

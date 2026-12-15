@@ -3,7 +3,7 @@
 package main
 
 const (
-	msgTitle    = " CX10 120fps 卡頓一鍵診斷（候選，未實機確認，唯讀不寫入）"
+	msgTitle    = " CX10 120fps 卡頓一鍵診斷 v2（候選，未實機確認，唯讀不寫入）"
 	msgIntro    = " 前置：眼鏡 USB 連 PC、r72 以上、雙端連上 120fps 畫面（864p120 或 1080p120）；工具監控 30 秒，期間盯著畫面看卡頓，不要切解析度"
 	msgWatchNow = "開始監控：請看 120fps 畫面 30 秒（可緩慢轉動鏡頭/移動飛機讓畫面動起來）..."
 	msgPressEnter = "按 Enter 關閉..."

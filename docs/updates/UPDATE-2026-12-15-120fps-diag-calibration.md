@@ -45,3 +45,50 @@
   與我們 cx10_pacing 方向相反，值得 A/B）、9362ed6 LEAD
   永遠提供＋短 TDD frame、bd78621 export HUD 移除。
   Rebase 追版是中型工程，先診斷分流再決定。
+
+## v2（2026-12-16）：診斷工具卡住修正
+
+- 實機 log `cx10-120fps-diag-20261216-001316.log` 卡在 refresh-sync
+  setting 段：v1 用 `grep -ra 'display_lock'` 遞迴掃
+  `/persist/fpvos`、`/var/lib/kestrel`（symlink 到 persist）、
+  `/mnt/sd/fpvos`，會掃進 SD 錄影等大檔，且 SSH 指令無 timeout，
+  整支工具無限等待。
+- 解法：display_lock 只查深度 2、256KiB 以下的一般檔案
+  （find 不跟 symlink、最多 40 檔）；所有 kestrel log grep 先
+  `tail -n 3000` 限範圍；每個 SSH 指令加 12 秒硬 timeout，
+  逾時關 session 並最多重試 1 次，該段失敗也繼續往下跑完判讀。
+- 檔案：`cx10-120fps-diag-v2.exe`（中文）SHA-256
+  `8d8bd6de69bd65b5e9e6dfd6c62958153ae44c456fe9d8b886def205d38d5f37`；
+  `cx10-120fps-diag-v2-en.exe`（English）SHA-256
+  `068fa1eb225f4bf1a2bfa06cc6b903936611e69894a560dcc7be742d771b9f92`。
+  go vet/test 中英 PASS（含 timeout 不重試 5 次的回歸測試）。
+  候選，未實機確認；用法同 v1，log 檔名改 v2 前綴。
+
+## diag v2 實機判讀（2026-12-16 00:18 log）
+
+- log `cx10-120fps-diag-v2-20261216-001838.log` 跑完未卡；
+  `display_lock_cx10-f401: 0` 證明刷新同步 OFF，pacing 2:1 in-order
+  啟用。監控期 held dropped 約 302–305/5s（120→60 隔幀丟棄，
+  屬預期量）、replaced 0，但 late 192–253/5s 偏高，早期歷史段
+  late 僅 1–59，監控期明顯惡化，screen lock 在 newest-first 與
+  in-order 間翻轉。
+- 鏈路/解碼乾淨：lost/damaged/resent/stalled delta 全 0，
+  MCS6、bw 20MHz、link 12.93Mbps、video 約 7.5Mbps、
+  SNR 15.5–16.4dB、freq 5839；v4l2 decoded dropped=0、
+  queue_overflows=0、peak_wait 16.9ms。不是空口掉幀或解碼掉幀。
+- 延遲抖動：capture->all slices p50 約 17.3–17.8ms、
+  p99 24–27ms，抖動約 7–9ms，接近一個 120fps 幀間隔；
+  幀到達相位漂移造成 late 翻轉，與卡頓感吻合。
+- 分流結論：相機/面板相位問題，非鏈路。下一步同條件只切
+  刷新同步 LEAD 再跑 diag v2 對照 late；若 LEAD 因無校準
+  profile 不生效，再做固定 cx10-f401 profile 解鎖（不設
+  kFollowOk）。注意工具判讀混入監控前歷史（Dot 已指出），
+  本判讀以監控期段落為準。
+
+## LEAD 對照判讀（2026-12-16 00:22，diag v2 002201 vs OFF 001838）
+
+- LEAD 生效證據：`display_lock_cx10-f401: 4`、`menu: refresh sync AUTO`、`screen lock: Refresh Sync LEAD`（AUTO 未校準時選 LEAD 為執行模式；天空端是否接受相位控制未證明）。
+- 監控期 pacing：LEAD `in order 0s, held dropped 0, replaced 301–305, late 111–187/5s`（平均約 140）；OFF `in order 5s, held dropped 302–305, replaced 0, late 192–253/5s`（平均約 214）。late 樣本降約三分之一，但仍偏高。
+- 注意（Dot 核對）：`late` 是 `lock_late_` slack 偏離中位值的幀樣本，不是實際晚翻轉/漏 VBlank 數；LEAD 在 2:1 停用自訂 in-order（replaced 約 303 即 newest-first），同時牽涉相機同步，此 A/B 不能單獨歸因於 LEAD 相位對齊。
+- 鏈路/解碼仍乾淨：lost/damaged/stalled delta 0、MCS6、bw 20MHz、link 12.93Mbps、video 約 6.1–7.1Mbps、SNR 15.7–16.2dB、freq 5839；v4l2 dropped=0、queue_overflows=0。capture->all slices p50 約 17.5–18.1ms、p99 約 22.8–29.8ms，與 OFF 相近，延遲分布未明顯改善。
+- 結論：LEAD 模式 late 樣本較少但未根治；下一步需實際呈現間隔/漏 VBlank 數據（Stats frame spacing）與體感對照，再決定固定 cx10-f401 profile 或追上游 94ab4ab newest-first。先不改 profile/刷機證明。

@@ -1,6 +1,32 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+type timeoutRunner struct{ calls int }
+
+func (r *timeoutRunner) run(cmd string) (string, error) {
+	r.calls++
+	return "", fmt.Errorf("command timeout after 12s (session closed, remote command killed)")
+}
+
+func TestRunCheckedTimeoutStopsEarly(t *testing.T) {
+	r := &timeoutRunner{}
+	var log bytes.Buffer
+	if _, err := runChecked(r, "true", &log); err == nil {
+		t.Fatal("expected error")
+	}
+	if r.calls > 2 {
+		t.Fatalf("timeout retried %d times, want <=2", r.calls)
+	}
+	if !strings.Contains(log.String(), "command timeout") {
+		t.Fatalf("log %q", log.String())
+	}
+}
 
 const sample = `screen lock: CX10 BT.1120 panel, pixel clock trim held at 0, pacing on
 cx10 pacing [2:1]: in order 5s (held dropped 300, replaced 2, late 1)

@@ -3,7 +3,7 @@
 package main
 
 const (
-	msgTitle    = " CX10 120fps stutter one-click diagnostic (candidate, not hardware-confirmed, read-only)"
+	msgTitle    = " CX10 120fps stutter one-click diagnostic v2 (candidate, not hardware-confirmed, read-only)"
 	msgIntro    = " Prerequisites: goggles on USB, r72+, linked at 120fps (864p120 or 1080p120); tool monitors 30s, watch the picture, do not switch resolution"
 	msgWatchNow = "Monitoring: watch the 120fps picture for 30s (move the camera slowly so the scene moves)..."
 	msgPressEnter = "Press Enter to close..."
