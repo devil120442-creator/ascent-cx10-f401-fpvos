@@ -3,7 +3,7 @@
 中文版 | [English](README.en.md)
 
 CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）的 fpvOS 移植歷程與工具。
-目前最新版為 **lou-base r64**（上游單一副本配對保存，2026-12-15 已實機確認連線問題解決：PERSIST OK、配對 count=6；r58 音頻與時鐘亦已實機確認）。跳過 r63 實測直接採上游模型：/var/lib/kestrel 指向內部 /persist/fpvos/kestrel，S42 嚴格核對 MTD 名稱+大小 23068672、EC header、volume fpv_data、ro_mode，絕不 format；拿掉鏡像合併，SD 只管錄影。同日 40MHz bench 成功：雙端 Open8030 經一鍵工具寫入 gear 5，bw=40 MHz、link 34.51 Mbps、MCS10、畫面保留（bench 實測，非穩定 40Mbps 或外場驗證；飛行請用合法頻道）。
+目前最新版為 **lou-base r64**（上游單一副本配對保存，2026-12-15 已實機確認連線問題解決：PERSIST OK、配對 count=6；r58 音頻與時鐘亦已實機確認）。跳過 r63 實測直接採上游模型：/var/lib/kestrel 指向內部 /persist/fpvos/kestrel，S42 嚴格核對 MTD 名稱+大小 23068672、EC header、volume fpv_data、ro_mode，絕不 format；拿掉鏡像合併，SD 只管錄影。同日 40MHz bench 成功：雙端 Open8030 經一鍵工具寫入 gear 5，bw=40 MHz、link 34.51 Mbps、MCS10、畫面保留（bench 實測，非穩定 40Mbps 或外場驗證；飛行請用合法頻道）。r65 候選版直接照上游 VRX Pro 開 `bw_auto.enable=true` 自動升頻（選單 Max Bandwidth=40 只是上限），未實機確認。
 
 > [!WARNING]
 > 非官方移植，刷機有變磚與保固失效風險。動手前請先讀完[刷機指南](docs/FLASHING.md)。
@@ -28,6 +28,7 @@ CADDX Ascent HD Goggles CX10（F401 V2.0 主板、AR9311 平台）的 fpvOS 移�
 | 固定 FPV 全解析度錄影、相簿匯出含 HUD（多選/全選、取代原檔） | ✅ |
 | 連線時間 | 約 10 秒（r46 peer 輪換 1 秒）；r64 配對存內部 NAND，連線問題已實機確認解決 |
 | 40MHz bench | ✅ 2026-12-15 實測 bw=40 MHz、link 34.51 Mbps、MCS10（bench，非外場/穩定 40Mbps 驗證） |
+| 40MHz 自動升頻 | r65 候選：照上游 VRX Pro 開 bw_auto，未實機確認 |
 | 開機到按鍵反應 | 約 18 秒（r51） |
 | 時鐘 | PCF8563 RTC，關機繼續走時（r56 已實機確認） |
 | 圖傳設定 | 眼鏡全域，連上自動套用 |

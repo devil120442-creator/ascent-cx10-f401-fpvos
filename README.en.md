@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r64** (upstream single-copy pairing store, hardware-confirmed 2026-12-15: link issue resolved, PERSIST OK, paired count=6; r58 audio/clock also confirmed). Same-day 40MHz bench succeeded: both ends Open8030, one-click tool wrote gear 5, bw=40 MHz, link 34.51 Mbps, MCS10, picture kept (bench only, not stable-40Mbps or field validation; use legal channels for flight). Skipping r63 field test for the upstream model: /var/lib/kestrel -> /persist/fpvos/kestrel, S42 strict MTD name+size 23068672, EC header, volume fpv_data, ro_mode checks, never format; mirror merge removed, SD recordings only,
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r64** (upstream single-copy pairing store, hardware-confirmed 2026-12-15: link issue resolved, PERSIST OK, paired count=6; r58 audio/clock also confirmed). Same-day 40MHz bench succeeded: both ends Open8030, one-click tool wrote gear 5, bw=40 MHz, link 34.51 Mbps, MCS10, picture kept (bench only, not stable-40Mbps or field validation; use legal channels for flight). r65 candidate enables `bw_auto.enable=true` exactly as upstream VRX Pro for automatic widening (menu Max Bandwidth=40 is only a cap), not yet hardware-confirmed. Skipping r63 field test for the upstream model: /var/lib/kestrel -> /persist/fpvos/kestrel, S42 strict MTD name+size 23068672, EC header, volume fpv_data, ro_mode checks, never format; mirror merge removed, SD recordings only,
 with audio and clock hardware-confirmed.
 
 > [!WARNING]
@@ -33,6 +33,7 @@ with audio and clock hardware-confirmed.
 | HUD: GPS speed/altitude, ARMED, goggles voltage, link mode + live power | ✅ |
 | Fixed FPV full-resolution recording, gallery HUD export (multi-select/select-all, replaces original) | ✅ |
 | Link time | ~10 s (r46, 1 s peer rotation) |
+| 40MHz auto width | r65 candidate: bw_auto on as upstream VRX Pro, not hardware-confirmed |
 | Boot to keys responsive | ~18 s (r51) |
 | Clock | PCF8563 RTC, keeps time while powered off (r56 confirmed) |
 | Air-unit settings | Goggles-global, auto-applied on link |
