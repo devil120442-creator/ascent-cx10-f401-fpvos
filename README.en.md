@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r61** (paired-list reload candidate, not hardware-confirmed; r58 audio/clock confirmed),
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r62** (paired-list internal-persist candidate, not hardware-confirmed; r58 audio/clock confirmed),
 with audio and clock hardware-confirmed.
 
 > [!WARNING]
@@ -23,7 +23,7 @@ with audio and clock hardware-confirmed.
    (fpvOS air unit).
 6. Bench-test first, then fly close and low before trusting it.
 
-## Current features (r61)
+## Current features (r62)
 
 | Item | State |
 |---|---|
@@ -41,7 +41,7 @@ with audio and clock hardware-confirmed.
 ## Contents
 
 - [Quick start](#quick-start)
-- [Current features (r61)](#current-features-r61)
+- [Current features (r62)](#current-features-r62)
 - [History](#history-2026-12-11-to-12-13)
 - [Open8030 air-unit audio](#open8030-air-unit-audio-hardware-confirmed-correct-2026-12-15)
 - [Layout](#layout)
@@ -124,7 +124,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
   (S64 polls the front-panel ADC); no PC needed. Side effect: also toggles
   recording
 
-### lou-base r10–r61 (Dec 13–15)
+### lou-base r10–r62 (Dec 13–15)
 - r10–r15: arm auto-record, Chinese menu, all-format playback, 864p fix
 - r16b: record delay, no-link record block, link-loss continue (r16 black
   screen fixed; r17 HUD metric-ID overflow reverted)
@@ -290,6 +290,7 @@ Base = lou kernel + lou rootfs (binary, unmodified) + our DTB.
 - r55 (PCF8563 clock candidate, not yet hardware-confirmed): all five SoC RTC write variants failed on r54, COUNT stuck at 0; stock main program proves the vendor uses an external PCF8563 (i2c-1 0x51, backup battery). Fix: S47 probes registers with raw log, restores full date/time on ACK with VL=0, sync loop writes the chip under non-blocking flock clearing STOP, tod fallback unchanged. Set time, wait 10 s, power off 1 minute, check time advanced, fetch for clock pcf probe and restored src=pcf8563; fall back to r54
 - r56 (PCF8563 clock write fix candidate, not yet hardware-confirmed): r55 field log probe ack=yes chip present, vl=1, raw=0x08 0xc0 0xc9 0xd2 0xd5 0xe8 0xcb 0x50 0x00, every sync pcf=busy-or-fail. Cause: flock -n /dev/i2c-1 held long term by kestrel panel, write never happened, VL never cleared. Fix: drop flock, direct i2ctransfer (kernel i2c transactions serialized; 0x51 vs keys 0x54 different slaves), readback-verify VL=0 and time in sync, log ok-skip/ok-write/fail-write/fail-verify distinctly, early write at boot when VL=1. Set time, wait 10 s, power off 1 minute, check time advanced, fetch for clock pcf early-write and restored src=pcf8563; fall back to r55
 - r57 (DVR audio fmt2 AAC passthrough candidate, not yet hardware-confirmed): based on r56 (clock hardware-confirmed). Stock air units send AAC-LC 8 kHz mono fmt2, which r42 only counted and dropped; r57 passes raw/ADTS frames through into an 8 kHz track (DSI 0x15 0x88) with pts alignment, silent-frame gap padding and first-packet hex log, fmt3 now encodes at 8 kHz into the same track, Audio Record switch default off. Stock air unit + STOCK mode, Audio Record ON, record 30 s, fetch for fmt2 counts and head; SD file should carry an AAC 8 kHz mono track; fall back to r56
+- r62 (paired-list internal persist, candidate not hardware-confirmed): on hardware, bind links and aircraft power-cycle reconnects in ~10 s (both units), but a goggles reboot needs bind again. Cause: SD unmounted at boot (SD: no card), pairing written to tmp /run and lost; r61 reload cannot recover a list never written to SD. Fix: mirror the paired list to internal /persist/fpvos/peer and merge it on load/reload, surviving reboot without SD; r61 SD watcher and unified search kept. Test: bind once, reboot goggles, should auto-link ~10 s without bind. Fall back to r61/r59/r58/r23
 - r61 (paired-list reload, candidate not hardware-confirmed): r60 would not link on hardware; the log showed the SD card unmounted at boot with the paired list on SD unreadable, so peers_ started empty (BB_SET_CANDIDATES did not clear the list; unified search was never exercised). Fix: while peers_ is empty, re-read the peer file and settings every 5 s and adopt the list when it appears, sending candidates; an S46 late-mount watcher retries mounting the SD every 5 s for 2 minutes and relinks state; r60 unified search and the 8 s fallback are kept. With SD seated, r61 should link (count>=1); late-insert within 2 minutes should log paired list reloaded. Fall back to r59/r58/r23 (do not judge linking on r60)
 - r60 (unified peer search, candidate not hardware-confirmed): based on r59, runtime only. On connect the full paired list (last-connected first) is sent via BB_SET_CANDIDATES and rotation stops if accepted; if not linked within 8 s it falls back automatically to the r46 1 s rotation, and a rejected list is resent each round. Test in both STOCK and Open8030 modes; fetch log for the BB_SET_CANDIDATES rc and any fallback line. Fall back to r59/r58/r23
 - r59 (power-off false-record guard, candidate not hardware-confirmed): based on r58. Aircraft power-off occasionally started recording because the arm edge survived the unknown gap and a spurious armed word counted as a fresh arming; fix resets the edge after 5 s unknown and requires arm=1 held 1 s with link up. Fall back to r58
