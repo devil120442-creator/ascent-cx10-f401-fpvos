@@ -183,6 +183,19 @@ func TestEmbeddedPin(t *testing.T) {
 	}
 }
 
+
+func TestFirmwareSizeLimit(t *testing.T) {
+	if err := checkFirmwareSize(firmwarePartitionUsable); err != nil {
+		t.Errorf("at limit: %v", err)
+	}
+	if err := checkFirmwareSize(22265591); err == nil {
+		t.Error("r68 oversize 22265591 must be rejected")
+	}
+	if err := checkFirmwareSize(len(embeddedFirmware)); err != nil {
+		t.Errorf("embedded firmware oversize: %v", err)
+	}
+}
+
 func TestOrderAndInstall(t *testing.T) {
 	m := newMock()
 	out, err := runFlow(t, m, false)

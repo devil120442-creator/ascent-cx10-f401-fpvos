@@ -188,6 +188,9 @@ func checkEmbedded() error {
 	if len(embeddedFirmware) < 512 || string(embeddedFirmware[:8]) != "FPVOSUP1" {
 		return fmt.Errorf("內嵌 .fwu header 不是 FPVOSUP1")
 	}
+	if err := checkFirmwareSize(len(embeddedFirmware)); err != nil {
+		return err
+	}
 	le32 := func(off int) uint32 {
 		return uint32(embeddedFirmware[off]) | uint32(embeddedFirmware[off+1])<<8 |
 			uint32(embeddedFirmware[off+2])<<16 | uint32(embeddedFirmware[off+3])<<24
@@ -197,6 +200,19 @@ func checkEmbedded() error {
 	}
 	if le32(88) != 0 {
 		return fmt.Errorf("內嵌 .fwu kind=%d，不是 0（fpvOS 安裝包）", le32(88))
+	}
+	return nil
+}
+
+// firmwarePartitionUsable 是 fpvos 分區可用大小：userapp 0x1500000
+// 減 DATA_START 控制區 256KiB。r68 整包 22,265,591 超限 507,639，
+// backend 寫入前拒絕；安裝器 preflight 先擋，避免白跑 quiesce。
+const firmwarePartitionUsable = 0x1500000 - 256*1024
+
+func checkFirmwareSize(n int) error {
+	if n > firmwarePartitionUsable {
+		return fmt.Errorf("內嵌 .fwu 整包 %d bytes 超過 fpvos 分區可用上限 %d（超出 %d），停止（未寫入）",
+			n, firmwarePartitionUsable, n-firmwarePartitionUsable)
 	}
 	return nil
 }

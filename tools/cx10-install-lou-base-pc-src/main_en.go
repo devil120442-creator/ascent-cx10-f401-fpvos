@@ -188,6 +188,9 @@ func checkEmbedded() error {
 	if len(embeddedFirmware) < 512 || string(embeddedFirmware[:8]) != "FPVOSUP1" {
 		return fmt.Errorf("Embedded .fwu header is not FPVOSUP1")
 	}
+	if err := checkFirmwareSize(len(embeddedFirmware)); err != nil {
+		return err
+	}
 	le32 := func(off int) uint32 {
 		return uint32(embeddedFirmware[off]) | uint32(embeddedFirmware[off+1])<<8 |
 			uint32(embeddedFirmware[off+2])<<16 | uint32(embeddedFirmware[off+3])<<24
@@ -197,6 +200,20 @@ func checkEmbedded() error {
 	}
 	if le32(88) != 0 {
 		return fmt.Errorf("Embedded .fwu kind=%d, is not 0 (fpvOS install package)", le32(88))
+	}
+	return nil
+}
+
+// firmwarePartitionUsable is the usable fpvos partition size: userapp
+// 0x1500000 minus the 256KiB DATA_START control area. r68 at
+// 22,265,591 bytes exceeded it by 507,639 and the backend refused
+// before writing; the installer now rejects it in preflight.
+const firmwarePartitionUsable = 0x1500000 - 256*1024
+
+func checkFirmwareSize(n int) error {
+	if n > firmwarePartitionUsable {
+		return fmt.Errorf("Embedded .fwu is %d bytes, over the fpvos partition usable limit %d (by %d); stopping (nothing written)",
+			n, firmwarePartitionUsable, n-firmwarePartitionUsable)
 	}
 	return nil
 }
