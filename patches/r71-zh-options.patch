@@ -1,0 +1,2113 @@
+diff --git a/app/ascent_main.cpp b/app/ascent_main.cpp
+index 9a8572c..1a28a5b 100644
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -56,6 +56,11 @@
+ #include "ui/frame_cadence.hpp"
+ #include <condition_variable>
+ #include <csignal>
++#include <algorithm>
++#include <cstdint>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
+@@ -69,6 +74,77 @@
+ namespace {
+ volatile sig_atomic_t interrupted = 0, menu_requested = 0;
+ 
++// CX10 (board 401) supply voltage, scheme B (pre-rebase r67 path): the DTB
++// has no vin-channel (enabling it black-screened the panel twice), so the
++// BSP's ar9311_temp in0_input does not exist and SupplyReader returns 0.
++// Read SAR ADC ch1 from userspace via /dev/mem with the vendor sequence
++// (ar9311_temp.c), no DTB change. Divider ratio (permille) from
++// /persist/fpvos/cx10-vin-ratio or /mnt/sd/fpvos/cx10-vin-ratio; default
++// 15216 (calibrated: 8.102V supply showed 7.865V at ratio 14771).
++// Pin mV is logged once a minute as cx10-vin: for calibration.
++bool cx10_board() {
++    static int cached = -1;
++    if (cached < 0) {
++        std::ifstream file("/proc/device-tree/compatible", std::ios::binary);
++        const std::string list((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++        cached = 0;
++        for (size_t at = 0; at < list.size();) {
++            const size_t end = list.find('\0', at);
++            if (list.compare(at, (end == std::string::npos ? list.size() : end) - at, "caddx,ascent-f401") == 0) { cached = 1; break; }
++            if (end == std::string::npos) break;
++            at = end + 1;
++        }
++    }
++    return cached == 1;
++}
++int cx10_vin_mv() {
++    static volatile uint32_t* regs = nullptr;
++    static int ref_code = -1;
++    static int ratio = 0;
++    if (!regs) {
++        int fd = ::open("/dev/mem", O_RDWR | O_SYNC);
++        if (fd < 0) return 0;
++        void* map = ::mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0xa108000);
++        ::close(fd);
++        if (map == MAP_FAILED) return 0;
++        regs = static_cast<volatile uint32_t*>(map);
++        // Vendor init order: reset, reference off, burst closed, enable.
++        regs[0x200 / 4] = 0;
++        regs[0x2c / 4] &= ~(1u << 3);
++        regs[0x18 / 4] = 1;
++        regs[0x00 / 4] |= (1u << 7);
++    }
++    auto adc_code = [&](bool ref) {
++        if (ref) regs[0x2c / 4] |= (1u << 3);
++        regs[0x24 / 4] = 1; // channel 1: battery divider
++        regs[0x18 / 4] = 0;
++        for (int i = 0; i < 16; i++) (void)regs[0x210 / 4];
++        uint16_t samples[64];
++        for (int i = 0; i < 64; i++) samples[i] = uint16_t(regs[0x210 / 4] & 0x3ff);
++        regs[0x18 / 4] = 1;
++        if (ref) regs[0x2c / 4] &= ~(1u << 3);
++        std::sort(samples, samples + 64);
++        unsigned sum = 0;
++        for (int i = 8; i < 56; i++) sum += samples[i];
++        return int((sum + 24) / 48);
++    };
++    if (ref_code < 0) ref_code = adc_code(true);
++    if (!ratio) {
++        ratio = 15216; // calibrated 2026-12-13: 8.102V supply showed 7.865V at 14771
++        for (const char* path : {"/persist/fpvos/cx10-vin-ratio", "/mnt/sd/fpvos/cx10-vin-ratio"}) {
++            std::ifstream in(path); long value = 0;
++            if ((in >> value) && value >= 500 && value <= 20000) { ratio = int(value); break; }
++        }
++    }
++    const int code = adc_code(false);
++    const long pin_uv = 887000L + long(code - ref_code) * 1980L;
++    if (pin_uv <= 0) return 0;
++    static int log_count = 0;
++    if (++log_count % 60 == 1)
++        std::printf("cx10-vin: code=%d ref=%d pin_mv=%ld ratio=%d\n", code, ref_code, pin_uv / 1000, ratio);
++    return int(pin_uv * ratio / 1000000);
++}
++
+ // DISPLAY > Calibrate Screen's panel (display/ascent_calibration.hpp), in the
+ // VRX Pro's words (hud/osd_calibrate.cpp, hud/osd_prompt.cpp): its intro, each
+ // step, the result, the list of modes and how each went throughout.
+@@ -832,6 +908,11 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                     ? kestrel_ui::Telemetry::unavailable : millidegrees/10;
+                 if(millidegrees!=platform::TemperatureReader::none) telemetry.local_stamp_us=now;
+                 telemetry.voltage_mv=supply.millivolts(now/1000);
++                // CX10 scheme B: no hwmon supply input on this board.
++                if(!telemetry.voltage_mv && cx10_board()) {
++                    const int mv=cx10_vin_mv();
++                    if(mv>0 && mv<60000) telemetry.voltage_mv=mv;
++                }
+                 if(telemetry.voltage_mv) telemetry.local_stamp_us=now;
+             }
+             telemetry.stamp_us = state.link.last_update_ms * 1000;
+diff --git a/base/frame_mode.hpp b/base/frame_mode.hpp
+index e980ecf..f18dcca 100644
+--- a/base/frame_mode.hpp
++++ b/base/frame_mode.hpp
+@@ -30,8 +30,8 @@ extern std::atomic<int> g_camera_lines;
+ 
+ static inline const char *frame_mode_label(int m) {
+     switch (m) {
+-        case kFrameWhole: return "FULL FRAME";
+-        case kFrameWholeDecode: return "FULL DECODE";
+-        default: return "SPLIT";
++        case kFrameWhole: return "完整幀";
++        case kFrameWholeDecode: return "完整解碼";
++        default: return "分條";
+     }
+ }
+diff --git a/bsp/ascent_panel.hpp b/bsp/ascent_panel.hpp
+index 6d2fb79..1a52333 100644
+--- a/bsp/ascent_panel.hpp
++++ b/bsp/ascent_panel.hpp
+@@ -48,6 +48,45 @@ inline Key decode(uint16_t word) {
+ }
+ } // namespace gnd485
+ 
++// Caddx Ascent Goggles CX10 (Gnd401): eight keys on one ADC ladder on
++// I2C-1 (not the VRX's I2C-3), same 0x54 address and register 0. The
++// 1800 mV key is MATCH (pairing): it is Link, never a normal key. ESC is
++// 600 mV and maps to Back. There is no GPIO match key on this board
++// (GPIO2 is VRX-only), so no LINK GPIO is opened. The beeper is the
++// same first PWM controller as the Gnd485's, named in bsp/ascent.cpp
++// and driven through BoxBeeper, so no PWM facts live here.
++namespace gnd401 {
++constexpr const char *compatible = "caddx,ascent-f401";
++constexpr const char *adc_device = "/dev/i2c-1";
++constexpr uint16_t adc_address = 0x54;
++constexpr uint8_t adc_register = 0;
++struct Level {
++    Key key;
++    int mv;
++};
++// Stock CX10 table (ar_ldy_gnd .rodata, ±89 mV window). Do not use the
++// VRX table: its 1800 mV entry is Back and it has no 600 mV entry.
++constexpr Level levels[] = {{Key::Rec, 400},  {Key::Back, 600}, {Key::Up, 800},   {Key::Left, 1000},
++                            {Key::Right, 1200}, {Key::Ok, 1400},  {Key::Down, 1600}, {Key::Link, 1800}};
++constexpr bool reports(Key key) {
++    for (const auto &level : levels)
++        if (level.key == key)
++            return true;
++    return false;
++}
++// The pairing key is Link (tap = pair, 8 s hold = upgrade, handled by
++// the debouncer); there is no tap/hold OkBack key on this board.
++static_assert(reports(Key::Link) && reports(Key::Back) && !reports(Key::OkBack),
++              "the Gnd401 pairs on Link and escapes on Back, no tap/hold key");
++inline Key decode(uint16_t word) {
++    const int mv = ((word >> 4) & 255) * 3300 / 256;
++    for (const auto &level : levels)
++        if (mv >= level.mv - 89 && mv <= level.mv + 89)
++            return level.key;
++    return Key::None;
++}
++} // namespace gnd401
++
+ // Skyzone SteadyDigital: seven GPIO keys as one polled evdev device (fpvOS DT
+ // label). PAIR is this board's LINK. No beeper. The d-pad centre is hard to
+ // press without tilting the pad, so it is REC (occasional, and a hard press
+diff --git a/cmake/ui_idle_assets.cmake b/cmake/ui_idle_assets.cmake
+index 7f2b8e3..6c42b2b 100644
+--- a/cmake/ui_idle_assets.cmake
++++ b/cmake/ui_idle_assets.cmake
+@@ -84,6 +84,7 @@ if(KESTREL_UI_FONT OR KESTREL_UI_BACKGROUND)
+             "${_bf_tool}" "${_profile_wedge}" "${_ui_assets}"
+         DEPENDS "${_profile_wedge}" ${_idle_tool_inputs} ${_bf_tool_inputs}
+             "${PROJECT_SOURCE_DIR}/tools/ui_profiles_bake.py" "${PROJECT_SOURCE_DIR}/tools/ui_font_bake.py"
++            "${PROJECT_SOURCE_DIR}/tools/zh_chars.txt"
+             "${KESTREL_UI_FONT}" "${KESTREL_UI_BACKGROUND}" VERBATIM)
+     # Owns kestrel-ui-wedge-bake and profiles.stamp (with the 1280x720, 1920x1080 and
+     # menu-fonts trees the bake writes).
+diff --git a/display/sync_verified.hpp b/display/sync_verified.hpp
+index 08c133b..b227e07 100644
+--- a/display/sync_verified.hpp
++++ b/display/sync_verified.hpp
+@@ -59,9 +59,9 @@ inline const char* why_not(int mode, int bits, bool lead_in_step) {
+     if (allowed(mode, bits, lead_in_step)) return nullptr;
+     switch (mode) {
+     case kFollow:
+-        if (!(bits & kFollowTried)) return "not tried on this screen: Calibrate Screen";
+-        return "this screen blanked on it in calibration";
+-    case kLead: return "no mode of this screen is in step with the camera";
++        if (!(bits & kFollowTried)) return "此螢幕未試過：螢幕校準";
++        return "校準時此螢幕在此模式黑屏";
++    case kLead: return "此螢幕無模式與相機同步";
+     default: return "";
+     }
+ }
+diff --git a/dvr/stream_player.cpp b/dvr/stream_player.cpp
+index 8c2be0a..a8e85a0 100644
+--- a/dvr/stream_player.cpp
++++ b/dvr/stream_player.cpp
+@@ -125,8 +125,12 @@ void StreamPlayer::play_file(const std::string& name,uint64_t generation) {
+     while(track<mp4.track_count && mp4.track[track].object_type_indication!=MP4_OBJECT_TYPE_HEVC)++track;
+     if(track==mp4.track_count)throw std::runtime_error("This player requires an HEVC recording");
+     const auto& t=mp4.track[track];
+-    if(t.SampleDescription.video.width!=unsigned(width_) || t.SampleDescription.video.height!=unsigned(height_))
+-        throw std::runtime_error("Recording dimensions do not match the current display pipeline");
++    // CX10 r14: accept any recording format the decoder can handle
++    // (864p120, 1080p60, 720p, ...); only reject implausible dimensions
++    // beyond the display pipeline's capability as a safety bound.
++    if(!t.SampleDescription.video.width || !t.SampleDescription.video.height ||
++       t.SampleDescription.video.width>unsigned(width_) || t.SampleDescription.video.height>unsigned(height_))
++        throw std::runtime_error("Recording dimensions exceed the display pipeline capability");
+     if(!t.sample_count || !t.timescale || t.dsi_bytes<23)throw std::runtime_error("Recording has no playable video");
+     const auto* cfg=t.dsi;const unsigned length_bytes=(cfg[21]&3)+1;
+     std::vector<std::vector<uint8_t>> parameters;unsigned at=23;
+diff --git a/hud/hud_menu.cpp b/hud/hud_menu.cpp
+index f858136..5364d62 100644
+--- a/hud/hud_menu.cpp
++++ b/hud/hud_menu.cpp
+@@ -84,7 +84,7 @@ void OSD::draw_side_panel(int side, float x, float y, float w, float h, float u,
+     const float ring = 3 * u;
+ 
+     // ---- whose settings, and its sections ----
+-    px_text(side == 0 ? "GROUND UNIT" : "AIR UNIT", x + pad, y + pad + 14 * u, 15 * u, 0, T.accent, 1.0f);
++    px_text(side == 0 ? "地面端" : "天空端", x + pad, y + pad + 14 * u, 15 * u, 0, T.accent, 1.0f);
+     const std::vector<int> tabs = ui_side_tabs(side);
+     float tx = x + pad;
+     const float tab_base = y + pad + 52 * u;
+diff --git a/hud/osd_menu_rows.cpp b/hud/osd_menu_rows.cpp
+index 8938da9..697cb58 100644
+--- a/hud/osd_menu_rows.cpp
++++ b/hud/osd_menu_rows.cpp
+@@ -328,7 +328,7 @@ void OSD::startup_cal_offer(int arm) {
+     if (profile().calibrated()) return;
+     cal_mark_offered(fps);
+     printf("menu: new screen %s - calibration offered\n", screen_id_.c_str());
+-    open_cal_intro("New screen", now + kCalOfferMs);
++    open_cal_intro("新螢幕", now + kCalOfferMs);
+ }
+ 
+ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+@@ -363,7 +363,7 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+ 
+     // RADIO: Analog Receiver, Channel (where the link is; OK opens the channel
+     // page), Channel Hop, the VRX's own radio firmware.
+-    action("analog", "ENTER: START", analog_result_);
++    action("analog", "ENTER：開始", analog_result_);
+     {
+         // The page's state as every receiver's (ui/channel_controls.hpp): the
+         // scan with each channel's 30 s peak, judged by the region's rules.
+@@ -373,8 +373,8 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+         kestrel_ui::fill_channels(b.channels, cs, scan_peak_dbm, fresh,
+                                   kestrel_ui::channel_link_mhz(cs, osd_vars.radio_link.tx_freq),
+                                   link_view().chan_hop, chan_bw_mhz());
+-        action("channel", "ENTER: OPEN", "").text = kestrel_ui::channel_row_text(b.channels.current_mhz, b.channels.mode);
+-        kestrel_ui::channel_hop_control(b, linked, "Connect an air unit.");
++        action("channel", "ENTER：開啟", "").text = kestrel_ui::channel_row_text(b.channels.current_mhz, b.channels.mode);
++        kestrel_ui::channel_hop_control(b, linked, "連接天空端。");
+     }
+     {
+         Choices fw;
+@@ -389,19 +389,18 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+     setting("bg_video", bg_video_enabled ? 1 : 0, {{0, "OFF"}, {1, "ON"}}, false);
+     {
+         Choices sizes;
+-        for (int v = 60; v <= 100; v += 5) sizes.push_back({v, v >= 100 ? std::string("FULL") : text("%d%%", v)});
++        for (int v = 60; v <= 100; v += 5) sizes.push_back({v, v >= 100 ? std::string("完整") : text("%d%%", v)});
+         setting("picture_size", std::min(100, std::max(60, dev ? dev->picture_scale() / 5 * 5 : 100)), sizes, true);
+     }
+     setting("no_signal", no_signal_.load(),
+-            {{base::kNoSignalIdle, "IDLE SCREEN"}, {base::kNoSignalLast, "LAST PICTURE"}}, true)
+-        .choice_help = {"While no picture comes: back to the idle screen after 1.5 s, and into the picture again "
+-                        "with the first one.",
+-                        "While no picture comes: the last picture stays on the screen."};
++            {{base::kNoSignalIdle, "待機畫面"}, {base::kNoSignalLast, "最後畫面"}}, true)
++        .choice_help = {"無畫面時：1.5 秒後回待機畫面，第一張畫面來時再進入。",
++                        "無畫面時：最後畫面留在螢幕上。"};
+     {
+         const std::vector<ScreenModeOpt>& modes = screen_modes();
+         const std::string showing = dev && dev->has_output()
+             ? text("%dx%d @ %d Hz", dev->mode().w, dev->mode().h, (int)dev->mode().hz) : std::string("--");
+-        std::string help = "Showing " + showing + ". Auto picks the mode in step with the camera.";
++        std::string help = "顯示 " + showing + "。自動選與相機同步的模式。";
+         // The camera's rate on no listed mode, but on an unlisted one: say so -
+         // the smooth way on screens that take no Refresh Sync (with LEAD on it).
+         const int fps = g_camera_fps.load(std::memory_order_relaxed);
+@@ -411,14 +410,14 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+                 if (!o.unlisted && o.hz == fps && o.h == dev->mode().h) listed = true;
+             for (const ScreenModeOpt& o : modes)
+                 if (!listed && o.unlisted && !o.fast && o.hz == fps && o.h == dev->mode().h) {
+-                    help = text("Showing %s. The camera runs %d fps: %dx%d @ %d Hz* may show it smoothly.",
++                    help = text("顯示 %s。相機 %d fps：%dx%d @ %d Hz* 可能流暢顯示。",
+                                 showing.c_str(), fps, o.w, o.h, o.hz);
+                     break;
+                 }
+         }
+         if (modes.empty()) reading("screen_mode", "--", help);
+         else {
+-            Choices c{{0, "Auto"}};
++            Choices c{{0, "自動"}};
+             for (size_t i = 0; i < modes.size(); i++) c.push_back({(int)i + 1, screen_mode_label((int)i + 1)});
+             ReceiverControl& sm = setting("screen_mode", screen_mode_saved(), c, false);
+             sm.help = help;
+@@ -426,9 +425,9 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+             sm.choice_help.assign(c.size(), "");
+             for (size_t i = 0; i < modes.size(); i++)
+                 if (modes[i].fast)
+-                    sm.choice_help[i + 1] = "*FAST: drawn in that many ms at a faster listed mode's speed. OK tries it.";
++                    sm.choice_help[i + 1] = "*快速：以較快列出模式速度在該毫秒繪製，按 OK 試用。";
+                 else if (modes[i].unlisted)
+-                    sm.choice_help[i + 1] = "*: a standard timing this screen does not list. OK tries it.";
++                    sm.choice_help[i + 1] = "*：此螢幕未列出的標準時序，按 OK 試用。";
+         }
+     }
+     {
+@@ -443,8 +442,7 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+         Choices margins;
+         for (int ms = 0; ms <= 4; ms++) margins.push_back({ms, text("%d MS", ms)});
+         setting("sync_margin", rs.margin_us / 1000, margins, true).help =
+-            "Refresh Sync's refresh this much later. Fewer pictures miss their refresh (a hitch each), "
+-            "for that much latency: 2 MS, about a third fewer.";
++            "刷新同步延後這麼多刷新。較少畫面錯過刷新（每次一頓），代價是該延遲：2MS 約少三分之一。";
+     }
+     {
+         Choices modes;
+@@ -454,12 +452,10 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+         fm.choice_help.resize(kFrameModeCount);
+         for (int m = 0; m < kFrameModeCount; m++)
+             fm.choice_help[m] = m == kFrameSplit
+-                ? "Lowest latency: the top of the picture goes up before the bottom.\n"
+-                  "May tear in the middle on fast motion. No gain on a screen that buffers frames."
++                ? "延遲最低：畫面頂部先上、底部後上。\n快速移動可能中間撕裂，緩衝幀的螢幕無收益。"
+                 : m == kFrameWholeDecode
+-                ? "Highest latency, the most conservative: the decoder only gets\nwhole pictures."
+-                : "Low latency, whole pictures: slices are decoded as they land, and\n"
+-                  "only whole pictures go up. No tearing. The default.";
++                ? "延遲最高、最保守：解碼器僅收到整張畫面。"
++                : "低延遲、整張畫面：分條到達即解碼，僅整張畫面上屏。無撕裂，預設值。";
+     }
+ 
+     // DVR: what is recorded, where, the room left, and Format, as every
+@@ -479,14 +475,14 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+     if (platform::caps().wifi_ap) {
+         ReceiverControl& w = setting("wifi", wifi_ap_on() ? 1 : 0, {{0, "OFF"}, {1, "ON"}}, false);
+         w.help = wifi_ap_describe();
+-        w.warning = "Warning: Before enabling, plug an external antenna to the wifi uFL connector.";
++        w.warning = "警告：啟用前把外接天線插到 WiFi uFL 接頭。";
+     } else reading("wifi", "N/A");
+     {
+-        ReceiverControl& cal = action("calibrate_screen", "ENTER: START", "");
++        ReceiverControl& cal = action("calibrate_screen", "ENTER：開始", "");
+         if (!cal_summary_.empty())
+             cal.warning = cal_summary_;
+         else if (screen_id_.empty())
+-            cal.warning = "This screen sends no EDID ID, so nothing found could be kept for it.";
++            cal.warning = "此螢幕不送 EDID ID，找到的結果無法為它保留。";
+     }
+ 
+     // SERIAL: counted here from the telemetry stream the air unit relays,
+@@ -595,7 +591,7 @@ bool OSD::ui_own_apply(const std::string& id, int value) {
+                 !cal_offered((int)fps)) {
+                 cal_mark_offered((int)fps);
+                 printf("menu: no screen mode in step with the camera's %.0f fps - calibration offered\n", fps);
+-                open_cal_intro(text("Nothing in step with %.0f fps", fps), 0);
++                open_cal_intro(text("無模式與 %.0f fps 同步", fps), 0);
+             }
+         } else {
+             sync_confirm_ = true;
+@@ -629,7 +625,7 @@ bool OSD::ui_own_apply(const std::string& id, int value) {
+         // the format stops kestrel-gnd, and the picture with it (the flight
+         // controller's last word; one gone quiet while armed still counts).
+         const std::string said = format_card_.enter(kestrel_ui::monotonic_us(),
+-            DvrRecorder::instance().is_recording() ? "STOP RECORDING FIRST" : arm_seen_ == 1 ? "DISARM FIRST" : "");
++            DvrRecorder::instance().is_recording() ? "先停止錄影" : arm_seen_ == 1 ? "先上鎖" : "");
+         printf("menu: DVR > Format: %s\n", said.c_str());
+         return true;
+     }
+diff --git a/platform/ascent_panel.cpp b/platform/ascent_panel.cpp
+index 6f6b4d3..7f82bd1 100644
+--- a/platform/ascent_panel.cpp
++++ b/platform/ascent_panel.cpp
+@@ -81,6 +81,10 @@ PanelKey steadydigital_key(int fd, bool &ok) {
+ 
+ struct AscentPanel::Impl {
+     Fd adc, gpio, keys;
++    const char *adc_path = nullptr; // retry open in poll (see there)
++    uint16_t adc_address = 0;
++    uint8_t adc_register = 0;
++    board::Key (*decode)(uint16_t) = nullptr;
+     std::unique_ptr<BoxBeeper> beeper;
+     std::mutex mutex;
+     std::condition_variable wake;
+@@ -96,10 +100,12 @@ struct AscentPanel::Impl {
+                 keys.value = -1;
+             }
+             printf("panel: SteadyDigital keys=%s\n", keys.value >= 0 ? "ready" : "unavailable");
+-        } else if (!board_is(board::gnd485::compatible)) {
+-            printf("panel: no front panel known for this board\n");
+-        } else {
++        } else if (board_is(board::gnd485::compatible)) {
+             open_gnd485();
++        } else if (board_is(board::gnd401::compatible)) {
++            open_gnd401();
++        } else {
++            printf("panel: no front panel known for this board\n");
+         }
+         try {
+             inputs = std::thread([this] { poll(); });
+@@ -108,13 +114,21 @@ struct AscentPanel::Impl {
+             throw;
+         }
+     }
+-    void open_gnd485() {
+-        adc.value = open(board::gnd485::adc_device, O_RDWR | O_CLOEXEC);
++    void open_adc(const char *path, uint16_t address, uint8_t reg, board::Key (*decode_fn)(uint16_t)) {
++        adc_path = path;
++        adc_address = address;
++        adc_register = reg;
++        decode = decode_fn;
++        adc.value = open(path, O_RDWR | O_CLOEXEC);
+         // Prevent another Kestrel instance consuming the same ADC presses.
+         if (adc.value >= 0 && flock(adc.value, LOCK_EX | LOCK_NB) != 0) {
+             close(adc.value);
+             adc.value = -1;
+         }
++    }
++    void open_gnd485() {
++        open_adc(board::gnd485::adc_device, board::gnd485::adc_address, board::gnd485::adc_register,
++                 board::gnd485::decode);
+         for (unsigned i = 0; i < 64; ++i) {
+             Fd chip{open(("/dev/gpiochip" + std::to_string(i)).c_str(), O_RDONLY | O_CLOEXEC)};
+             gpiochip_info info{};
+@@ -136,6 +150,16 @@ struct AscentPanel::Impl {
+         printf("panel: ADC=%s LINK=%s beeper=%s\n", adc.value >= 0 ? "ready" : "unavailable",
+                gpio.value >= 0 ? "ready" : "unavailable", beeper->available() ? "ready" : "unavailable");
+     }
++    void open_gnd401() {
++        open_adc(board::gnd401::adc_device, board::gnd401::adc_address, board::gnd401::adc_register,
++                 board::gnd401::decode);
++        // No LINK GPIO on this board: the ADC ladder's 1800 mV key is the
++        // pairing key (Key::Link), and GPIO2 is VRX-only. The beeper is
++        // the same BoxBeeper as the Gnd485's (bsp/ascent.cpp).
++        beeper = std::make_unique<BoxBeeper>(bsp::board().beeper);
++        printf("panel: ADC=%s LINK=n/a beeper=%s\n", adc.value >= 0 ? "ready" : "unavailable",
++               beeper->available() ? "ready" : "unavailable");
++    }
+     ~Impl() { finish(); }
+     void finish() {
+         {
+@@ -151,20 +175,51 @@ struct AscentPanel::Impl {
+     void poll() {
+         PanelDebouncer adc_keys, link, gpio_keys;
+         bool adc_failed = false, gpio_failed = false, keys_failed = false;
++        int retry_tick = 0, retry_count = 0;
+         for (;;) {
+             {
+                 std::unique_lock<std::mutex> lock(mutex);
+                 if (wake.wait_for(lock, std::chrono::milliseconds(20), [this] { return stop; }))
+                     return;
+             }
++            // CX10 r28: the ADC node (/dev/i2c-1) can register after this
++            // process starts (deferred probe); a one-shot open failure used
++            // to kill every front-panel key incl. REC for the whole session
++            // (diag 2026-12-13: panel ADC=unavailable, no record toggle log,
++            // silent no-record). Retry the open every 200 ms (CX10 r49;
++            // was 1 s, which added up to ~1 s after the node appeared).
++            if (adc.value < 0 && adc_path) {
++                if (++retry_tick >= 10) {
++                    retry_tick = 0;
++                    const int fd = open(adc_path, O_RDWR | O_CLOEXEC);
++                    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0) {
++                        adc.value = fd;
++                        printf("panel: ADC recovered (%s)\n", adc_path);
++                        fflush(stdout);
++                    } else {
++                        // CX10 r29: say why, about every 10 s. Open failing
++                        // (node absent) and flock failing (another kestrel
++                        // instance holds the panel, e.g. an S62 restart
++                        // whose stop was incomplete) look identical from
++                        // outside -- dead keys, no log -- but need opposite
++                        // fixes.
++                        const int why = errno; // open or flock errno, before close
++                        if (fd >= 0)
++                            close(fd);
++                        if (++retry_count % 50 == 1)
++                            printf("panel: ADC still unavailable (%s: %s%s)\n", adc_path,
++                                   fd >= 0 ? "flock held by another instance: " : "open: ", strerror(why)),
++                                fflush(stdout);
++                    }
++                }
++            }
+             if (adc.value >= 0) {
+-                uint8_t reg = board::gnd485::adc_register, bytes[2]{};
+-                i2c_msg messages[] = {{board::gnd485::adc_address, 0, 1, &reg},
+-                                      {board::gnd485::adc_address, I2C_M_RD, 2, bytes}};
++                uint8_t reg = adc_register, bytes[2]{};
++                i2c_msg messages[] = {{adc_address, 0, 1, &reg}, {adc_address, I2C_M_RD, 2, bytes}};
+                 i2c_rdwr_ioctl_data transfer{messages, 2};
+                 const bool ok = ioctl(adc.value, I2C_RDWR, &transfer) == 2;
+                 report(ok, adc_failed, "ADC");
+-                push(adc_keys.sample(board::gnd485::decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
++                push(adc_keys.sample(decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
+             }
+             if (keys.value >= 0) {
+                 bool ok = false;
+diff --git a/screen/refresh_sync_menu.hpp b/screen/refresh_sync_menu.hpp
+index 74eabff..67f3d2e 100644
+--- a/screen/refresh_sync_menu.hpp
++++ b/screen/refresh_sync_menu.hpp
+@@ -81,14 +81,14 @@ inline std::string mode_advice(const std::vector<ModeFact>& modes, float fps, bo
+         if (!m.listed && (!other || m.hz > other->hz || (m.hz == other->hz && m.fast))) other = &m;
+     }
+     if (listed)
+-        return "Set Screen Mode to " + listed->label + (has_auto ? ", or to Auto, which picks it." : ".");
++        return "把螢幕模式設為 " + listed->label + (has_auto ? "，或設自動由它選。" : "。");
+     if (other)
+-        return "Pick " + other->label + " in Screen Mode" +
+-               (has_auto ? ", or Calibrate Screen: Auto then uses it." : ".");
+-    if (!calibrated) return "Calibrate Screen finds a mode this screen takes at the camera's rate, if there is one.";
++        return "在螢幕模式選 " + other->label +
++               (has_auto ? "，或螢幕校準：自動之後會用它。" : "。");
++    if (!calibrated) return "螢幕校準會找此螢幕在相機幀率可接受的模式（若有）。";
+     const std::string rates = lead_rates(modes);
+-    if (rates.empty()) return "Calibration found no mode of this screen in step with a camera rate.";
+-    return "This screen is in step at " + rates + ": set VIDEO > Video Mode to one of them.";
++    if (rates.empty()) return "校準未找到此螢幕與相機幀率同步的模式。";
++    return "此螢幕在 " + rates + " 同步：把影像模式設為其中之一。";
+ }
+ 
+ // Whether a Refresh Sync on now has nothing to hold: no mode the screen lists
+@@ -137,37 +137,36 @@ inline std::string sync_help(int mode, const SyncFacts& f) {
+     const int running = rs.mode;
+     std::string now;
+     if (live && mode == running && running)
+-        now = rs.holding ? " Holding now." : rs.why ? sync_text(" Now: %s.", rs.why) : "";
++        now = rs.holding ? " 目前保持中。" : rs.why ? sync_text(" 目前：%s。", rs.why) : "";
+     switch (mode) {
+     case sv::kFollow:
+         if (f.clock_follow) {
+             if (live && !display::in_step(hz, fps))
+-                return "Cannot hold here: the refresh is not the camera's rate or twice it. " +
++                return "此處無法保持：刷新不是相機幀率或其兩倍。" +
+                        mode_advice(f.modes, fps, f.calibrated, f.has_auto);
+-            if (live) return sync_text("The screen's clock follows the camera's %.2f fps, by a fraction of a percent.%s",
++            if (live) return sync_text("螢幕時鐘跟隨相機 %.2f fps，差不到百分之一。%s",
+                                        fps, now.c_str());
+-            return "The screen's clock follows the camera's, by a fraction of a percent.";
++            return "螢幕時鐘跟隨相機，差不到百分之一。";
+         }
+         if (live && fps > hz / 0.995f)
+-            return sync_text("Cannot hold: the camera's %.2f fps is faster than this screen's %.2f Hz.", fps, hz);
++            return sync_text("無法保持：相機 %.2f fps 快於此螢幕 %.2f Hz。", fps, hz);
+         if (live)
+-            return sync_text("The screen's frames follow the camera's: %.2f Hz run at %.2f Hz.%s", hz,
++            return sync_text("螢幕幀跟隨相機：%.2f Hz 以 %.2f Hz 運行。%s", hz,
+                              std::max(1.0f, std::floor(hz / fps + 1e-6f)) * fps, now.c_str());
+-        return "The screen's frames follow the camera's: the lowest latency, for screens that take it.";
++        return "螢幕幀跟隨相機：延遲最低，適用可接受的螢幕。";
+     case sv::kLead:
+         if (live && !display::in_step(hz, fps))
+-            return "Cannot hold here. " + mode_advice(f.modes, fps, f.calibrated, f.has_auto);
+-        if (live) return sync_text("The camera is held to this screen's %.2f Hz, which is left alone.%s", hz, now.c_str());
+-        return "The camera is held to the screen, which is left alone.";
++            return "此處無法保持。" + mode_advice(f.modes, fps, f.calibrated, f.has_auto);
++        if (live) return sync_text("相機被保持在此螢幕 %.2f Hz，螢幕不動。%s", hz, now.c_str());
++        return "相機被保持在螢幕，螢幕不動。";
+     case sv::kAuto: {
+         const int eff = sv::effective(sv::kAuto, sync_bits(f));
+         if (f.clock_follow && eff == sv::kFollow)
+-            return sync_text("Runs %s here: FOLLOW, seen on this screen, and LEAD where the screen's clock cannot reach "
+-                             "the camera's rate.", refresh_sync_label(running == sv::kLead ? sv::kLead : sv::kFollow));
+-        return sync_text("Runs %s here: FOLLOW where calibration saw this screen take it, else LEAD.",
++            return sync_text("此處運行 %s：FOLLOW（此螢幕已驗證），螢幕時鐘到不了相機幀率處用 LEAD。", refresh_sync_label(running == sv::kLead ? sv::kLead : sv::kFollow));
++        return sync_text("此處運行 %s：校準見此螢幕可接受處用 FOLLOW，否則 LEAD。",
+                          refresh_sync_label(eff));
+     }
+-    default: return "The screen keeps its own timing: the pictures land wherever its refresh is.";
++    default: return "螢幕保持自身時序：畫面落在刷新任意位置。";
+     }
+ }
+ 
+@@ -190,12 +189,12 @@ inline SyncRow sync_row(const SyncFacts& f) {
+             r.choices.push_back({m, refresh_sync_label(m)});
+             r.helps.push_back(sync_help(m, f));
+         } else {
+-            const char* why = m == sv::kLead && !f.lead_capable ? "the air unit does not hold its camera to a screen"
++            const char* why = m == sv::kLead && !f.lead_capable ? "天空端不把相機保持在螢幕"
+                                                                  : sv::why_not(m, bits, lead);
+             missing += sync_text("%s%s: %s", missing.empty() ? "" : "; ", refresh_sync_label(m), why);
+         }
+     }
+-    if (!missing.empty() && !r.helps.empty()) r.helps[0] = "Not offered here - " + missing + ".";
++    if (!missing.empty() && !r.helps.empty()) r.helps[0] = "此處不提供 - " + missing + "。";
+     r.value = sv::allowed(f.shown, bits, lead) ? f.shown : sv::kOff;
+     return r;
+ }
+diff --git a/system/air/camera.hpp b/system/air/camera.hpp
+index 85100ba..c3c5457 100644
+--- a/system/air/camera.hpp
++++ b/system/air/camera.hpp
+@@ -37,7 +37,7 @@ static const int   kEvCount        = 7;
+ // Scene. Captured off the wire from stock (cmd 0x01): Race = 0, Standard = 2.
+ // We used to send the menu index (0 = Standard, 1 = Race), i.e. both values
+ // wrong. The gap at 1 is presumably a scene this unit does not offer.
+-static const char* kSceneLabels[]  = { "Race", "Standard" };
++static const char* kSceneLabels[]  = { "競速", "標準" };
+ static const int   kSceneVals[]    = { 0, 2 };
+ static const int   kSceneCount     = 2;
+ // 3D DNR, sky cmd 0x1B. The stock goggle sends Off/Low/Mid/High/Auto as
+@@ -45,7 +45,7 @@ static const int   kSceneCount     = 2;
+ // 0 off, 1 its tuning bin's own noise reduction, 2/3/4 low/mid/high, and
+ // anything else as 1: stock's Off (1) left it on. Off is 0 here, which both
+ // turn off; Auto stays 5, the bin's.
+-static const char* kDnrLabels[]    = { "Off", "Low", "Mid", "High", "Auto" };
++static const char* kDnrLabels[]    = { "關", "低", "中", "高", "自動" };
+ static const int   kDnrVals[]      = { 0, 2, 3, 4, 5 };
+ static const int   kDnrCount       = 5;
+ // Anti-Flicker (sky cmd 0x1F) was here but is gone: stock's own Camera menu
+@@ -64,8 +64,8 @@ static const int   kWbLock         = 32;
+ static inline int  wb_kelvin(int i) { return i == kWbLock ? -1 : i <= 0 ? 0 : 3900 + i * 100; }
+ inline const char* wb_label(int i) {
+     static char buf[8];
+-    if (i == kWbLock) return "Lock";
+-    if (i <= 0) return "Auto";
++    if (i == kWbLock) return "鎖定";
++    if (i <= 0) return "自動";
+     snprintf(buf, sizeof(buf), "%dK", wb_kelvin(i));
+     return buf;
+ }
+@@ -83,7 +83,7 @@ static const int   kCamContrastMax = 10;
+ // 0 -> "Auto", anything else the number itself.
+ inline const char* cam_auto_label(int v) {
+     static char buf[8];
+-    if (v <= 0) return "Auto";
++    if (v <= 0) return "自動";
+     snprintf(buf, sizeof(buf), "%d", v);
+     return buf;
+ }
+diff --git a/tools/test/ascent_panel_test.cpp b/tools/test/ascent_panel_test.cpp
+index ac118fc..6621be7 100644
+--- a/tools/test/ascent_panel_test.cpp
++++ b/tools/test/ascent_panel_test.cpp
+@@ -130,5 +130,20 @@ int main() {
+             check(button.key == K::Link, "SteadyDigital PAIR is LINK");
+     }
+     check(tap_hold == 1, "SteadyDigital has exactly one tap/hold key");
++    // Gnd401 (CX10): eight ADC keys on I2C-1; ESC (600 mV) is Back and
++    // MATCH (1800 mV) is Link, never Back - the VRX table would swap
++    // both. No reading is the tap/hold key.
++    namespace g401 = bsp::ascent_panel::gnd401;
++    check(g401::decode(31 << 4) == K::Rec, "Gnd401 400mV REC");
++    check(g401::decode(47 << 4) == K::Back, "Gnd401 606mV BACK");
++    check(g401::decode(62 << 4) == K::Up, "Gnd401 799mV UP");
++    check(g401::decode(78 << 4) == K::Left, "Gnd401 1005mV LEFT");
++    check(g401::decode(93 << 4) == K::Right, "Gnd401 1199mV RIGHT");
++    check(g401::decode(109 << 4) == K::Ok, "Gnd401 1405mV OK");
++    check(g401::decode(124 << 4) == K::Down, "Gnd401 1598mV DOWN");
++    check(g401::decode(140 << 4) == K::Link, "Gnd401 1805mV LINK");
++    check(g401::decode(0) == K::None, "Gnd401 idle");
++    for (unsigned word = 0; word < 65536; ++word)
++        check(g401::decode(uint16_t(word)) != K::OkBack, "no Gnd401 reading is the tap/hold key");
+     puts("panel debounce, recovery, repeats, LINK, OkBack and per-board key map tests passed");
+ }
+diff --git a/tools/ui_font_bake.py b/tools/ui_font_bake.py
+index 58a4208..8a8e786 100644
+--- a/tools/ui_font_bake.py
++++ b/tools/ui_font_bake.py
+@@ -55,6 +55,8 @@ def main():
+     parser.add_argument("output", type=Path, help="Output canopy-font.kuf")
+     parser.add_argument("--license", type=Path, help="Font license (default: OFL.txt beside the TTF)")
+     parser.add_argument("--pixels", type=int, default=40, help="Native ink size (8..64 pixels)")
++    parser.add_argument("--cjk-font", type=Path, help="CJK font for zh glyphs")
++    parser.add_argument("--cjk-chars", type=Path, help="File of CJK chars to bake")
+     args = parser.parse_args()
+     if not 8 <= args.pixels <= 64:
+         parser.error("pixels must be 8..64")
+@@ -66,8 +68,15 @@ def main():
+         parser.error("Provide the source font's OFL license with --license")
+     font = ImageFont.truetype(str(args.font), pixels)
+     codes = list(range(32, 127)) + [0xB0, 0x2022, 0xE000, 0xE001, 0xE002]
++    cjk = {}
++    if args.cjk_font and args.cjk_chars:
++        cjk_font = ImageFont.truetype(str(args.cjk_font), pixels)
++        for char in args.cjk_chars.read_text(encoding="utf-8"):
++            if ord(char) >= 0x2E80 or 0xFF00 <= ord(char) <= 0xFFEF:
++                cjk[ord(char)] = cjk_font
++        codes = sorted(set(codes) | set(cjk))
+     chars = [chr(code) for code in codes]
+-    advances = [round(80 * pixels / 40 * 64) if code >= 0xE000 else round(font.getlength(char) * 64) for code, char in zip(codes, chars)]
++    advances = [round(80 * pixels / 40 * 64) if code >= 0xE000 else round(cjk.get(code, font).getlength(char) * 64) for code, char in zip(codes, chars)]
+     payload = bytearray(struct.pack("<4s5I", b"KUIF", 1, pixels, cell, baseline, len(codes)))
+     for code, char, advance in zip(codes, chars, advances):
+         if code >= 0xE000:
+@@ -75,15 +84,16 @@ def main():
+             payload.extend(struct.pack("<IIi", code, image.width, advance))
+             payload.extend(image.tobytes())
+             continue
+-        box = font.getbbox(char, anchor="ls")
++        glyph_font = cjk.get(code, font)
++        box = glyph_font.getbbox(char, anchor="ls")
+         width = max(16, (math.ceil(2 + max(advance / 64, box[2])) + 4 + 15) & ~15)
+         image = Image.new("L", (width, cell))
+-        ImageDraw.Draw(image).text((2, baseline), char, font=font, fill=255, anchor="ls")
++        ImageDraw.Draw(image).text((2, baseline), char, font=glyph_font, fill=255, anchor="ls")
+         payload.extend(struct.pack("<IIi", code, width, advance))
+         payload.extend(image.tobytes())
+     for code, a, advance in zip(codes, chars, advances):
+         for next_code, b, next_advance in zip(codes, chars, advances):
+-            kern = 0 if code >= 0xE000 or next_code >= 0xE000 else round(font.getlength(a + b) * 64) - advance - next_advance
++            kern = 0 if code >= 0xE000 or next_code >= 0xE000 or code in cjk or next_code in cjk else round(font.getlength(a + b) * 64) - advance - next_advance
+             payload.extend(struct.pack("<h", kern))
+     args.output.parent.mkdir(parents=True, exist_ok=True)
+     args.output.write_bytes(payload)
+diff --git a/tools/ui_profiles_bake.py b/tools/ui_profiles_bake.py
+index 61d5e98..06b201d 100644
+--- a/tools/ui_profiles_bake.py
++++ b/tools/ui_profiles_bake.py
+@@ -17,9 +17,13 @@ def main():
+     # Small glyph atlases are shared by both resolutions and UI-scale settings.
+     # The target loads only sizes it uses; no complete menu/theme copies per size.
+     for pixels in range(8, 49):
+-        subprocess.run([sys.executable, str(font_tool), str(a.font),
+-                        str(a.output/'menu-fonts'/f'font-{pixels}.kuf'),
+-                        '--pixels', str(pixels)], check=True)
++        cmd = [sys.executable, str(font_tool), str(a.font),
++               str(a.output/'menu-fonts'/f'font-{pixels}.kuf'),
++               '--pixels', str(pixels)]
++        if pixels == 40:  # zh CJK subset only in the canopy atlas; canvas() falls back to it
++            cmd += ['--cjk-font', '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
++                    '--cjk-chars', str(Path(__file__).with_name('zh_chars.txt'))]
++        subprocess.run(cmd, check=True)
+     for w, h in ((1280, 720), (1920, 1080)):
+         profile = a.output/f'{w}x{h}'
+         profile.mkdir(exist_ok=True)
+diff --git a/ui/channel_controls.hpp b/ui/channel_controls.hpp
+index 5e2c2fd..b5364cf 100644
+--- a/ui/channel_controls.hpp
++++ b/ui/channel_controls.hpp
+@@ -71,10 +71,10 @@ public:
+         const int mode=channel_mode(scan_.auto_mode!=0,auto_n,radio.chan_hop);
+         const int link=channel_link_mhz(scan_,radio.link.tx_freq);
+         control.text=channel_row_text(link,mode);
+-        control.hint="ENTER: OPEN";
+-        control.reason=fresh?"OK opens the live channel scan.":"Waiting for a channel scan from the radio.";
+-        if(!state.service.connected || !state.vrx.link_valid(now)) control.reason="Connect an air unit.";
+-        else if(!(radio.rf_caps&gnd::RF_CAP_CHAN)) control.reason="This radio does not expose channel selection.";
++        control.hint="ENTER：開啟";
++        control.reason=fresh?"按 OK 開啟即時頻道掃描。":"等待無線電頻道掃描。";
++        if(!state.service.connected || !state.vrx.link_valid(now)) control.reason="連接天空端。";
++        else if(!(radio.rf_caps&gnd::RF_CAP_CHAN)) control.reason="此無線電未提供頻道選擇。";
+         // Scan bars update at 14 Hz, numeric labels at a bounded rate in View.
+         auto& result=state.channels;
+         const int bw=std::max(1,int(std::lround(std::atof(gnd::bw_step_label(radio.link.bw_step)))));
+@@ -95,21 +95,21 @@ public:
+     // FIXED, saved, both ends moved (Channel Hop off with it).
+     std::string apply(const std::string& id,int value,const BackendState& state) {
+         const auto at=state.controls.find("channel");
+-        if(at==state.controls.end() || !at->second.enabled) throw std::runtime_error("Channel scan is unavailable");
++        if(at==state.controls.end() || !at->second.enabled) throw std::runtime_error("頻道掃描不可用");
+         // Channel Hop OFF on a picked channel: already off, the channel kept.
+-        if(id=="channel_hop" && !value && !state.channels.automatic) return "Channel Hop off: the link stays on its channel";
++        if(id=="channel_hop" && !value && !state.channels.automatic) return "頻道跳轉關：鏈路留在其頻道";
+         if(id=="channel_hop" || value<=0) {
+             const bool hop=id=="channel_hop" && value!=0;
+             if(!state.channels.auto_channels) throw std::runtime_error(channel_auto_text(state.channels));
+             radio_.set_channel_auto(hop);
+             if(!state.channels.automatic) radio_.search_channels();
+-            return hop?"Channel Hop on: the air unit hops by itself":"AUTO: the quietest allowed channel";
++            return hop?"頻道跳轉開：天空端自行跳轉":"AUTO：最安靜的允許頻道";
+         }
+         const auto& readings=state.channels.readings;
+         if(std::none_of(readings.begin(),readings.end(),[&](const auto& c){return c.mhz==value;}))
+-            throw std::runtime_error("Channel is no longer in the radio's scan");
++            throw std::runtime_error("頻道已不在無線電掃描中");
+         radio_.set_channel(value);
+-        return "Moving the link to "+std::to_string(value)+" MHz";
++        return  "移動鏈路到 "+std::to_string(value)+" MHz";
+     }
+ private:
+     gnd::Radio& radio_; gnd::ScanSample scan_{};
+diff --git a/ui/channel_page.hpp b/ui/channel_page.hpp
+index eb3e120..aa0cc1f 100644
+--- a/ui/channel_page.hpp
++++ b/ui/channel_page.hpp
+@@ -9,7 +9,7 @@ namespace kestrel_ui {
+ // The mode in force: -1 FIXED (a channel picked, or no automatic mode offered
+ // here), 0 AUTO, 1 AUTO HOP.
+ inline int channel_mode(bool automatic,int auto_channels,int hop) {return automatic && auto_channels>0 ? (hop?1:0) : -1;}
+-inline const char* channel_mode_name(int mode) {return mode==1?"AUTO HOP":mode==0?"AUTO":"FIXED";}
++inline const char* channel_mode_name(int mode) {return mode==1?"自動跳頻":mode==0?"AUTO":"固定";}
+ // RADIO > Channel's value: where the link is, and how it got there.
+ inline std::string channel_row_text(int mhz,int mode) {
+     return mhz>0?std::to_string(mhz)+" MHz  "+channel_mode_name(mode):"--";
+@@ -18,11 +18,11 @@ inline std::string channel_row_text(int mhz,int mode) {
+ // RADIO > Channel Hop's), what OK does from a picked channel, or why AUTO is
+ // not offered.
+ inline std::string channel_auto_text(const ChannelState& c) {
+-    if(c.country<0) return "AUTO   -   not available: set SYSTEM > Time Zone first";
+-    if(!c.auto_channels) return "AUTO   -   not available: no channel allowed in "+c.country_name;
++    if(c.country<0) return "AUTO   -   不可用：先設定系統時區";
++    if(!c.auto_channels) return  "AUTO   -   不可用：無允許頻道於 "+c.country_name;
+     const std::string n=std::to_string(c.auto_channels);
+-    if(c.mode==1) return "AUTO HOP   -   the air unit hops by itself on "+n+" allowed in "+c.country_name;
+-    return "AUTO   -   "+std::string(c.mode==0?"":"OK: ")+"the quietest of "+n+" allowed in "+c.country_name+" at link-up";
++    if(c.mode==1) return  "AUTO HOP   -   天空端自行跳轉於 "+n+ " 允許於 "+c.country_name;
++    return "AUTO   -   "+std::string(c.mode==0?"":"OK: ")+ "最安靜者於 "+n+ " 允許於 "+c.country_name+" 連線時";
+ }
+ // RADIO > Channel Hop, both receivers': ON is AUTO HOP, OFF plain AUTO (or a
+ // channel picked on the page, which turns it off). Offered where AUTO is;
+@@ -34,12 +34,12 @@ inline void channel_hop_control(BackendState& b,bool usable,const std::string& w
+     c.value=s.mode==1?1:0;
+     c.choices={{0,"OFF"},{1,"ON"}};
+     c.text=c.choices[size_t(c.value)].label;
+-    c.reason=!usable?why:s.country<0?"Set SYSTEM > Time Zone first: the air unit hops only on channels your country allows.":
+-             !s.auto_channels?"No channel is allowed in "+s.country_name+".":"";
++    c.reason=!usable?why:s.country<0?"先設定系統時區：天空端僅在國家允許頻道跳轉。":
++             !s.auto_channels? "無允許頻道於 "+s.country_name+".":"";
+     const std::string n=std::to_string(s.auto_channels);
+-    c.choice_help={"The link stays on one channel: AUTO's quietest at link-up, or the one picked on RADIO > Channel.",
+-                   "The air unit hops by itself on the "+n+" channels allowed in "+s.country_name+
+-                   ". Picking a channel on RADIO > Channel turns it off."};
++    c.choice_help={"鏈路留在單一頻道：連線時 AUTO 最安靜者，或無線電頻道所選。",
++                    "天空端自行跳轉於 "+n+ " 個允許頻道於 "+s.country_name+
++                   "。在無線電頻道選頻道會關閉它。"};
+ }
+ // The page's top right: where the link is now.
+ inline std::string channel_link_text(const ChannelState& c) {
+diff --git a/ui/controller.cpp b/ui/controller.cpp
+index 610de65..68eec37 100644
+--- a/ui/controller.cpp
++++ b/ui/controller.cpp
+@@ -115,17 +115,17 @@ void Controller::apply_live() {
+     auto& m = model_;
+     try {
+         if (m.backend.controls.count(m.edit_id_)) {
+-            if (!apply_receiver) throw std::runtime_error("Receiver controls are not connected");
++            if (!apply_receiver) throw std::runtime_error("接收控制未連接");
+             const auto& choices = m.backend.controls.at(m.edit_id_).choices;
+             const int index = m.setting(m.edit_id_);
+-            if (index < 0 || index >= int(choices.size())) throw std::runtime_error("Control choices changed");
++            if (index < 0 || index >= int(choices.size())) throw std::runtime_error("控制選項已變更");
+             m.feedback = apply_receiver(m.edit_id_, choices[index].value);
+         } else if (save_preferences) {
+             save_preferences(m.preferences());
+             m.feedback.clear();
+         }
+     } catch (const std::exception& error) {
+-        m.feedback = std::string("Not applied: ") + std::string(error.what()).substr(0, 80);
++        m.feedback = std::string( "未套用：") + std::string(error.what()).substr(0, 80);
+     }
+ }
+ void Controller::cancel_edit() {
+@@ -141,7 +141,7 @@ void Controller::cancel_edit() {
+     if (m.backend.controls.count(m.edit_id_)) m.receiver_preview_.erase(m.edit_id_);
+     else if (!m.edit_id_.empty()) m.set_setting(m.edit_id_, m.edit_original_);
+     m.pending_.erase(m.edit_id_);
+-    m.edit_id_.clear(); m.stage = MenuStage::Browse; m.feedback = "Change cancelled"; ++m.menu_version;
++    m.edit_id_.clear(); m.stage = MenuStage::Browse; m.feedback = "變更已取消"; ++m.menu_version;
+ }
+ void Controller::key(Key key, bool repeat) {
+     auto& m = model_;
+@@ -173,7 +173,7 @@ void Controller::key(Key key, bool repeat) {
+                 m.gallery_delete_name.clear();m.gallery_delete_chosen=false;
+                 if(remove)m.gallery_action_name.clear();
+                 if(remove)try {
+-                    if(!apply_receiver)throw std::runtime_error("Recording storage is not connected");
++                    if(!apply_receiver)throw std::runtime_error("錄影儲存未連接");
+                     m.feedback=apply_receiver("delete:"+name,0);
+                 }catch(const std::exception& e){m.feedback=e.what();}
+             }
+@@ -191,9 +191,9 @@ void Controller::key(Key key, bool repeat) {
+                     m.gallery_delete_name=m.gallery_action_name;
+                     m.gallery_delete_chosen=false;m.feedback.clear();
+                 } else if(!m.recording_export_available()) {
+-                    m.feedback="HUD export unavailable";
++                    m.feedback="HUD 匯出不可用";
+                 } else try {
+-                    if(!apply_receiver)throw std::runtime_error("Recording export is not connected");
++                    if(!apply_receiver)throw std::runtime_error("錄影匯出未連接");
+                     m.feedback=apply_receiver("export:"+m.gallery_action_name,0);
+                     m.gallery_action_name.clear();
+                 } catch(const std::exception& e) {m.feedback=e.what();}
+@@ -227,7 +227,7 @@ void Controller::key(Key key, bool repeat) {
+             if(key==Key::Enter && !clips.empty()) {
+                 m.gallery_selected=std::clamp(m.gallery_selected,0,last);
+                 try {
+-                    if(!apply_receiver)throw std::runtime_error("Playback is not connected");
++                    if(!apply_receiver)throw std::runtime_error("回放未連接");
+                     apply_receiver("play:"+clips[m.gallery_selected].name,0);
+                     set_scene(SceneMode::GalleryPlayback);
+                 } catch(const std::exception& e) {m.feedback=e.what();}
+@@ -284,7 +284,7 @@ void Controller::key(Key key, bool repeat) {
+                 if(scan.mode>=0) return;   // AUTO, or AUTO HOP (RADIO > Channel Hop), already
+             } else if(m.channel_mhz==scan.current_mhz && scan.mode<0) return;   // already fixed there
+             try {
+-                if(!apply_receiver) throw std::runtime_error("Receiver controls are not connected");
++                if(!apply_receiver) throw std::runtime_error("接收控制未連接");
+                 m.feedback=apply_receiver("channel",m.channel_mhz);
+             } catch(const std::exception& e) {m.feedback=e.what();}
+         }
+@@ -330,10 +330,10 @@ void Controller::key(Key key, bool repeat) {
+         } else if (key == Key::Enter) {
+             try {
+                 if (m.backend.controls.count(m.edit_id_)) {
+-                    if (!apply_receiver) throw std::runtime_error("Receiver controls are not connected");
++                    if (!apply_receiver) throw std::runtime_error("接收控制未連接");
+                     const auto& choices=m.backend.controls.at(m.edit_id_).choices;
+                     const int index=m.setting(m.edit_id_);
+-                    if (index<0 || index>=int(choices.size())) throw std::runtime_error("Control choices changed");
++                    if (index<0 || index>=int(choices.size())) throw std::runtime_error("控制選項已變更");
+                     m.feedback=apply_receiver(m.edit_id_,choices[index].value);
+                     m.receiver_preview_.erase(m.edit_id_);
+                 } else if (save_preferences) {
+@@ -346,7 +346,7 @@ void Controller::key(Key key, bool repeat) {
+             } catch (const std::exception& error) {
+                 if (m.backend.controls.count(m.edit_id_)) m.receiver_preview_.erase(m.edit_id_);
+                 else m.set_setting(m.edit_id_, m.edit_original_);
+-                m.feedback = std::string("Save failed; cancelled: ") + std::string(error.what()).substr(0, 80);
++                m.feedback = std::string( "儲存失敗；已取消：") + std::string(error.what()).substr(0, 80);
+             }
+             m.pending_.erase(m.edit_id_);
+             m.edit_id_.clear(); m.stage = MenuStage::Browse;
+@@ -399,7 +399,7 @@ void Controller::key(Key key, bool repeat) {
+             return;
+         }
+         try {
+-            if (!apply_receiver) throw std::runtime_error("Receiver controls are not connected");
++            if (!apply_receiver) throw std::runtime_error("接收控制未連接");
+             m.feedback=apply_receiver(menu[m.selected].id,0);
+         } catch (const std::exception& e) { m.feedback=e.what(); }
+     } else if (key == Key::Enter && menu[m.selected].editable) {
+diff --git a/ui/format_card_flow.hpp b/ui/format_card_flow.hpp
+index 13dc1b0..0b895c9 100644
+--- a/ui/format_card_flow.hpp
++++ b/ui/format_card_flow.hpp
+@@ -49,17 +49,17 @@ public:
+ 
+     // OK on the row. `busy`: why it cannot be now (recording, armed), or "".
+     std::string enter(uint64_t now_us, const std::string& busy) {
+-        if (formatting_) throw std::runtime_error("Formatting; the receiver restarts when it is done");
++        if (formatting_) throw std::runtime_error("格式化中；完成後接收機重啟");
+         if (!busy.empty()) { armed_until_us_ = 0; result_ = busy; throw std::runtime_error(busy); }
+         result_.clear();
+-        const std::string ask = "Erases everything on the " + info_.text + ". Press OK again within 5 seconds.";
++        const std::string ask =  "清除一切於 " + info_.text + "。5 秒內再按 OK。";
+         if (now_us >= armed_until_us_) {
+             info_ = Card::check();
+             checked_ = true;
+             if (!info_.ok) throw std::runtime_error(info_.text);
+             armed_at_us_ = now_us;
+             armed_until_us_ = now_us + uint64_t(Card::arm_ms) * 1000;
+-            return "Erases everything on the " + info_.text + ". Press OK again within 5 seconds.";
++            return  "清除一切於 " + info_.text + "。5 秒內再按 OK。";
+         }
+         if (now_us < armed_at_us_ + uint64_t(Card::gap_ms) * 1000) return ask;
+         armed_until_us_ = 0;
+@@ -78,13 +78,13 @@ public:
+         const bool ok = !checked_ || info_.ok;   // not looked at yet: OK checks it
+         c.enabled = ok && !formatting_;
+         const bool arm = armed(now_us);
+-        c.hint = formatting_ || !ok ? "" : arm ? "ENTER: ERASE ALL" : "ENTER: FORMAT";
++        c.hint = formatting_ || !ok ? "" : arm ? "ENTER：全部清除" : "ENTER：格式化";
+         c.text = formatting_ ? "FORMATTING" : c.hint;
+         c.reason = formatting_ ? "Formatting."
+                  : !checked_ ? result_
+-                 : arm ? "Erases everything on the " + info_.text + ". Press OK again within 5 seconds."
++                 : arm ?  "清除一切於 " + info_.text + "。5 秒內再按 OK。"
+                  : !result_.empty() ? result_
+-                 : info_.ok ? "This card: " + info_.text + "." : info_.text + ".";
++                 : info_.ok ?  "此卡：" + info_.text + "." : info_.text + ".";
+     }
+ 
+ private:
+diff --git a/ui/menu_rows.cpp b/ui/menu_rows.cpp
+index c6b2fc3..7f89aa9 100644
+--- a/ui/menu_rows.cpp
++++ b/ui/menu_rows.cpp
+@@ -3,6 +3,7 @@
+ #include "ui/region_controls.hpp"
+ #include <algorithm>
+ #include <cstdio>
++#include <utility>
+ 
+ namespace kestrel_ui {
+ namespace {
+@@ -55,10 +56,10 @@ int style_at(const UiPreferences& p, const HudCaps& caps) {
+ }
+ } // namespace
+ 
+-std::vector<HudStyleChoice> canopy_styles() { return {{"OFF", 0, false}, {"CANOPY", 1, true}}; }
+-std::vector<HudStyleChoice> vector_styles() { return {{"OFF", 0, false}, {"VECTOR", 1, false}}; }
++std::vector<HudStyleChoice> canopy_styles() { return {{"OFF", 0, false}, {"面板", 1, true}}; }
++std::vector<HudStyleChoice> vector_styles() { return {{"OFF", 0, false}, {"向量", 1, false}}; }
+ std::vector<HudStyleChoice> canopy_arena_styles() {
+-    return {{"OFF", 0, false}, {"CANOPY", 1, true}, {"ARENA", 2, false}, {"ARENA FULL", 3, false}};
++    return {{"OFF", 0, false}, {"面板", 1, true}, {"記憶體", 2, false}, {"記憶體已滿", 3, false}};
+ }
+ 
+ int hud_choice(const UiPreferences& p, const std::string& id, const HudCaps& caps) {
+@@ -97,33 +98,27 @@ std::vector<MenuRow> hud_rows(const UiPreferences& p, const HudCaps& caps) {
+     const int style = style_at(p, caps);
+     // On a canopy: what it reads and where from, said where the style is chosen.
+     const bool canopy = style >= 0 && style < int(caps.styles.size()) && caps.styles[size_t(style)].canopy;
+-    rows.push_back(choice("hud", "HUD Style", style, std::move(styles), canopy
+-        ? std::string("Battery, flight mode and GPS come from the flight controller (polled over MSP) and the "
+-                      "HUD's movement from the camera's IMU.\nLink quality is still read off Betaflight's OSD: "
+-                      "enable that element there.")
+-        : std::string("Which overlay is drawn over the video.")));
++    rows.push_back(choice("hud", "HUD 樣式", style, std::move(styles), canopy
++        ? std::string("電池、飛行模式與 GPS 來自飛控（MSP 輪詢），HUD 移動來自相機 IMU。\n鏈路品質仍讀 Betaflight OSD，請在那裡啟用該元素。")
++        : std::string("影像上繪製的覆蓋層。")));
+     if (caps.betaflight_assets)
+-        rows.push_back(choice("bf_osd", "Betaflight OSD", at("bf_osd"), off_on(), "Draw Betaflight's own OSD across the screen."));
++        rows.push_back(choice("bf_osd", "Betaflight OSD", at("bf_osd"), off_on(), "在畫面繪製 Betaflight OSD。"));
+     else {
+-        MenuRow row; row.id = "bf_osd"; row.name = "Betaflight OSD"; row.value = "ASSETS MISSING";
+-        row.help = "Install the generated Betaflight glyph atlas.";
++        MenuRow row; row.id = "bf_osd"; row.name = "Betaflight OSD"; row.value = "資源缺失";
++        row.help = "安裝產生的 Betaflight 字形圖集。";
+         rows.push_back(row);
+     }
+     if (p.hud != 0 && style < int(caps.styles.size()) && caps.styles[size_t(style)].canopy)
+-        rows.push_back(choice("per_cell", "Canopy Voltage", at("per_cell"), {"PER CELL", "PACK"},
+-            "The canopy's headline voltage: per cell reads the same on any pack size."));
+-    rows.push_back(choice("clock", "Clock", at("clock"), {"OFF", "IDLE ONLY 12H", "IDLE ONLY 24H", "ON 12H", "ON 24H"},
+-        "When the time is shown at the top of the screen, and how it is written."));
+-    rows.push_back(choice("dynamic", "Dynamic HUD", at("dynamic"), {"OFF", "SMALL", "MEDIUM", "EXTREME"},
+-        "Move the panels horizontally and vertically with the aircraft's camera IMU or flight-controller "
+-        "attitude, while keeping them level."));
+-    rows.push_back(external("trick_mode", "Trick Score",
+-        "Flips, rolls, spins and loops, read from the camera's IMU or the flight controller's, scored over the "
+-        "picture: tricks within 2.5 s of each other make a combo. AUTO scores only while armed; ON scores "
+-        "disarmed too, for the bench."));
+-    rows.push_back(external("trick_library", "Trick Library",
+-        "Every trick the score reads: a quad flying it, how it is flown, its points, and how often you have "
+-        "landed it."));
++        rows.push_back(choice("per_cell", "面板電壓", at("per_cell"), {"每節", "整包"},
++            "面板主電壓：每節顯示不隨電池節數改變。"));
++    rows.push_back(choice("clock", "時鐘", at("clock"), {"OFF", "僅待機 12H", "僅待機 24H", "開啟 12H", "開啟 24H"},
++        "畫面頂部顯示時間的時機與格式。"));
++    rows.push_back(choice("dynamic", "動態 HUD", at("dynamic"), {"OFF", "小", "中", "極致"},
++        "面板隨相機 IMU 或飛控姿態水平與垂直移動，並保持水平。"));
++    rows.push_back(external("trick_mode", "技巧分數",
++        "翻滾、橫滾、旋轉與筋斗，讀相機或飛控 IMU 計分顯示於畫面：2.5 秒內的動作組成連招。AUTO 僅解鎖時計分；ON 未解鎖也計分，供桌面測試。"));
++    rows.push_back(external("trick_library", "技巧庫",
++        "計分讀取的每個動作：示範飛行、飛法、分數與完成次數。"));
+     return rows;
+ }
+ 
+@@ -153,7 +148,7 @@ std::vector<Ways> ways(bool can_beep, bool can_show) {
+ }
+ std::vector<std::string> way_names(const std::vector<Ways>& w) {
+     std::vector<std::string> out;
+-    for (const Ways& x : w) out.push_back(!x.beep && !x.screen ? "OFF" : x.beep && x.screen ? "BOTH" : x.beep ? "BEEP" : "SCREEN");
++    for (const Ways& x : w) out.push_back(!x.beep && !x.screen ? "OFF" : x.beep && x.screen ? "兩者" : x.beep ? "蜂鳴" : "螢幕");
+     return out;
+ }
+ int way_at(const std::vector<Ways>& w, bool beep, bool screen) {
+@@ -174,8 +169,8 @@ void set_bit(int& bits, int bit, bool on) { bits = on ? bits | bit : bits & ~bit
+ struct BeepRow { const char* id; const char* name; int bit; const char* help; };
+ // Sounds only (OFF or BEEP), with a beeper.
+ const BeepRow kBeepRows[] = {
+-    {"beep_keys", "Key Press", kBeepKeys, "A click for each key pressed, BIND's too."},
+-    {"beep_link", "Pairing Tones", kBeepPairing, "The pairing window's tones: binding, bound, and failed."},
++    {"beep_keys", "按鍵音", kBeepKeys, "每次按鍵發出滴聲，配對鍵也一樣。"},
++    {"beep_link", "配對音", kBeepPairing, "配對視窗音效：配對中、已配對與失敗。"},
+ };
+ }  // namespace
+ 
+@@ -226,43 +221,36 @@ std::vector<MenuRow> alerts_rows(const UiPreferences& p, const HudCaps& caps, bo
+     // Each warning under the side it is about: the air unit's (the quad's
+     // flight pack, which it runs off), the ground unit's own, and the rest.
+     if (const auto w = craft_ways(caps, beeper); w.size() > 1) {
+-        heading("AIR UNIT");
+-        rows.push_back(choice("alert_craft_battery", "Battery", at("alert_craft_battery"), way_names(w),
+-            "When the quad's flight pack runs low, and again when critical, as its flight controller says: set in "
+-            "Betaflight (its warning cell voltages), read from its OSD's battery warning or over MSP. BEEP sounds the alarm; "
+-            "SCREEN turns the canopy's voltage and CELL track amber, then red and blinking, with LOW BATT or "
+-            "LAND NOW."));
++        heading("天空端");
++        rows.push_back(choice("alert_craft_battery", "電池", at("alert_craft_battery"), way_names(w),
++            "飛行電池低電量與危急時警告，依飛控判定：在 Betaflight 設定警告電壓，讀 OSD 電池警告或 MSP。蜂鳴發出警報；螢幕使面板電壓與 CELL 軌變黃、再變紅閃爍，顯示 LOW BATT 或 LAND NOW。"));
+     }
+     if (caps.receiver_battery) {
+-        heading("GROUND UNIT");
+-        rows.push_back(choice("alert_receiver_battery", "Battery", at("alert_receiver_battery"),
++        heading("地面端");
++        rows.push_back(choice("alert_receiver_battery", "電池", at("alert_receiver_battery"),
+             way_names(receiver_ways(beeper)),
+-            "When this receiver's own pack runs low (amber) and critical (red), as judged from Battery Type and "
+-            "Battery Cells below. BEEP sounds the alarm; SCREEN colours its supply on the HUD."));
+-        rows.push_back(choice("battery", "Battery Type", at("battery"), {"LIPO", "LI-ION"},
+-            "This ground unit's own pack, for its low-battery warning: LiPo amber at 3.5 V a cell, red at 3.3 V; "
+-            "Li-ion amber at 3.3 V, red at 3.1 V."));
+-        rows.push_back(choice("battery_cells", "Battery Cells", at("battery_cells"), {"AUTO", "1S", "2S", "3S", "4S", "5S", "6S"},
+-            "Cells in this ground unit's pack. AUTO guesses from the voltage, which a low Li-ion pack can fool "
+-            "(a flat 4S reads as a healthy 3S): set it for Li-ion."));
+-        std::string help = "Offset added to the receiver's supply voltage reading to match a multimeter.";
++            "眼鏡自身電池低電量（黃）與危急（紅）時警告，依下方電池類型與節數判定。蜂鳴發出警報；螢幕使 HUD 供電變色。"));
++        rows.push_back(choice("battery", "電池類型", at("battery"), {"LIPO", "LI-ION"},
++            "眼鏡自身電池，供低電量警告：LiPo 每節 3.5V 黃、3.3V 紅；鋰離子 3.3V 黃、3.1V 紅。"));
++        rows.push_back(choice("battery_cells", "電池節數", at("battery_cells"), {"AUTO", "1S", "2S", "3S", "4S", "5S", "6S"},
++            "眼鏡電池節數。AUTO 依電壓猜測，低電量鋰離子可能誤判（沒電的 4S 讀成健康的 3S）：鋰離子請手動設定。"));
++        std::string help = "加到眼鏡供電電壓讀值的偏移，用來對齊電表。";
+         if (caps.supply_mv > 0) {
+             char h[80];
+-            std::snprintf(h, sizeof(h), "Supply calibration offset (raw %.2fV -> %.2fV).", caps.supply_mv / 1000.0f,
++            std::snprintf(h, sizeof(h), "供電校準偏移（原始 %.2fV -> %.2fV）。", caps.supply_mv / 1000.0f,
+                           std::max(0, caps.supply_mv + p.voltage_offset_mv) / 1000.0f);
+             help = h;
+         }
+-        rows.push_back(choice("voltage_offset", "Voltage Offset", at("voltage_offset"), offsets(caps.supply_mv), help));
++        rows.push_back(choice("voltage_offset", "電壓偏移", at("voltage_offset"), offsets(caps.supply_mv), help));
+     }
+-    heading("OTHER");
++    heading("其他");
+     if (caps.link_edge_warning)
+-        rows.push_back(choice("link_edge_warning", "Link", at("link_edge_warning"), {"OFF", "SCREEN"},
+-            "The screen's edge amber for a weak link, red for a very weak link or stalled video."));
+-    rows.push_back(choice("alert_recording", "Recording", at("alert_recording"), way_names(recording_ways(beeper)),
+-        "BEEP: one beep when a recording starts, two when it ends, three when one would not start. SCREEN: REC "
+-        "and its running time, small, at the bottom centre while recording."));
++        rows.push_back(choice("link_edge_warning", "鏈路", at("link_edge_warning"), {"OFF", "螢幕"},
++            "鏈路弱時螢幕邊緣變黃，很弱或影像停滯時變紅。"));
++    rows.push_back(choice("alert_recording", "錄影", at("alert_recording"), way_names(recording_ways(beeper)),
++        "蜂鳴：錄影開始一聲、結束兩聲、無法開始三聲。螢幕：錄影時底部中央小字顯示 REC 與錄影時間。"));
+     if (beeper)
+-        for (const BeepRow& r : kBeepRows) rows.push_back(choice(r.id, r.name, at(r.id), {"OFF", "BEEP"}, r.help));
++        for (const BeepRow& r : kBeepRows) rows.push_back(choice(r.id, r.name, at(r.id), {"OFF", "蜂鳴"}, r.help));
+     return rows;
+ }
+ 
+@@ -271,24 +259,24 @@ std::vector<MenuRow> display_rows(const UiPreferences& p, const DisplayCaps& cap
+     std::vector<std::string> themes, scales;
+     for (int i = 0; i < hud_theme_count(); ++i) themes.push_back(hud_theme_at(i).name);
+     for (int i = 5; i <= 20; ++i) scales.push_back(std::to_string(i / 10) + "." + std::to_string(i % 10) + "x");
+-    rows.push_back(choice("theme", "Theme", display_choice(p, "theme"), std::move(themes), "Which hues carry which meaning."));
+-    rows.push_back(external("bg_video", "Background Video", "Play the idle scene when nothing is linked."));
+-    rows.push_back(external("picture_size", "Picture Size", "Shrink the whole picture if your optics clip the edges."));
+-    rows.push_back(choice("ui_scale", "UI Scaling", display_choice(p, "ui_scale"), std::move(scales),
+-        "Size of the HUD's type and the menu's contents. The panels stay put."));
+-    if (caps.no_signal) rows.push_back(external("no_signal", "No Signal", "What the screen shows when the video stops."));
+-    MenuRow advanced; advanced.id = advanced.name = "ADVANCED"; advanced.heading = true;
++    rows.push_back(choice("theme", "主題", display_choice(p, "theme"), std::move(themes), "各色相代表的意義。"));
++    rows.push_back(external("bg_video", "背景影像", "未連線時播放待機畫面。"));
++    rows.push_back(external("picture_size", "畫面大小", "光學邊緣被裁切時縮小整個畫面。"));
++    rows.push_back(choice("ui_scale", "介面縮放", display_choice(p, "ui_scale"), std::move(scales),
++        "HUD 字體與選單內容大小，面板位置不變。"));
++    if (caps.no_signal) rows.push_back(external("no_signal", "無訊號", "影像停止時螢幕顯示什麼。"));
++    MenuRow advanced; advanced.id = advanced.name = "進階"; advanced.heading = true;
+     rows.push_back(advanced);
+     // Runs over the picture (hud/osd_calibrate.cpp); Screen Mode Auto and Refresh
+     // Sync then use what it confirmed.
+     if (caps.calibrate_screen)
+-        rows.push_back(external("calibrate_screen", "Calibrate Screen",
+-            "Finds the refresh rates this screen shows, so the video can be in step with the camera."));
+-    rows.push_back(external("screen_mode", "Screen Mode", "The screen's resolution and refresh rate."));
+-    if (caps.refresh_sync) rows.push_back(external("refresh_sync", "Refresh Sync", "The screen's refresh timed to the camera's pictures."));
++        rows.push_back(external("calibrate_screen", "螢幕校準",
++            "找出此螢幕支援的刷新率，使影像與相機同步。"));
++    rows.push_back(external("screen_mode", "螢幕模式", "螢幕解析度與刷新率。"));
++    if (caps.refresh_sync) rows.push_back(external("refresh_sync", "刷新同步", "螢幕刷新與相機畫面對齊時機。"));
+     if (caps.refresh_sync && caps.sync_margin)
+-        rows.push_back(external("sync_margin", "Sync Margin", "Refresh Sync's refresh this much later."));
+-    rows.push_back(external("frame_mode", "Frame Mode", "How pictures go from the radio to the screen."));
++        rows.push_back(external("sync_margin", "同步餘量", "刷新同步延後這麼多刷新。"));
++    rows.push_back(external("frame_mode", "幀模式", "畫面從無線電到螢幕的方式。"));
+     return rows;
+ }
+ 
+@@ -296,141 +284,122 @@ std::vector<MenuRow> system_rows(int zone, const SystemCaps& caps, const UiPrefe
+     std::vector<MenuRow> rows;
+     auto heading = [&](const char* name) { MenuRow h; h.id = h.name = name; h.heading = true; rows.push_back(h); };
+     auto at = [&](const char* id) { return hud_choice(p, id, hud); };
+-    rows.push_back(external("wifi", "WiFi AP", "The VRX's own WiFi access point, for the phone view."));
++    rows.push_back(external("wifi", "WiFi 熱點", "眼鏡自身 WiFi 熱點，供手機觀看。"));
+     // Only where it keeps logs on the card: that is all it does.
+     if (hud.card_logs)
+-        rows.push_back(choice("debug", "Debug", at("debug"), off_on(),
+-            "Keep logs on the card beside the recordings: this receiver's, the radio's frame by frame, "
+-            "and the air unit's flight logs."));
++        rows.push_back(choice("debug", "除錯", at("debug"), off_on(),
++            "在卡上錄影旁保留日誌：眼鏡、無線電逐幀與天空端飛行日誌。"));
+     if (hud.fps_counter)
+-        rows.push_back(choice("fps_counter", "FPS Counter", at("fps_counter"), off_on(),
+-            "Show the screen's frame rate and its slowest frame of the last second in the top right corner, "
+-            "menu open or not."));
+-    heading("WHERE YOU FLY");
+-    rows.push_back(external("licence", "Amateur Licence",
+-        "Whether you hold an amateur radio licence. With it, the amateur band of your country's ITU region "
+-        "reads OK on the channel page; your licence sets the power."));
+-    MenuRow area = external("area", "Area",
+-        "Where you fly, starting with the part of the world. Sets the clock and which channels the channel "
+-        "page allows.");
+-    if (caps.web_region) area.help += " Or set it from a phone, on the VRX's web page.";
++        rows.push_back(choice("fps_counter", "FPS 計數", at("fps_counter"), off_on(),
++            "右上角顯示螢幕幀率與過去一秒最慢幀，選單開啟與否都顯示。"));
++    heading("飛行地區");
++    rows.push_back(external("licence", "業餘無線電執照",
++        "是否持有業餘無線電執照。有執照時，所在 ITU 區域業餘頻段在頻道頁顯示可用；功率依執照。"));
++    MenuRow area = external("area", "地區",
++        "飛行地區，先選世界區域。設定時鐘與頻道頁允許的頻道。");
++    if (caps.web_region) area.help += " 或用手機在眼鏡網頁設定。";
+     rows.push_back(area);
+-    rows.push_back(external("country", "Country", "The country you fly in: its rules for the radio's channels."));
++    rows.push_back(external("country", "國家", "飛行國家：無線電頻道規則。"));
+     if (region_timezone_listed(zone))
+-        rows.push_back(external("timezone", "Timezone",
+-            "Which of the country's time zones the clock shows. The channel rules are the country's either way."));
++        rows.push_back(external("timezone", "時區",
++            "時鐘顯示該國哪個時區，頻道規則仍依國家。"));
++    heading("時間");
++    rows.push_back(external("clock_hour", "小時",
++        "設定眼鏡時鐘小時（0-23），立即生效並寫入 RTC。"));
++    rows.push_back(external("clock_minute", "分鐘",
++        "設定眼鏡時鐘分鐘（0-59），立即生效並寫入 RTC。"));
+     // What can only be read, last.
+-    heading("INFO");
+-    rows.push_back(external("build", "Build", "When this receiver application was built."));
+-    rows.push_back(external("version", "Version", "The receiver application version and source revision."));
+-    rows.push_back(external("decoder", "Decoder", "The hardware video decoder."));
++    heading("資訊");
++    rows.push_back(external("build", "建置", "此接收程式建置時間。"));
++    rows.push_back(external("version", "版本", "接收程式版本與原始碼修訂。"));
++    rows.push_back(external("decoder", "解碼器", "硬體影像解碼器。"));
+     return rows;
+ }
+ 
+ std::vector<MenuRow> video_rows(const VideoCaps& caps) {
+     std::vector<MenuRow> rows;
+-    rows.push_back(external("Video Mode", "Video Mode", "The picture the air unit sends: its size and rate."));
+-    rows.push_back(external("Max Bitrate", "Max Bitrate",
+-        "Cap on the video bitrate. AUTO follows the link. A cap below it gives a steadier picture and less time "
+-        "on the air per frame. fpvOS air units only."));
++    rows.push_back(external("Video Mode", "影像模式", "天空端送出的畫面：尺寸與幀率。"));
++    rows.push_back(external("Max Bitrate", "最大位元率",
++        "影像位元率上限。AUTO 跟隨鏈路，較低上限畫面較穩、每幀占用空中時間較少。僅 fpvOS 天空端。"));
+     if (caps.strips)
+-        rows.push_back(external("Strips", "Strips",
+-            "Each picture sent as strips of rows, the top one out of the air unit's encoder sooner: lower latency. "
+-            "More strips: lower still, but less detail in each and more joins where they meet. OFF: whole pictures."));
++        rows.push_back(external("Strips", "分條",
++            "每張畫面分條送出，頂部條較早離開天空端編碼器：延遲較低。分條越多延遲越低，但細節較少、接縫較多。OFF 為整張畫面。"));
+     if (caps.max_exposure)
+-        rows.push_back(external("Max Exposure", "Max Exposure",
+-            "Longest exposure the camera's auto exposure may use. Shorter: less motion blur and a fresher picture, "
+-            "the gain making up the light, so more grain when dark. OFF: the camera's own (the P1 Air: 10 ms indoors)."));
++        rows.push_back(external("Max Exposure", "最大曝光",
++            "相機自動曝光可用最長曝光。較短：動態模糊較少、畫面較新，增益補光，暗處噪點較多。OFF 為相機自身（P1 Air 室內 10ms）。"));
+     if (caps.anti_flicker)
+-        rows.push_back(external("Anti-Flicker", "Anti-Flicker",
+-            "Stops mains lighting from flickering or banding in the picture by holding the camera's exposure at "
+-            "whole mains half-cycles. Pick your mains frequency (50 Hz: Europe, most of Asia; 60 Hz: the Americas). "
+-            "Latency: none on the P1 Air and AIO, which only shorten the exposure; the Ascent Lite lengthens a short "
+-            "one to a half-cycle indoors: up to 4 ms more at 60 Hz, 5 ms at 50 Hz, and more motion blur. No effect "
+-            "in bright light, or with Max Exposure under 10 ms (50 Hz) or 8 ms (60 Hz)."));
+-    for (const char* name : {"Rotate", "Scene", "EV", "White Balance", "Saturation", "Contrast", "Sharpness",
+-                             "3D DNR", "Focus Mode"})
+-        if (caps.scene || std::string(name) != "Scene")
+-            rows.push_back(external(name, name, "Changes the air unit's camera."));
++        rows.push_back(external("Anti-Flicker", "防閃爍",
++            "把相機曝光固定在市電半週期整數倍，避免市電照明閃爍或條紋。選市電頻率（50Hz：歐洲、亞洲多數；60Hz：美洲）。延遲：P1 Air 與 AIO 無，僅縮短曝光；Ascent Lite 室內把短曝光拉長到半週期：60Hz 最多多 4ms、50Hz 多 5ms，動態模糊較多。亮光或最大曝光低於 10ms（50Hz）/8ms（60Hz）時無效。"));
++    for (const auto& [id, name] : {std::pair<const char*, const char*>{"Rotate", "旋轉"}, {"Scene", "場景"},
++                                   {"EV", "EV"}, {"White Balance", "白平衡"}, {"Saturation", "飽和度"},
++                                   {"Contrast", "對比"}, {"Sharpness", "銳利度"}, {"3D DNR", "3D DNR"},
++                                   {"Focus Mode", "對焦模式"}})
++        if (caps.scene || std::string(id) != "Scene")
++            rows.push_back(external(id, name, "變更天空端相機設定。"));
+     return rows;
+ }
+ 
+ std::vector<MenuRow> radio_rows(const RadioCaps& caps) {
+     std::vector<MenuRow> rows;
+     if (caps.analog)
+-        rows.push_back(external("analog", "Analog Receiver",
+-            "Turns this VRX into an analog 5.8 GHz receiver (AnalogAscention). Back to HD in its menu returns here, "
+-            "and so does a restart unless its Start-up is REMEMBER. The radio's firmware is not changed: the analog "
+-            "one runs from RAM."));
+-    const MenuRow firmware = external("radio_firmware", "VRX Radio Firmware", caps.firmware_switch
+-        ? "This VRX's own radio firmware: STOCK, or OPEN8030 (open source) when it is installed. The air unit's is "
+-          "not changed. Enter applies it: the radio restarts, the picture is back in ~10 s."
+-        : "This VRX's own radio firmware. The air unit's is not changed.");
++        rows.push_back(external("analog", "類比接收",
++            "把眼鏡變成類比 5.8GHz 接收機（AnalogAscention）。在其選單回 HD 或重開機即返回，除非啟動設定為 REMEMBER。不變更無線電韌體：類比版在 RAM 執行。"));
++    const MenuRow firmware = external("radio_firmware", "眼鏡無線電韌體", caps.firmware_switch
++        ? "眼鏡自身無線電韌體：STOCK，或已安裝的 OPEN8030（開源）。不變更天空端。按 Enter 套用：無線電重啟，約 10 秒畫面回來。"
++        : "眼鏡自身的無線電韌體，不變更天空端。");
+     if (!caps.linked) {
+         // Binding is how an air unit becomes associated in the first place;
+         // a firmware that does not link is the time to switch.
+-        rows.push_back(external("bind", "Bind",
+-            "Pairs this VRX with an air unit. Put the air unit in its pairing mode first: hold its bind button "
+-            "until the LED turns red."));
++        rows.push_back(external("bind", "配對",
++            "眼鏡與天空端配對。先讓天空端進配對模式：長按配對鍵直到 LED 變紅。"));
+         rows.push_back(firmware);
+         return rows;
+     }
+     if (caps.channel)
+-        rows.push_back(external("channel", "Channel",
+-            "Where the link sits, what is on every channel and what your country allows. With SYSTEM > Time Zone "
+-            "set: AUTO takes the quietest allowed channel when the link connects."));
++        rows.push_back(external("channel", "頻道",
++            "鏈路所在頻道、各頻道占用與國家允許範圍。設定系統時區後，AUTO 在連線時選最安靜的允許頻道。"));
+     if (caps.channel)
+-        rows.push_back(external("channel_hop", "Channel Hop",
+-            "ON: the air unit hops by itself on the channels your country allows (SYSTEM > Time Zone). Picking a "
+-            "channel on RADIO > Channel turns it off."));
++        rows.push_back(external("channel_hop", "頻道跳轉",
++            "ON：天空端在國家允許頻道自行跳轉（系統時區）。在無線電頻道選頻道會關閉它。"));
+     if (caps.power) {
+-        rows.push_back(external("power_mode", "TX Power Mode",
+-            "FIXED holds the TX Power level. AUTO lets the link ask the air unit for what it needs, up to that level."));
+-        rows.push_back(external("power", "TX Power",
+-            "Radio output. More reaches further and runs hotter. In AUTO, the most it may use: the air unit asks "
+-            "for no more than this."));
++        rows.push_back(external("power_mode", "功率模式",
++            "FIXED 固定發射功率。AUTO 讓鏈路向天空端要求所需功率，上限為該等級。"));
++        rows.push_back(external("power", "發射功率",
++            "無線電輸出。越大距離越遠、越熱。AUTO 時為可用上限，天空端要求不超過此值。"));
+     }
+     if (caps.max_mcs)
+-        rows.push_back(external("max_mcs", "Max MCS", "The highest receive MCS allowed by Open8030."));
++        rows.push_back(external("max_mcs", "最大 MCS", "Open8030 允許的最高接收 MCS。"));
+     if (caps.max_bw)
+-        rows.push_back(external("max_bw", "Max Bandwidth", caps.open8030
+-            ? "How wide the video link may go; below it the link picks its width from the signal. 40 on a strong "
+-              "link: more bitrate, a shorter radio frame, less range. Narrower reaches further. Enter applies it, "
+-              "no restart."
+-            : "How wide the video link may go. 40 widens it on a strong link: more bitrate, a shorter radio frame, "
+-              "less range. 20 reaches further. Enter applies it: the radio restarts, the picture is back in ~10 s."));
++        rows.push_back(external("max_bw", "最大頻寬", caps.open8030
++            ? "影像鏈路可多寬；低於上限時鏈路依訊號選寬度。強訊號 40：位元率較高、無線電幀較短、距離較短。較窄距離較遠。按 Enter 套用，不重啟。"
++            : "影像鏈路可多寬。強訊號 40 會升寬：位元率較高、無線電幀較短、距離較短。20 距離較遠。按 Enter 套用：無線電重啟，約 10 秒畫面回來。"));
+     rows.push_back(firmware);
+     if (caps.link_profile)
+-        rows.push_back(external("link_profile", "Link Profile",
+-            "LOW LATENCY drops the rate at the first errored frames: steady latency, a softer picture indoors. "
+-            "QUALITY follows the signal and lets resends repair what is lost: the most picture, latency varies "
+-            "more. BALANCED, the default: as QUALITY, at most MCS 8 at 40 MHz. Applied at once, no restart."));
+-    rows.push_back(external("standby", "Auto Standby", "Force the air unit's low-power standby on or off for now."));
++        rows.push_back(external("link_profile", "鏈路模式",
++            "低延遲在最初錯誤幀就降速：延遲穩定，室內畫面較軟。品質跟隨訊號並以重送修復遺失：畫面最好，延遲變化較大。平衡為預設：同品質，40MHz 最多 MCS 8。立即套用，不重啟。"));
++    rows.push_back(external("standby", "自動待機", "暫時強制開啟或關閉天空端低功率待機。"));
+     return rows;
+ }
+ 
+ std::vector<MenuRow> dvr_rows(const DvrCaps& caps, const UiPreferences& p) {
+     std::vector<MenuRow> rows;
+-    MenuRow source = external("dvr_source", "Source", caps.screen_source
+-        ? "What REC captures: the FPV stream, or the screen."
+-        : "Records the FPV stream as the air unit sends it: full quality, no HUD.");
++    MenuRow source = external("dvr_source", "來源", caps.screen_source
++        ? "REC 錄製內容：圖傳串流或整個畫面。"
++        : "錄製天空端送出的 FPV 串流：完整品質，無 HUD。");
+     source.editable = caps.screen_source;
+     rows.push_back(source);
+     if (caps.record)
+-        rows.push_back(external("record", "Recording", "Start or stop recording; the REC button does the same."));
+-    rows.push_back(choice("rec_on_arm", "Record on Arm", p.rec_on_arm ? 1 : 0, off_on(),
+-        "REC starts when the aircraft arms, and stops 3 s after it disarms (unless it arms again by then). "
+-        "A recording started or stopped with REC is left as it is."));
++        rows.push_back(external("record", "錄影", "開始或停止錄影；REC 鍵相同。"));
++    rows.push_back(choice("rec_on_arm", "解鎖自動錄影", p.rec_on_arm ? 1 : 0, off_on(),
++        "飛行器解鎖時開始錄影，上鎖後 3 秒停止（期間再解鎖則繼續）。用 REC 手動開始或停止的錄影不受影響。"));
+     if (caps.gallery)
+-        rows.push_back(external("gallery", "Gallery", "Browse and play recordings."));
+-    rows.push_back(external("folder", "Folder", "Where recordings are written."));
+-    rows.push_back(external("space", "Space Left", "Room remaining on the recordings partition."));
++        rows.push_back(external("gallery", "相簿", "瀏覽與播放錄影檔。"));
++    rows.push_back(external("folder", "資料夾", "錄影檔寫入位置。"));
++    rows.push_back(external("space", "剩餘空間", "錄影分區剩餘空間。"));
+     rows.push_back(caps.whole_card
+-        ? external("format_card", "Format SD Card", "Erases the whole SD card and makes it one exFAT partition for recordings. Settings and pairing "
+-                                                        "are kept. Enter, then Enter again within 5 s.")
+-        : external("format_card", "Format DVR",
+-              "Erases the recordings partition and formats it again (exFAT). The system, settings and pairing on "
+-              "the card are not touched. Enter, then Enter again within 5 s. The VRX restarts when it is done."));
++        ? external("format_card", "格式化 SD 卡", "清除整張 SD 卡並做成單一 exFAT 錄影分區，保留設定與配對。按 Enter，5 秒內再按 Enter。")
++        : external("format_card", "格式化錄影區",
++              "清除錄影分區並重新格式化（exFAT），不動卡上系統、設定與配對。按 Enter，5 秒內再按 Enter。完成後眼鏡重啟。"));
+     return rows;
+ }
+ 
+diff --git a/ui/model.cpp b/ui/model.cpp
+index e76a547..dfca038 100644
+--- a/ui/model.cpp
++++ b/ui/model.cpp
+@@ -36,13 +36,13 @@ bool parse_key(const std::string& text, Key& key) {
+     return false;
+ }
+ std::string Model::status(uint64_t now) const {
+-    if (backend.media.video_monitored && backend.media.video_fresh(now)) return "RECEIVING VIDEO";
++    if (backend.media.video_monitored && backend.media.video_fresh(now)) return "接收影像中";
+     const auto& telemetry = backend.vrx;
+-    if (!telemetry.fresh(now)) return telemetry.stamp_us ? "BACKEND STALE" : "WAITING FOR BACKEND";
+-    if (!telemetry.connected) return "NO RF LINK";
+-    if (telemetry.mcs < 0) return "LINK UP / NO VALID MCS";
+-    if (backend.media.video_monitored) return backend.media.video_fresh(now) ? "RECEIVING VIDEO" : "RF CONNECTED / WAITING FOR VIDEO";
+-    return "RF CONNECTED / VIDEO UNVERIFIED";
++    if (!telemetry.fresh(now)) return telemetry.stamp_us ? "後端過期" : "等待後端";
++    if (!telemetry.connected) return "無射頻鏈路";
++    if (telemetry.mcs < 0) return "鏈路已連 / 無有效 MCS";
++    if (backend.media.video_monitored) return backend.media.video_fresh(now) ? "接收影像中" : "射頻已連 / 等待影像";
++    return "射頻已連 / 影像未驗證";
+ }
+ bool Model::show_status(uint64_t now) const {
+     if(scene==SceneMode::GalleryPlayback)return false;
+@@ -71,7 +71,7 @@ bool Model::hud_visible() const {
+         (mode == SceneMode::GalleryPlayback && playback_hud_enabled && bool(backend.playback_hud));
+ }
+ const char* Model::tab_name(int t) {
+-    static const char* names[] = {"VIDEO", "RADIO", "HUD", "DISPLAY", "DVR", "SYSTEM", "INFO", "SERIAL", "ALERTS"};
++    static const char* names[] = {"影像", "無線電", "HUD", "顯示", "DVR", "系統", "資訊", "串列", "警示"};
+     return names[t >= 0 && t < 9 ? t : 0];
+ }
+ std::vector<int> Model::side_tabs() const {
+@@ -144,9 +144,9 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
+             if (!c.reason.empty()) row.help += (row.help.empty() ? "" : " ") + c.reason;
+             return row;
+         }
+-        auto row = reading(std::move(id), std::move(name), "UNAVAILABLE", std::move(help));
++        auto row = reading(std::move(id), std::move(name), "不可用", std::move(help));
+         row.disabled = true;
+-        row.help += " Not yet supported on Ascent.";
++        row.help += " Ascent 尚未支援。";
+         return row;
+     };
+     auto heading = [](const char* name) {
+@@ -194,7 +194,7 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
+         // HUD > Stats (ui_lvgl/view_stats.cpp): only where this receiver offers it;
+         // the VRX Pro opens its stats from the gallery's STATS tile instead.
+         if (backend.controls.count("stats"))
+-            result.push_back(unavailable("stats", "Stats", "Latency from capture to screen, how evenly the pictures reach it, and the link: the last 2 s to 3 min. Up and down change the window."));
++            result.push_back(unavailable("stats", "統計", "擷取到螢幕延遲、畫面到達均勻度與鏈路：最近 2 秒到 3 分鐘，上下切換時間窗。"));
+         return result;
+     }
+     if (tab == 3) {
+@@ -207,17 +207,17 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
+             if (row.id != "screen_mode" && row.id != "picture_size" && backend.controls.count(row.id))
+                 result.push_back(unavailable(row.id, row.name, row.help));
+             else if (row.id == "bg_video")
+-                result.push_back(reading("bg_video", row.name, "STATIC", "The compiled artwork is cached and drawn only when it changes."));
++                result.push_back(reading("bg_video", row.name, "靜態", "編譯圖案已快取，僅變更時繪製。"));
+             else if (row.id == "picture_size")
+                 result.push_back(backend.controls.count("picture_size")
+-                    ? unavailable("picture_size", row.name, "Shrink the picture and HUD if your optics clip the edges. The screen restarts to take the new size.")
+-                    : reading("picture_size", row.name, "FULL", "Picture Size needs this receiver's own control."));
++                    ? unavailable("picture_size", row.name, "光學邊緣被裁切時縮小畫面與 HUD，螢幕重啟套用新尺寸。")
++                    : reading("picture_size", row.name, "完整", "畫面大小需要此接收機自身控制。"));
+             else if (row.id == "screen_mode")
+                 result.push_back(backend.controls.count("screen_mode")
+-                    ? unavailable("screen_mode", row.name, "Select the HDMI output resolution and refresh rate. Confirm the new picture within 15 seconds or it will revert.")
+-                    : reading("screen_mode", row.name, screen_mode, "The current HDMI output mode."));
++                    ? unavailable("screen_mode", row.name, "選 HDMI 輸出解析度與刷新率，15 秒內確認新畫面否則還原。")
++                    : reading("screen_mode", row.name, screen_mode, "目前 HDMI 輸出模式。"));
+             else if (row.id == "frame_mode")
+-                result.push_back(reading("frame_mode", row.name, "FULL DECODE", "The decoder receives whole pictures; only complete decoded frames are displayed."));
++                result.push_back(reading("frame_mode", row.name, "完整解碼", "解碼器接收整張畫面，僅顯示完整解碼幀。"));
+         }
+         return result;
+     }
+@@ -226,7 +226,7 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
+         std::vector<MenuRow> result;
+         for (const auto& row : dvr_rows(menu.dvr, preferences())) {
+             if (row.id == "rec_on_arm") result.push_back(row);
+-            else if (row.id == "dvr_source" && !backend.controls.count(row.id)) result.push_back(reading(row.id, row.name, "FPV STREAM", row.help));
++            else if (row.id == "dvr_source" && !backend.controls.count(row.id)) result.push_back(reading(row.id, row.name, "FPV 串流", row.help));
+             else result.push_back(unavailable(row.id, row.name, row.help));
+         }
+         return result;
+@@ -243,8 +243,8 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
+             else if (backend.controls.count(row.id)) result.push_back(unavailable(row.id, row.name, row.help));
+             else if (row.id == "build") result.push_back(reading("build", row.name, build, row.help));
+             else if (row.id == "version") result.push_back(reading("version", row.name, version, row.help));
+-            else if (row.id == "decoder") result.push_back(reading("decoder", row.name, decoder, "The Ascent hardware video decoder."));
+-            else if (row.id == "wifi") result.push_back(reading("wifi", row.name, "NOT SUPPORTED", "The native Ascent image has no WiFi AP or spectator video service."));
++            else if (row.id == "decoder") result.push_back(reading("decoder", row.name, decoder, "Ascent 硬體影像解碼器。"));
++            else if (row.id == "wifi") result.push_back(reading("wifi", row.name, "不支援", "Ascent 原生映像無 WiFi 熱點或觀眾影像服務。"));
+             else result.push_back(unavailable(row.id, row.name, row.help));
+         }
+         return result;
+@@ -254,31 +254,31 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
+         // Stock's placeholders until the air unit has said.
+         auto info = [&](const char* key, const char* none = "--") {
+             auto it=backend.air_info.find(key); return it==backend.air_info.end() || it->second.empty()?std::string(none):it->second; };
+-        std::vector<MenuRow> rows{heading("AIR UNIT"),
+-            reading("model","Model",info("model"),"The air unit on the other end of the link, as it reports itself."),
+-            reading("hw_version","HW Version",info("hw_version","-.-"),"As stock shows it: the board's version, then the RF board's."),
+-            reading("sn","SN",info("sn","--------"),"As stock shows it: the model, then the radio chip's ID. Caddx's air app always reports 0 there, so an Ascent reads H_Sky_000000."),
+-            reading("sw_version","SW Version",info("sw_version","-.-.-"),"The Caddx firmware on the air unit, as stock shows it. With fpvOS it is the stock firmware fpvOS runs on.")};
++        std::vector<MenuRow> rows{heading("天空端"),
++            reading("model","型號",info("model"),"鏈路另一端天空端，自行回報。"),
++            reading("hw_version","硬體版本",info("hw_version","-.-"),"如原廠顯示：主板版本，再射頻板版本。"),
++            reading("sn","SN",info("sn","--------"),"如原廠顯示：型號，再無線電晶片 ID。Caddx 天空端程式該處永遠回報 0，所以 Ascent 讀作 H_Sky_000000。"),
++            reading("sw_version","軟體版本",info("sw_version","-.-.-"),"天空端 Caddx 韌體，如原廠顯示。用 fpvOS 時是其底層原廠韌體。")};
+         // The VRX Pro's FPVOS block (hud/osd_menu_rows.cpp): only when
+         // kestrel-air says what it is, with the same names and values.
+         auto have = [&](const char* key) { const auto it=backend.air_info.find(key); return it!=backend.air_info.end() && !it->second.empty(); };
+         if (have("os") || have("ver") || have("radio") || have("radiofw") || have("kernel") || have("sensor")) {
+             auto value = [&](const char* key) { return have(key) ? info(key) : std::string("--"); };
+             std::string air_app = value("ver");
+-            if (have("ver") && have("proto")) air_app += " (protocol " + info("proto") + ")";
++            if (have("ver") && have("proto")) air_app += "（協定 " + info("proto") + "）";
+             std::string firmware = value("radiofw");
+             if (firmware == "open8030") firmware = "Open8030";
+-            else if (firmware == "stock") firmware = "Stock";
++            else if (firmware == "stock") firmware = "原廠";
+             rows.push_back(heading("FPVOS"));
+-            rows.push_back(reading("os","fpvOS",value("os"),"The fpvOS air image the unit was flashed with."));
+-            rows.push_back(reading("ver","kestrel-air",air_app,"fpvOS's air app: it runs the camera and the radio in place of Caddx's."));
+-            rows.push_back(reading("radio","Radio Driver",have("radio") ? "ar_libre " + info("radio") : "--","What drives the AR8030 radio on the air unit."));
+-            rows.push_back(reading("radiofw","Radio Firmware",firmware,"What runs on the air unit's AR8030 radio chip: the stock firmware, or Open8030, the open one (Lite and Lite+)."));
+-            rows.push_back(reading("kernel","Kernel",value("kernel"),"The air unit's Linux kernel (the stock one)."));
+-            rows.push_back(reading("sensor","Camera",value("sensor"),"The camera's image sensor."));
++            rows.push_back(reading("os","fpvOS",value("os"),"此天空端刷入的 fpvOS 映像。"));
++            rows.push_back(reading("ver","kestrel-air",air_app,"fpvOS 天空端程式：取代 Caddx 執行相機與無線電。"));
++            rows.push_back(reading("radio","無線電驅動",have("radio") ? "ar_libre " + info("radio") : "--","驅動天空端 AR8030 無線電的程式。"));
++            rows.push_back(reading("radiofw","無線電韌體",firmware,"天空端 AR8030 無線電晶片上執行的韌體：原廠，或開源 Open8030（Lite 與 Lite+）。"));
++            rows.push_back(reading("kernel","核心",value("kernel"),"天空端 Linux 核心（原廠）。"));
++            rows.push_back(reading("sensor","相機",value("sensor"),"相機影像感測器。"));
+             if (have("caps")) {
+-                rows.push_back(heading("CAPABILITIES"));
+-                rows.push_back(reading("caps","Capabilities",info("caps"),"What this air unit has on, as it names it."));
++                rows.push_back(heading("能力"));
++                rows.push_back(reading("caps","能力",info("caps"),"此天空端啟用的功能，如其命名。"));
+             }
+         }
+         // The receiver's own readings where it gives them.
+@@ -295,10 +295,10 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
+         if (serial.byte_rate >= 1000.0f) std::snprintf(data, sizeof(data), "%.1f KB/s", serial.byte_rate / 1000.0f);
+         else std::snprintf(data, sizeof(data), "%.0f B/s", serial.byte_rate);
+     }
+-    std::vector<MenuRow> rows{heading("FLIGHT CONTROLLER"),
+-        reading("receiving", "Receiving", !linked ? "--" : serial.fresh(now) ? "MSP" : "NOTHING", "Whether MSP frames from the flight controller are coming in now."),
+-        reading("frames", "Frames", frames, "MSP frames received and understood, with the rate."),
+-        reading("data", "Data", data, "Flight controller frames arriving, in bytes a second.")};
++    std::vector<MenuRow> rows{heading("飛控"),
++        reading("receiving", "接收中", !linked ? "--" : serial.fresh(now) ? "MSP" : "無", "飛控 MSP 幀目前是否正在進來。"),
++        reading("frames", "幀", frames, "已接收並理解的 MSP 幀，含速率。"),
++        reading("data", "資料", data, "飛控幀到達速率，位元組每秒。")};
+     // The receiver's own readings where it gives them.
+     for (auto& row : rows)
+         if (!row.heading && backend.controls.count(row.id)) row = unavailable(row.id, row.name, row.help);
+@@ -362,7 +362,7 @@ std::string Model::selected_help(uint64_t now) const {
+     std::string help = row.help;
+     const auto changed = pending_.find(row.id);
+     if (changed != pending_.end() && changed->second >= 0 && changed->second < int(row.options.size()))
+-        help = "Pending: " + row.options[changed->second] + " -> " + row.value + ". OK applies it.\n" + help;
++        help = "待套用：" + row.options[changed->second] + " -> " + row.value + "。按 OK 套用。\n" + help;
+     return feedback.empty() ? help : feedback;
+ }
+ std::string Model::describe() const {
+diff --git a/ui/receiver_controls.cpp b/ui/receiver_controls.cpp
+index 0f8050c..1651d5a 100644
+--- a/ui/receiver_controls.cpp
++++ b/ui/receiver_controls.cpp
+@@ -43,7 +43,7 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
+         control.value = value; control.known = linked && known;
+         control.enabled = linked && known && supported;
+         control.choices = std::move(choices);
+-        control.reason = !linked ? "Connect an air unit." : !supported ? why : !known ? "Waiting for the air unit's settings." : "";
++        control.reason = !linked ? "連接天空端。" : !supported ? why : !known ? "等待天空端設定。" : "";
+     };
+     // Values and labels match VRX Pro's on-wire domains. The camera rows the air
+     // unit applies, as the VRX Pro's menu has them (UnitState::cam_settings):
+@@ -53,7 +53,7 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
+     // Lock current where it lists none (stock, an older kestrel-air). A kestrel-air
+     // has said once its info came; a P1 that lists none applies none (its
+     // settings echo back all the same: no proof the sensor has them).
+-    const char* cam_reason = "Not on this air unit: its camera has no such setting.";
++    const char* cam_reason = "此天空端沒有：相機無此設定。";
+     const bool cam_said = u.stock || (u.info.kestrel && !u.info.get("model").empty());
+     const bool cam_listed = !u.info.get("cam_ctrl").empty() || !u.info.get("cam").empty();
+     const uint16_t cam = !cam_said || (p1 && !cam_listed) ? 0 : u.cam_settings;
+@@ -80,16 +80,16 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
+     choice("EV",c.ev_x10,c.camera_n,has(air::kCamEv),ev,cam_reason);
+     // Auto, then what the air unit takes: the kelvin presets (wb, or an air
+     // unit that lists nothing), then Lock (wb_lock, kestrel-air) - the VRX Pro's order.
+-    std::vector<ReceiverChoice> wb{{0,"Auto"}};
++    std::vector<ReceiverChoice> wb{{0,"自動"}};
+     if(wb_kelvin) for(int i=1;i<air::kWbCount;++i) wb.push_back({air::wb_kelvin(i),air::wb_label(i)});
+     if(wb_lock) wb.push_back({air::wb_kelvin(air::kWbLock),air::wb_label(air::kWbLock)});
+     choice("White Balance",c.awb,c.camera_n,has(air::kCamWb),wb,cam_reason);
+     if(wb_lock && controls_["White Balance"].enabled)
+         controls_["White Balance"].reason=wb_kelvin ?
+-            "Auto adapts white balance; Lock holds the current colors, a Kelvin preset the camera tuning's for that light, across restarts." :
+-            "Auto adapts white balance; Lock holds the current colors across restarts.";
++            "自動調整白平衡；鎖定保持目前色彩，Kelvin 預設為該光線相機調校，重開機保留。" :
++            "自動調整白平衡；鎖定保持目前色彩，重開機保留。";
+     else if(cam!=air::kCamAll && wb_kelvin && controls_["White Balance"].enabled)
+-        controls_["White Balance"].reason="Auto adapts white balance; a Kelvin preset holds the camera tuning's colors for that light.";
++        controls_["White Balance"].reason="自動調整白平衡；Kelvin 預設保持該光線相機調校色彩。";
+     choice("Saturation",c.sat,c.camera_n,has(air::kCamSat),levels(air::kCamSatMax),cam_reason);
+     choice("Contrast",c.contrast,c.camera_n,has(air::kCamContrast),levels(air::kCamContrastMax),cam_reason);
+     choice("Sharpness",c.sharp,c.camera_n,has(air::kCamSharpness),levels(air::kCamSharpMax),cam_reason);
+@@ -116,11 +116,11 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
+     const bool one_mode = u.modes_said && offered <= 1;
+     choice("Video Mode", c.video_mode, c.mode_n && c.video_mode >= 0,
+            (u.info.kestrel || u.stock) && !one_mode, modes,
+-           !one_mode ? "Requires a recognized air unit." :
+-           offered ? "This air unit runs this mode only: there is no other to pick." :
+-                     "This air unit lists no video mode this receiver has.");
++           !one_mode ? "需要可辨識的天空端。" :
++           offered ? "此天空端僅此模式，無其他可選。" :
++                     "此天空端未列出此接收機有的影像模式。");
+     choice("Max Bitrate",e.max_kbps,true,u.info.kestrel,table(air::kArMaxBrVals,air::kArMaxBrLabels,air::kArMaxBrCount),
+-           "Requires an fpvOS air unit.");
++           "需要 fpvOS 天空端。");
+     // Strips: only where both ends can (the feature bit), not listed otherwise.
+     if(linked && (u.features & air::kFeatStrips))
+         choice("Strips",e.strips,true,true,table(air::kArStripsVals,air::kArStripsLabels,air::kArStripsCount));
+@@ -140,40 +140,37 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
+     int tops[kArPwrTopsMax];
+     const int count=ar_pwr_tops(a.prj,a.fine,automatic,tops);
+     std::vector<ReceiverChoice> powers, power_modes;
+-    for(int i=0;i<count;++i) powers.push_back({tops[i],std::to_string(tops[i])+(automatic?"mW max":"mW")});
++    for(int i=0;i<count;++i) powers.push_back({tops[i],std::to_string(tops[i])+(automatic?"mW 上限":"mW")});
+     for(int mode=0;mode<2;++mode)
+         if(ar_pwr_pick(a.prj,a.fine,mode,ar_pwr_top(power_now))>=0)
+             power_modes.push_back({mode,mode?"AUTO":"FIXED"});
+     choice("power_mode",automatic,power_known,g.rf_caps & gnd::RF_CAP_POWER,power_modes,
+-           "The radio does not expose power control.");
++           "無線電未提供功率控制。");
+     choice("power",ar_pwr_top(power_now),power_known,g.rf_caps & gnd::RF_CAP_POWER,powers,
+-           "The radio does not expose power control.");
++           "無線電未提供功率控制。");
+     if(g.radio_fw!=1 && stock_bandwidth)
+         choice("max_bw",g.max_bw_mhz==20?20:40,true,true,{{20,"20 MHz"},{40,"40 MHz"}});
+     else
+-        choice("max_bw",g.max_bw_mhz,true,g.radio_fw==1,table(kArMaxBwVals,kArMaxBwLabels,kArMaxBwCount),"Requires Open8030.");
++        choice("max_bw",g.max_bw_mhz,true,g.radio_fw==1,table(kArMaxBwVals,kArMaxBwLabels,kArMaxBwCount),"需要 Open8030。");
+ 
+     choice("standby",u.standby,u.standby_n,true,{{0,"OFF"},{1,"ON"}});
+     std::vector<ReceiverChoice> mcs{{-1,"AUTO"}};
+     for(int i=0;i<12;++i) mcs.push_back({i,"MCS "+std::to_string(i)});
+-    choice("max_mcs",g.max_mcs,true,g.radio_fw==1,mcs,"Requires Open8030.");
+-    choice("link_profile",g.link_profile,true,g.radio_fw==1,{{0,"LOW LATENCY"},{1,"BALANCED"},{2,"QUALITY"}},"Requires Open8030.");
+-    controls_["link_profile"].help="How this receiver's radio trades picture for steady latency.";
++    choice("max_mcs",g.max_mcs,true,g.radio_fw==1,mcs,"需要 Open8030。");
++    choice("link_profile",g.link_profile,true,g.radio_fw==1,{{0,"低延遲"},{1,"平衡"},{2,"品質"}},"需要 Open8030。");
++    controls_["link_profile"].help="此接收機無線電如何在畫面與穩定延遲間取捨。";
+     controls_["link_profile"].choice_help={
+-        "The radio drops its rate at the first errored frames, so few resends and steady latency; "
+-        "indoors the picture can get soft. OK applies it, no restart.",
+-        "The rate follows the signal, at most MCS 8 at 40 MHz, and resends repair what is lost: more "
+-        "picture than LOW LATENCY, steadier than QUALITY. The default. OK applies it, no restart.",
+-        "The rate follows the signal and resends repair what is lost: the most picture, latency "
+-        "varies more. OK applies it, no restart."};
++        "無線電在最初錯誤幀就降速，重送少、延遲穩定；室內畫面可能變軟。按 OK 套用，不重啟。",
++        "速率跟隨訊號，40MHz 最多 MCS 8，重送修復遺失：畫面比低延遲好、比品質穩。預設值。按 OK 套用，不重啟。",
++        "速率跟隨訊號，重送修復遺失：畫面最好，延遲變化較大。按 OK 套用，不重啟。"};
+     if(!controls_["link_profile"].enabled) controls_["link_profile"].choice_help.clear();
+     auto& fw=controls_["radio_firmware"]; fw.known=true; fw.text=g.radio_fw?"OPEN8030":"STOCK";
+-    fw.reason="Native SDIO firmware is supplied by fpvOS; live firmware replacement is not supported.";
++    fw.reason="原生 SDIO 韌體由 fpvOS 提供，不支援即時更換韌體。";
+     auto& bind=controls_["bind"]; bind.known=true; bind.enabled=state.service.connected; bind.action=true;
+-    bind.text=g.bind_state==gnd::BIND_RUNNING?"ENTER: CANCEL":"ENTER: BIND";
+-    if(g.bind_state==gnd::BIND_RUNNING) bind.reason="Binding: "+std::to_string(g.bind_secs_left)+" seconds remaining.";
+-    else if(g.bind_state==gnd::BIND_FAILED) bind.reason="No air unit found. Press OK to retry.";
+-    else if(g.bind_state==gnd::BIND_OK) bind.reason="Binding succeeded.";
++    bind.text=g.bind_state==gnd::BIND_RUNNING?"ENTER：取消":"ENTER：配對";
++    if(g.bind_state==gnd::BIND_RUNNING) bind.reason="配對中：剩 "+std::to_string(g.bind_secs_left)+" 秒。";
++    else if(g.bind_state==gnd::BIND_FAILED) bind.reason="找不到天空端，按 OK 重試。";
++    else if(g.bind_state==gnd::BIND_OK) bind.reason="配對成功。";
+     state.controls=controls_;
+     state.air_info.clear();
+     if(linked && u.info.version) {
+@@ -205,10 +202,10 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
+ std::string ReceiverControls::apply(const std::string& id,int value,uint64_t now) {
+     BackendState current; current.service.connected=service_connected_; update(current,now); initialized_=false;
+     const auto at=controls_.find(id);
+-    if(at==controls_.end() || !at->second.enabled) throw std::runtime_error(at==controls_.end()?"Control unavailable":at->second.reason);
++    if(at==controls_.end() || !at->second.enabled) throw std::runtime_error(at==controls_.end()?"控制不可用":at->second.reason);
+     if(!at->second.action && std::none_of(at->second.choices.begin(),at->second.choices.end(),[&](const auto& x){return x.value==value;}))
+-        throw std::invalid_argument("Unsupported control value");
+-    if(id=="bind") {ground_.bind();return "Binding requested";}
++        throw std::invalid_argument("不支援的控制值");
++    if(id=="bind") {ground_.bind();return "已要求配對";}
+     if(id=="Max Bitrate") encoder_.set_max_bitrate(value);
+     else if(id=="Strips") encoder_.set_strips(value);
+     else if(id=="Max Exposure") encoder_.set_max_exposure(value);
+@@ -220,7 +217,7 @@ std::string ReceiverControls::apply(const std::string& id,int value,uint64_t now
+         const bool mode=id=="power_mode" ? value!=0 : ar_pwr_is_auto(now_mw);
+         const int top=id=="power" ? value : ar_pwr_top(now_mw);
+         const int encoded=ar_pwr_pick(a.prj,a.fine,mode,top);
+-        if(encoded<0) throw std::invalid_argument("Unsupported TX power mode");
++        if(encoded<0) throw std::invalid_argument("不支援的發射功率模式");
+         air_.set_tx_power(encoded);
+     }
+     else if(id=="max_bw") ground_.set_max_bandwidth(value);
+@@ -231,7 +228,7 @@ std::string ReceiverControls::apply(const std::string& id,int value,uint64_t now
+         const std::map<std::string,air::CameraField> fields{{"Rotate",air::CameraField::ANGLE},{"Scene",air::CameraField::SCENE},
+             {"EV",air::CameraField::EV},{"White Balance",air::CameraField::AWB},{"Saturation",air::CameraField::SAT},
+             {"Contrast",air::CameraField::CONTRAST},{"Sharpness",air::CameraField::SHARPNESS},{"3D DNR",air::CameraField::DNR3D},{"Focus Mode",air::CameraField::FOCUS}};
+-        auto f=fields.find(id); if(f==fields.end()) throw std::invalid_argument("Unknown receiver control");
++        auto f=fields.find(id); if(f==fields.end()) throw std::invalid_argument("未知接收控制");
+         camera_.set(f->second,value);
+     }
+     // A queued transport operation is not an acknowledgement from the hardware.
+diff --git a/ui/receiver_rows.cpp b/ui/receiver_rows.cpp
+index e379f1e..8b556ed 100644
+--- a/ui/receiver_rows.cpp
++++ b/ui/receiver_rows.cpp
+@@ -18,19 +18,15 @@ void trick_controls(BackendState& b, int mode, int best) {
+     c.live = true;
+     c.choices = {{1, "AUTO"}, {2, "ON"}, {0, "OFF"}};
+     for (const auto& x : c.choices) if (x.value == mode) c.text = x.label;
+-    c.help = "Flips, rolls, spins and loops, read from the camera's IMU, scored over the picture: tricks "
+-             "within 2.5 s of each other make a combo. Disarming shows the flight's score. AUTO scores only "
+-             "while armed; ON scores disarmed too, for trying it on the bench (put it down for 5 s to end the "
+-             "flight).";
+-    if (best > 0) c.help += " Best flight: " + std::to_string(best) + ".";
++    c.help = "翻滾、橫滾、旋轉與筋斗，讀相機 IMU 計分顯示於畫面：2.5 秒內的動作組成連招。上鎖顯示本趟分數。AUTO 僅解鎖時計分；ON 未解鎖也計分，供桌面測試（放下 5 秒結束本趟）。";
++    if (best > 0) c.help += " 最佳本趟：" + std::to_string(best) + "。";
+     ReceiverControl& lib = fresh(b, "trick_library");
+     lib.action = true;
+-    lib.hint = lib.text = "ENTER: OPEN";
++    lib.hint = lib.text = "OK：開啟";
+ }
+ 
+ void dvr_source_control(BackendState& b, bool screen_source, bool screen) {
+-    static const char* const kFpv = "Records the FPV stream as the air unit sends it: full quality, no HUD.\n"
+-                                    "No impact on the FPV feed's latency.";
++    static const char* const kFpv = "錄製天空端送出的 FPV 串流：完整品質，無 HUD。\n不影響 FPV 畫面延遲。";
+     ReceiverControl& c = fresh(b, "dvr_source");
+     if (!screen_source) {
+         c.text = "FPV";
+@@ -38,10 +34,9 @@ void dvr_source_control(BackendState& b, bool screen_source, bool screen) {
+         return;
+     }
+     c.value = screen ? 1 : 0;
+-    c.choices = {{0, "FPV"}, {1, "SCREEN"}};
++    c.choices = {{0, "FPV"}, {1, "螢幕"}};
+     c.text = c.choices[size_t(c.value)].label;
+-    c.choice_help = {kFpv, "Records the screen - video and HUD, as you see them - 60 times a second.\n"
+-                           "Adds about 1 ms to the FPV feed's latency while recording."};
++    c.choice_help = {kFpv, "錄製螢幕畫面與 HUD，如你所見，每秒 60 次。\n錄影時 FPV 畫面延遲約多 1ms。"};
+ }
+ 
+ std::string storage_text(int64_t bytes) {
+diff --git a/ui/region_controls.hpp b/ui/region_controls.hpp
+index 86a96d6..af51e17 100644
+--- a/ui/region_controls.hpp
++++ b/ui/region_controls.hpp
+@@ -6,6 +6,8 @@
+ #include "system/gnd/radio.hpp"
+ #include <algorithm>
+ #include <map>
++#include <cstdlib>
++#include <ctime>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -20,10 +22,10 @@ inline std::map<std::string, ReceiverControl> region_choices(int zone, bool lice
+         auto& c = out[id]; c.known = true; c.enabled = true; c.value = value; c.choices = std::move(choices);
+     };
+     const int area = zone < 0 ? -1 : zones::zone(zone).area;
+-    std::vector<ReceiverChoice> areas{{-1, "NOT SET"}}, countries, tz;
++    std::vector<ReceiverChoice> areas{{-1, "未設定"}}, countries, tz;
+     for (int i = 0; i < zones::area_count(); ++i) areas.push_back({i, zones::area_name(i)});
+     add("area", area, std::move(areas));
+-    add("licence", licensed, {{0, "NO"}, {1, "YES"}});
++    add("licence", licensed, {{0, "否"}, {1, "是"}});
+     if (zone >= 0) {
+         const int country = zones::zone(zone).country;
+         for (int c : zones::countries_in(area)) countries.push_back({c, zones::country(c).name});
+@@ -31,14 +33,14 @@ inline std::map<std::string, ReceiverControl> region_choices(int zone, bool lice
+         add("country", country, std::move(countries));
+         add("timezone", zone, std::move(tz));
+         // Which zone exactly, and whose rules the channel page uses.
+-        const std::string rules = std::string(". Only the clock follows this; the channel rules are ") +
+-            zones::country(country).name + "'s either way" +
+-            (zones::has_rules(country) ? "." : ", and none are known for it yet.");
++        const std::string rules = std::string("。僅時鐘跟隨此設定；頻道規則仍依 ") +
++            zones::country(country).name +
++            (zones::has_rules(country) ? "。" : "，且尚無已知規則。");
+         for (const auto& z : out["timezone"].choices) out["timezone"].choice_help.push_back(zones::zone(z.value).name + rules);
+     } else {
+-        add("country", -1, {{-1, "NOT SET"}});
+-        add("timezone", -1, {{-1, "NOT SET"}});
+-        for (const char* id : {"country", "timezone"}) { out[id].enabled = false; out[id].reason = "Choose an area first."; }
++        add("country", -1, {{-1, "未設定"}});
++        add("timezone", -1, {{-1, "未設定"}});
++        for (const char* id : {"country", "timezone"}) { out[id].enabled = false; out[id].reason = "先選地區。"; }
+     }
+     return out;
+ }
+@@ -59,12 +61,12 @@ inline int region_pick(const std::string& id, int value, int zone) {
+     const auto at = all.find(id);
+     if (id == "licence" || at == all.end() || !at->second.enabled ||
+         std::none_of(at->second.choices.begin(), at->second.choices.end(), [&](const auto& v) { return v.value == value; }))
+-        throw std::invalid_argument("Region choices changed; reopen this setting");
++        throw std::invalid_argument("地區選項已變更，請重開此設定");
+     if (id == "area") {
+         if (value < 0) return -1;
+         if (zone >= 0 && zones::zone(zone).area == value) return zone;
+         const auto countries = zones::countries_in(value);
+-        if (countries.empty()) throw std::runtime_error("No countries in this area");
++        if (countries.empty()) throw std::runtime_error("此區域無國家");
+         return zones::zones_in(value, countries.front()).front();
+     }
+     if (id == "country") {
+@@ -79,13 +81,40 @@ public:
+     // The radio is told when the region changes: AUTO's channels are judged
+     // by the country, the licence and the time zone.
+     explicit RegionControls(gnd::Radio& radio) : radio_(radio) {}
+-    bool owns(const std::string& id) const { return id=="area" || id=="country" || id=="timezone" || id=="licence"; }
++    bool owns(const std::string& id) const { return id=="area" || id=="country" || id=="timezone" || id=="licence" || id=="clock_hour" || id=="clock_minute"; }
+     void update(BackendState& state) const {
+         for (auto& [id, control] : region_choices(zones::selected(), zones::licensed())) state.controls[id] = std::move(control);
++        // CX10 menu clock setting (pre-rebase r21): no NTP on this box, so
++        // the hour/minute are set by hand; S47cx10-clock syncs the system
++        // time into the PCF8563 RTC.
++        auto add=[&](const char* id,int value,std::vector<ReceiverChoice> choices) {
++            auto& c=state.controls[id]; c={}; c.known=true; c.enabled=true;
++            c.value=value; c.choices=std::move(choices);
++        };
++        std::time_t t=std::time(nullptr); std::tm tm{}; localtime_r(&t,&tm);
++        std::vector<ReceiverChoice> hours, minutes;
++        for(int i=0;i<24;++i) hours.push_back({i,std::to_string(i)});
++        for(int i=0;i<60;++i) minutes.push_back({i,std::to_string(i)});
++        add("clock_hour",tm.tm_hour,std::move(hours));
++        add("clock_minute",tm.tm_min,std::move(minutes));
+     }
+     std::string apply(const std::string& id,int value) const {
++        if (id == "clock_hour" || id == "clock_minute") {
++            if (value < 0 || value > (id == "clock_hour" ? 23 : 59))
++                throw std::invalid_argument("地區選項已變更，請重開此設定");
++            std::time_t t=std::time(nullptr); std::tm tm{}; localtime_r(&t,&tm);
++            if(id=="clock_hour") tm.tm_hour=value; else tm.tm_min=value;
++            tm.tm_sec=0; tm.tm_isdst=-1;
++            const std::time_t nt=std::mktime(&tm);
++            if(nt<0) throw std::runtime_error("Invalid time");
++            struct timespec ts{nt,0};
++            if(clock_settime(CLOCK_REALTIME,&ts)!=0)
++                throw std::runtime_error("無法設定系統時間");
++            std::system("hwclock -w 2>/dev/null");
++            return "Clock set";
++        }
+         if (id == "licence") {
+-            if (value != 0 && value != 1) throw std::invalid_argument("Region choices changed; reopen this setting");
++            if (value != 0 && value != 1) throw std::invalid_argument("地區選項已變更，請重開此設定");
+             zones::set_licensed(value != 0);
+         } else zones::select(region_pick(id, value, zones::selected()));
+         zones::apply_pending_tz();
+diff --git a/ui_lvgl/font_atlas.cpp b/ui_lvgl/font_atlas.cpp
+index ee225c7..32742dd 100644
+--- a/ui_lvgl/font_atlas.cpp
++++ b/ui_lvgl/font_atlas.cpp
+@@ -24,7 +24,7 @@ void FontAtlas::load(std::istream& input) {
+        baseline_<pixels_ || baseline_>=cell_height_)
+         throw std::runtime_error("Invalid HUD font dimensions");
+     const uint32_t count = u32(input);
+-    if (count < 2 || count > 256) throw std::runtime_error("Invalid HUD font glyph count");
++    if (count < 2 || count > 1024) throw std::runtime_error("Invalid HUD font glyph count");
+     // The glyph records are read into a temporary: the ink is sized once,
+     // when the whole atlas's size is known.
+     std::vector<uint8_t> staged;
+@@ -34,7 +34,7 @@ void FontAtlas::load(std::istream& input) {
+         if (code > 0x10ffff || (i && code <= glyphs_.back().code) || width < 1 || width > 192 || advance > 192 * 64)
+             throw std::runtime_error("Invalid HUD font glyph metrics");
+         const size_t size = size_t(width) * cell_height_, offset = staged.size();
+-        if (offset + size > 1024 * 1024) throw std::runtime_error("Invalid HUD font bitmap data");
++        if (offset + size > 4 * 1024 * 1024) throw std::runtime_error("Invalid HUD font bitmap data");
+         staged.resize(offset + size);
+         if (!input.read(reinterpret_cast<char*>(staged.data() + offset), std::streamsize(size)))
+             throw std::runtime_error("Invalid HUD font bitmap data");
+@@ -54,7 +54,7 @@ void FontAtlas::load(std::istream& input) {
+         throw std::runtime_error("HUD font must include the fallback glyph");
+ }
+ std::vector<size_t> FontAtlas::indices(const std::string& text) const {
+-    if (text.size() > 256) throw std::invalid_argument("HUD text exceeds 256 bytes");
++    if (text.size() > 1024) throw std::invalid_argument("HUD text exceeds 256 bytes");
+     const auto fallback = std::find_if(glyphs_.begin(), glyphs_.end(), [](const Glyph& g) { return g.code == '?'; });
+     std::vector<size_t> result;
+     for (size_t i = 0; i < text.size();) {
+diff --git a/ui_lvgl/hud_protocol.cpp b/ui_lvgl/hud_protocol.cpp
+index 5a866c9..64976da 100644
+--- a/ui_lvgl/hud_protocol.cpp
++++ b/ui_lvgl/hud_protocol.cpp
+@@ -131,7 +131,7 @@ std::vector<uint8_t> encode(const HudData& data) {
+     }
+     return w.out;
+ }
+-HudData decode_data(const std::vector<uint8_t>& bytes) {
++static HudData decode_data_new(const std::vector<uint8_t>& bytes) {
+     Reader r{bytes}; HudData data; data.enabled = r.flag(); data.details = r.flag(); data.show_status = r.flag();
+     data.theme = int(r.u(4)); if (data.theme < 0 || data.theme > 255) throw std::runtime_error("Invalid HUD theme");
+     data.status = r.text();
+@@ -188,6 +188,48 @@ HudData decode_data(const std::vector<uint8_t>& bytes) {
+     }
+     r.end(); return data;
+ }
++// CX10 r69: recordings made by the pre-rebase runtime (ac54934 zh) store
++// hud_v1 in the old panel layout (detail1_quiet flag; tail texts are
++// detail1_tail/detail2_tail/recording; 4 alerts; no arena). Upstream
++// decode rejects them, so gallery playback showed HUD unavailable.
++// Fall back to the old layout and map fields onto the new panels.
++static HudData decode_data_legacy(const std::vector<uint8_t>& bytes) {
++    Reader r{bytes}; HudData data; data.enabled = r.flag(); data.details = r.flag(); data.show_status = r.flag();
++    data.theme = int(r.u(4)); if (data.theme < 0 || data.theme > 255) throw std::runtime_error("Invalid HUD theme");
++    data.status = r.text();
++    for (auto& p : data.panels) {
++        p.visible = r.flag(); p.picked = r.flag(); p.fresh = r.flag(); p.armed = r.flag(); (void)r.flag();
++        for (auto* v : {&p.shade, &p.rule, &p.block, &p.dim, &p.rail_dim, &p.upper_level, &p.lower_level, &p.state_opacity}) *v = r.fraction();
++        for (auto* s : {&p.primary, &p.primary_unit, &p.secondary, &p.secondary_unit, &p.state, &p.upper_label, &p.lower_label, &p.detail1, &p.detail2}) *s = r.text();
++    }
++    data.simulated = r.flag(); const size_t count = r.u(2);
++    if (count > 24) throw std::runtime_error("Too many HUD metrics");
++    uint32_t seen = 0;
++    for (size_t i = 0; i < count; ++i) {
++        HudMetric item; const auto id = r.u(2);
++        if (!id || id > uint16_t(HudMetricId::UiCadence) || (seen & (1u << id))) throw std::runtime_error("Invalid/duplicate HUD metric");
++        seen |= 1u << id; item.id = HudMetricId(id); item.valid = r.flag(); item.metered = r.flag(); item.level = r.fraction();
++        item.label = r.text(); item.value = r.text(); item.unit = r.text(); const size_t labels = r.u(1);
++        if (labels > 6) throw std::runtime_error("Too many HUD scale labels");
++        for (size_t j = 0; j < labels; ++j) item.scale.push_back(r.text());
++        data.metrics.push_back(std::move(item));
++    }
++    data.text_scale=int(r.u(1));
++    if(data.text_scale<5 || data.text_scale>20) throw std::runtime_error("Invalid HUD text scale");
++    for (auto& p : data.panels) {
++        p.detail1_tail = r.text(); p.detail2_tail = r.text(); p.rec_failed = r.text();
++        for (auto* alert : {&p.detail1_alert, &p.detail2_alert, &p.lower_alert, &p.supply_alert}) {
++            *alert = int(r.u(1));
++            if (*alert > 2) throw std::runtime_error("Invalid HUD alert");
++        }
++    }
++    r.end(); return data;
++}
++HudData decode_data(const std::vector<uint8_t>& bytes) {
++    try { return decode_data_new(bytes); }
++    catch (const std::exception&) { return decode_data_legacy(bytes); }
++}
++
+ Rect unite(const Rect& a, const Rect& b) {
+     if (a.empty()) return b;
+     if (b.empty()) return a;
+diff --git a/ui_lvgl/perspective_text.cpp b/ui_lvgl/perspective_text.cpp
+index e2acf87..d9ae0ae 100644
+--- a/ui_lvgl/perspective_text.cpp
++++ b/ui_lvgl/perspective_text.cpp
+@@ -53,7 +53,13 @@ const FontAtlas* PerspectiveText::native_font(float pixels) const {
+     }
+     return font.atlas.get();
+ }
++static bool has_cjk(const std::string& text) {
++    for (size_t i = 0; i + 2 < text.size(); ++i)
++        if ((uint8_t(text[i]) & 0xF0) == 0xE0 && uint8_t(text[i]) >= 0xE3) return true;
++    return false;
++}
+ float PerspectiveText::canvas_advance(const std::string& text,float pixels) const {
++    if(has_cjk(text)) return font_.advance(text)*pixels*scale_/canopy::kFontPixels;
+     if(const auto* font=native_font(pixels*scale_))return font->advance(text);
+     return font_.advance(text)*pixels*scale_/canopy::kFontPixels;
+ }
+@@ -101,7 +107,7 @@ void PerspectiveText::canvas(lv_layer_t* layer, const std::string& text, float x
+                              int offset_x, int offset_y) {
+     if (text.empty() || alpha <= 0) return;
+     pixels*=scale_;
+-    if(const auto* font=native_font(pixels)) {
++    if(const auto* font=has_cjk(text)?nullptr:native_font(pixels)) {
+         if(right_align)x-=font->advance(text);
+         const float w=float((int(std::ceil(font->advance(text)+6))+15)&~15),h=float(font->cell_height());
+         paint(layer,text,{{{0,0},{w,0},{w,h},{0,h}}},rgb,alpha,
+diff --git a/ui_lvgl/view.cpp b/ui_lvgl/view.cpp
+index 6fcbedd..8641202 100644
+--- a/ui_lvgl/view.cpp
++++ b/ui_lvgl/view.cpp
+@@ -143,8 +143,8 @@ View::View(const Controller& controller, int w, int h, const std::string& assets
+     lv_obj_remove_flag(channel_,LV_OBJ_FLAG_SCROLLABLE);
+     lv_obj_add_event_cb(channel_,draw_event,LV_EVENT_DRAW_MAIN,this);
+     lv_obj_add_flag(channel_,LV_OBJ_FLAG_HIDDEN);
+-    // The idle status word ("Ready", or the live binding state) over the idle
+-    // artwork, where the artwork used to bake "Ready".
++    // The idle status word ("就緒", or the live binding state) over the idle
++    // artwork, where the artwork used to bake "就緒".
+     status_=lv_obj_create(screen_);
+     lv_obj_remove_style_all(status_);
+     lv_obj_remove_flag(status_,LV_OBJ_FLAG_SCROLLABLE);
+@@ -575,7 +575,7 @@ void View::draw_prompt(lv_layer_t* layer) {
+ }
+ 
+ void View::draw_status(lv_layer_t* layer) {
+-    // Where the artwork used to bake "Ready": the idle word ("HD Ready"), same
++    // Where the artwork used to bake "就緒": the idle word ("HD 就緒"), same
+     // font, size and place, or the pairing window's headline and the line
+     // under it, in every receiver's words (ui/idle_screen.hpp).
+     const auto& theme = hud_theme_at(model_.theme);
+@@ -614,11 +614,11 @@ void View::draw_gallery(lv_layer_t* layer) {
+     if(playing) {
+         const float bar=140*uw;
+         rect(layer,0,0,width_,int(bar),theme.ground,.88f);
+-        const std::string state=model_.backend.playback_seeking?"SEEKING":model_.backend.playback_paused?"PAUSED":"PLAYBACK";
++        const std::string state=model_.backend.playback_seeking?"搜尋中":model_.backend.playback_paused?"暫停":"播放";
+         label(state,32*u,42*uw,26,theme.accent);
+         label(model_.backend.media.playback_id,32*u+text_.canvas_advance(state,26*uw)+40*uw,42*uw,22,theme.text);
+         const auto elapsed=model_.backend.playback_position_us/1000000,total=model_.backend.playback_duration_us/1000000;
+-        label(std::to_string(elapsed)+" / "+std::to_string(total)+" s   LEFT/RIGHT: keyframe   OK: pause/resume   BACK: gallery   DOWN: bar   UP: HUD " + std::string(!model_.backend.playback_hud?"UNAVAILABLE":model_.playback_hud_enabled?"ON":"OFF"),32*u,82*uw,20,theme.text);
++        label(std::to_string(elapsed)+" / "+std::to_string(total)+" s   LEFT/RIGHT: keyframe   OK: pause/resume   BACK: gallery   DOWN: bar   UP: HUD " + std::string(!model_.backend.playback_hud?"不可用":model_.playback_hud_enabled?"ON":"OFF"),32*u,82*uw,20,theme.text);
+         const int left=int(32*u),right=width_-left;
+         const auto duration=model_.backend.playback_duration_us;
+         const double progress=duration?double(std::min(model_.backend.playback_position_us,duration))/duration:0;
+@@ -628,13 +628,13 @@ void View::draw_gallery(lv_layer_t* layer) {
+         if(head>left)rect(layer,left,int(108*uw),head-left,track,theme.accent,1);
+         rect(layer,std::clamp(head-track/2,left,right-track),int(101*uw),track,int(20*uw),theme.text,1);
+         if(!model_.backend.playback_error.empty())label(model_.backend.playback_error,32*u,bar+35*uw,24,theme.accent);
+-        else if(!model_.backend.playback_telemetry_error.empty())label("Recorded HUD unavailable",32*u,bar+35*uw,24,theme.accent);
++        else if(!model_.backend.playback_telemetry_error.empty())label("錄製 HUD 不可用",32*u,bar+35*uw,24,theme.accent);
+         return;
+     }
+     rect(layer,0,0,width_,height_,theme.ground,.95f);
+-    label("RECORDINGS",48*u,70*uw,36,theme.accent);
++    label("錄影檔",48*u,70*uw,36,theme.accent);
+     const auto& clips=model_.backend.recordings;
+-    if(clips.empty())label("No recordings in this folder",48*u,180*u,28,theme.text);
++    if(clips.empty())label("此資料夾無錄影檔",48*u,180*u,28,theme.text);
+     const int selected=std::clamp(model_.gallery_selected,0,std::max(0,int(clips.size())-1));
+     const int start=selected/6*6;
+     // The grid sits between the title and the key line, which grow with uw.
+@@ -650,7 +650,7 @@ void View::draw_gallery(lv_layer_t* layer) {
+             const auto& image=*thumbnails_[slot];
+             lv_area_t area{int(x+20*u),int(y+25*u),int(x+20*u)+image.width-1,int(y+25*u)+image.height-1};
+             lv_draw_image(layer,&d,&area);
+-        } else label("NO PREVIEW",x+40*u,y+tile_h*0.53f,20,theme.quiet,x+345*u);
++        } else label("無預覽",x+40*u,y+tile_h*0.53f,20,theme.quiet,x+345*u);
+         // The words beside the preview share the tile's height.
+         const float tx=x+365*u,tr=x+860*u,line=std::min(tile_h/3.4f,64*uw);
+         label(clips[i].name,tx,y+tile_h*0.27f,19,theme.text,tr);
+@@ -679,7 +679,7 @@ void View::draw_gallery(lv_layer_t* layer) {
+     };
+     if(model_.backend.export_busy) {
+         const auto d=dialog(430);
+-        say(d,"EXPORT WITH HUD",50,65,32,theme.text);
++        say(d,"匯出含 HUD",50,65,32,theme.text);
+         auto name=model_.backend.export_file;
+         if(name.size()>64)name=name.substr(0,61)+"...";
+         say(d,name,50,125,24,theme.text);
+@@ -688,7 +688,7 @@ void View::draw_gallery(lv_layer_t* layer) {
+         rect(layer,int(d.x+50*d.k),int(d.y+240*d.k),int(940*d.k),std::max(2,int(10*d.k)),theme.quiet,.5f);
+         if(progress)rect(layer,int(d.x+50*d.k),int(d.y+240*d.k),int(940*d.k*progress/100),std::max(2,int(10*d.k)),theme.accent,1);
+         say(d,std::to_string(progress)+"%",1010,255,24,theme.text);
+-        say(d,"BACK  Cancel export",50,385,24,theme.text);
++        say(d,"BACK 取消匯出",50,385,24,theme.text);
+         return;
+     }
+     if(!model_.gallery_action_name.empty() && model_.gallery_delete_name.empty()) {
+@@ -701,25 +701,25 @@ void View::draw_gallery(lv_layer_t* layer) {
+             const bool available=i || model_.recording_export_available();
+             const float y=155+i*95;
+             box(d,50,y,1040,80,chosen?theme.accent:theme.quiet,chosen?3:1);
+-            say(d,i?"DELETE":"EXPORT WITH HUD",80,y+52,28,available?theme.text:theme.quiet);
+-            if(!available)say(d,"UNAVAILABLE",790,y+50,20,theme.quiet);
++            say(d,i?"刪除":"匯出含 HUD",80,y+52,28,available?theme.text:theme.quiet);
++            if(!available)say(d,"不可用",790,y+50,20,theme.quiet);
+         }
+         if(!model_.feedback.empty())say(d,model_.feedback,50,395,20,theme.quiet);
+-        say(d,"ARROWS  Select     OK  Choose     BACK / REC  Close",50,450,20,theme.text);
++        say(d,"方向鍵 選擇     OK 確認     BACK/REC 關閉",50,450,20,theme.text);
+     }
+     if(!model_.gallery_delete_name.empty()) {
+         const auto d=dialog(430);
+-        say(d,"Delete this recording?",50,65,32,theme.text);
++        say(d,"刪除此錄影？",50,65,32,theme.text);
+         const auto& name=model_.gallery_delete_name;
+         say(d,name.size()>70?name.substr(0,32)+"..."+name.substr(name.size()-32):name,50,125,24,theme.text);
+-        say(d,"Video, thumbnail and recorded HUD data will be removed.",50,180,20,theme.quiet);
++        say(d,"影像、縮圖與錄製 HUD 資料將被移除。",50,180,20,theme.quiet);
+         for(int i=0;i<2;++i) {
+             const bool chosen=bool(i)==model_.gallery_delete_chosen;
+             const float x=50+i*560;
+             box(d,x,235,480,85,chosen?theme.accent:theme.quiet,chosen?3:1);
+-            say(d,i?"DELETE":"CANCEL",x+155,290,28,chosen?theme.accent:theme.text);
++            say(d,i?"刪除":"取消",x+155,290,28,chosen?theme.accent:theme.text);
+         }
+-        say(d,"LEFT / RIGHT  Choose     OK  Confirm     BACK  Cancel",50,385,20,theme.text);
++        say(d,"左右 選擇     OK 確認     BACK 取消",50,385,20,theme.text);
+     }
+ }
+ lv_area_t View::menu_reveal(float progress) const {
+@@ -807,7 +807,7 @@ void View::draw_menu(lv_layer_t* layer) {
+     rect(layer, x, y, w, std::max(1, int(3 * u)), th.accent, menu_progress_);
+     if (menu_progress_ <= 0.5f) return;
+     const float content_alpha = (menu_progress_ - 0.5f) * 2;
+-    text_.canvas(layer, active_menu_side_ ? "AIR UNIT" : "GROUND UNIT", pad, pad + 14 * u, 15 * u, false, th.accent, content_alpha, x, y);
++    text_.canvas(layer, active_menu_side_ ? "天空端" : "地面端", pad, pad + 14 * u, 15 * u, false, th.accent, content_alpha, x, y);
+     int tab_x = pad;
+     const auto tabs = menu_model.side_tabs();
+     // The section names share the blade's width: at the larger scales they
+@@ -1043,7 +1043,7 @@ void View::update(uint64_t now) {
+     const float next = model_.hud_visible() ? menu_progress_ + std::clamp(target - menu_progress_, -dt / 0.24f, dt / 0.24f) : 0;
+     const bool moving = next != menu_progress_;
+     const bool wing_visibility_changed = (menu_progress_ == 0) != (next == 0);
+-    // The wordmark and "Ready" move into the part of the picture an unfolded
++    // The wordmark and "就緒" move into the part of the picture an unfolded
+     // blade leaves free, as on the VRX Pro (draw_idle_title: 0.34 of the
+     // half-width, eased), and back as it folds. Not for the channel page or
+     // the trick library, which are not a blade up one side.
+@@ -1074,7 +1074,7 @@ void View::update(uint64_t now) {
+     if(model_.channel_open && (old_channel_!=model_.channel_open || channel_revision_!=model_.backend.channels.revision ||
+                               menu_version_!=model_.menu_version || old_theme_!=model_.theme)) lv_obj_invalidate(channel_);
+     old_channel_=model_.channel_open; channel_revision_=model_.backend.channels.revision;
+-    // The idle status word: "HD Ready" shows wherever the idle artwork does;
++    // The idle status word: "HD 就緒" shows wherever the idle artwork does;
+     // the pairing window's words whatever is up (its results come with a
+     // link). Repaint it when it appears, the bind state or its countdown
+     // changes, or the theme changes.

@@ -1,0 +1,169 @@
+--- /tmp/ascent_main.cpp.orig	2026-12-15 12:24:35.018601623 +0000
++++ app/ascent_main.cpp	2026-12-15 12:24:35.079549222 +0000
+@@ -56,6 +56,11 @@
+ #include "ui/frame_cadence.hpp"
+ #include <condition_variable>
+ #include <csignal>
++#include <algorithm>
++#include <cstdint>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
+@@ -69,6 +74,77 @@
+ namespace {
+ volatile sig_atomic_t interrupted = 0, menu_requested = 0;
+ 
++// CX10 (board 401) supply voltage, scheme B (pre-rebase r67 path): the DTB
++// has no vin-channel (enabling it black-screened the panel twice), so the
++// BSP's ar9311_temp in0_input does not exist and SupplyReader returns 0.
++// Read SAR ADC ch1 from userspace via /dev/mem with the vendor sequence
++// (ar9311_temp.c), no DTB change. Divider ratio (permille) from
++// /persist/fpvos/cx10-vin-ratio or /mnt/sd/fpvos/cx10-vin-ratio; default
++// 15216 (calibrated: 8.102V supply showed 7.865V at ratio 14771).
++// Pin mV is logged once a minute as cx10-vin: for calibration.
++bool cx10_board() {
++    static int cached = -1;
++    if (cached < 0) {
++        std::ifstream file("/proc/device-tree/compatible", std::ios::binary);
++        const std::string list((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++        cached = 0;
++        for (size_t at = 0; at < list.size();) {
++            const size_t end = list.find('\0', at);
++            if (list.compare(at, (end == std::string::npos ? list.size() : end) - at, "caddx,ascent-f401") == 0) { cached = 1; break; }
++            if (end == std::string::npos) break;
++            at = end + 1;
++        }
++    }
++    return cached == 1;
++}
++int cx10_vin_mv() {
++    static volatile uint32_t* regs = nullptr;
++    static int ref_code = -1;
++    static int ratio = 0;
++    if (!regs) {
++        int fd = ::open("/dev/mem", O_RDWR | O_SYNC);
++        if (fd < 0) return 0;
++        void* map = ::mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0xa108000);
++        ::close(fd);
++        if (map == MAP_FAILED) return 0;
++        regs = static_cast<volatile uint32_t*>(map);
++        // Vendor init order: reset, reference off, burst closed, enable.
++        regs[0x200 / 4] = 0;
++        regs[0x2c / 4] &= ~(1u << 3);
++        regs[0x18 / 4] = 1;
++        regs[0x00 / 4] |= (1u << 7);
++    }
++    auto adc_code = [&](bool ref) {
++        if (ref) regs[0x2c / 4] |= (1u << 3);
++        regs[0x24 / 4] = 1; // channel 1: battery divider
++        regs[0x18 / 4] = 0;
++        for (int i = 0; i < 16; i++) (void)regs[0x210 / 4];
++        uint16_t samples[64];
++        for (int i = 0; i < 64; i++) samples[i] = uint16_t(regs[0x210 / 4] & 0x3ff);
++        regs[0x18 / 4] = 1;
++        if (ref) regs[0x2c / 4] &= ~(1u << 3);
++        std::sort(samples, samples + 64);
++        unsigned sum = 0;
++        for (int i = 8; i < 56; i++) sum += samples[i];
++        return int((sum + 24) / 48);
++    };
++    if (ref_code < 0) ref_code = adc_code(true);
++    if (!ratio) {
++        ratio = 15216; // calibrated 2026-12-13: 8.102V supply showed 7.865V at 14771
++        for (const char* path : {"/persist/fpvos/cx10-vin-ratio", "/mnt/sd/fpvos/cx10-vin-ratio"}) {
++            std::ifstream in(path); long value = 0;
++            if ((in >> value) && value >= 500 && value <= 20000) { ratio = int(value); break; }
++        }
++    }
++    const int code = adc_code(false);
++    const long pin_uv = 887000L + long(code - ref_code) * 1980L;
++    if (pin_uv <= 0) return 0;
++    static int log_count = 0;
++    if (++log_count % 60 == 1)
++        std::printf("cx10-vin: code=%d ref=%d pin_mv=%ld ratio=%d\n", code, ref_code, pin_uv / 1000, ratio);
++    return int(pin_uv * ratio / 1000000);
++}
++
+ // DISPLAY > Calibrate Screen's panel (display/ascent_calibration.hpp), in the
+ // VRX Pro's words (hud/osd_calibrate.cpp, hud/osd_prompt.cpp): its intro, each
+ // step, the result, the list of modes and how each went throughout.
+@@ -832,6 +908,11 @@
+                     ? kestrel_ui::Telemetry::unavailable : millidegrees/10;
+                 if(millidegrees!=platform::TemperatureReader::none) telemetry.local_stamp_us=now;
+                 telemetry.voltage_mv=supply.millivolts(now/1000);
++                // CX10 scheme B: no hwmon supply input on this board.
++                if(!telemetry.voltage_mv && cx10_board()) {
++                    const int mv=cx10_vin_mv();
++                    if(mv>0 && mv<60000) telemetry.voltage_mv=mv;
++                }
+                 if(telemetry.voltage_mv) telemetry.local_stamp_us=now;
+             }
+             telemetry.stamp_us = state.link.last_update_ms * 1000;
+--- /tmp/region_controls.hpp.orig	2026-12-15 12:24:35.022601623 +0000
++++ ui/region_controls.hpp	2026-12-15 12:24:35.079944596 +0000
+@@ -6,6 +6,8 @@
+ #include "system/gnd/radio.hpp"
+ #include <algorithm>
+ #include <map>
++#include <cstdlib>
++#include <ctime>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -79,11 +81,38 @@
+     // The radio is told when the region changes: AUTO's channels are judged
+     // by the country, the licence and the time zone.
+     explicit RegionControls(gnd::Radio& radio) : radio_(radio) {}
+-    bool owns(const std::string& id) const { return id=="area" || id=="country" || id=="timezone" || id=="licence"; }
++    bool owns(const std::string& id) const { return id=="area" || id=="country" || id=="timezone" || id=="licence" || id=="clock_hour" || id=="clock_minute"; }
+     void update(BackendState& state) const {
+         for (auto& [id, control] : region_choices(zones::selected(), zones::licensed())) state.controls[id] = std::move(control);
++        // CX10 menu clock setting (pre-rebase r21): no NTP on this box, so
++        // the hour/minute are set by hand; S47cx10-clock syncs the system
++        // time into the PCF8563 RTC.
++        auto add=[&](const char* id,int value,std::vector<ReceiverChoice> choices) {
++            auto& c=state.controls[id]; c={}; c.known=true; c.enabled=true;
++            c.value=value; c.choices=std::move(choices);
++        };
++        std::time_t t=std::time(nullptr); std::tm tm{}; localtime_r(&t,&tm);
++        std::vector<ReceiverChoice> hours, minutes;
++        for(int i=0;i<24;++i) hours.push_back({i,std::to_string(i)});
++        for(int i=0;i<60;++i) minutes.push_back({i,std::to_string(i)});
++        add("clock_hour",tm.tm_hour,std::move(hours));
++        add("clock_minute",tm.tm_min,std::move(minutes));
+     }
+     std::string apply(const std::string& id,int value) const {
++        if (id == "clock_hour" || id == "clock_minute") {
++            if (value < 0 || value > (id == "clock_hour" ? 23 : 59))
++                throw std::invalid_argument("Region choices changed; reopen this setting");
++            std::time_t t=std::time(nullptr); std::tm tm{}; localtime_r(&t,&tm);
++            if(id=="clock_hour") tm.tm_hour=value; else tm.tm_min=value;
++            tm.tm_sec=0; tm.tm_isdst=-1;
++            const std::time_t nt=std::mktime(&tm);
++            if(nt<0) throw std::runtime_error("Invalid time");
++            struct timespec ts{nt,0};
++            if(clock_settime(CLOCK_REALTIME,&ts)!=0)
++                throw std::runtime_error("Cannot set system time");
++            std::system("hwclock -w 2>/dev/null");
++            return "Clock set";
++        }
+         if (id == "licence") {
+             if (value != 0 && value != 1) throw std::invalid_argument("Region choices changed; reopen this setting");
+             zones::set_licensed(value != 0);
+--- /tmp/menu_rows.cpp.orig	2026-12-15 12:24:35.027601623 +0000
++++ ui/menu_rows.cpp	2026-12-15 12:24:35.080343766 +0000
+@@ -320,6 +320,11 @@
+     if (region_timezone_listed(zone))
+         rows.push_back(external("timezone", "時區",
+             "Which of the country's time zones the clock shows. The channel rules are the country's either way."));
++    heading("時間");
++    rows.push_back(external("clock_hour", "小時",
++        "Set the goggles clock hour (0-23). Takes effect at once and is written to the RTC."));
++    rows.push_back(external("clock_minute", "分鐘",
++        "Set the goggles clock minute (0-59). Takes effect at once and is written to the RTC."));
+     // What can only be read, last.
+     heading("資訊");
+     rows.push_back(external("build", "建置", "When this receiver application was built."));

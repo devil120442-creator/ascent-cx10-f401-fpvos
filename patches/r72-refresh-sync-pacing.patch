@@ -1,0 +1,222 @@
+diff --git a/app/ascent_main.cpp b/app/ascent_main.cpp
+index 9a8572c..ae1e6d9 100644
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -56,6 +56,11 @@
+ #include "ui/frame_cadence.hpp"
+ #include <condition_variable>
+ #include <csignal>
++#include <algorithm>
++#include <cstdint>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
+@@ -69,6 +74,77 @@
+ namespace {
+ volatile sig_atomic_t interrupted = 0, menu_requested = 0;
+ 
++// CX10 (board 401) supply voltage, scheme B (pre-rebase r67 path): the DTB
++// has no vin-channel (enabling it black-screened the panel twice), so the
++// BSP's ar9311_temp in0_input does not exist and SupplyReader returns 0.
++// Read SAR ADC ch1 from userspace via /dev/mem with the vendor sequence
++// (ar9311_temp.c), no DTB change. Divider ratio (permille) from
++// /persist/fpvos/cx10-vin-ratio or /mnt/sd/fpvos/cx10-vin-ratio; default
++// 15216 (calibrated: 8.102V supply showed 7.865V at ratio 14771).
++// Pin mV is logged once a minute as cx10-vin: for calibration.
++bool cx10_board() {
++    static int cached = -1;
++    if (cached < 0) {
++        std::ifstream file("/proc/device-tree/compatible", std::ios::binary);
++        const std::string list((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++        cached = 0;
++        for (size_t at = 0; at < list.size();) {
++            const size_t end = list.find('\0', at);
++            if (list.compare(at, (end == std::string::npos ? list.size() : end) - at, "caddx,ascent-f401") == 0) { cached = 1; break; }
++            if (end == std::string::npos) break;
++            at = end + 1;
++        }
++    }
++    return cached == 1;
++}
++int cx10_vin_mv() {
++    static volatile uint32_t* regs = nullptr;
++    static int ref_code = -1;
++    static int ratio = 0;
++    if (!regs) {
++        int fd = ::open("/dev/mem", O_RDWR | O_SYNC);
++        if (fd < 0) return 0;
++        void* map = ::mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0xa108000);
++        ::close(fd);
++        if (map == MAP_FAILED) return 0;
++        regs = static_cast<volatile uint32_t*>(map);
++        // Vendor init order: reset, reference off, burst closed, enable.
++        regs[0x200 / 4] = 0;
++        regs[0x2c / 4] &= ~(1u << 3);
++        regs[0x18 / 4] = 1;
++        regs[0x00 / 4] |= (1u << 7);
++    }
++    auto adc_code = [&](bool ref) {
++        if (ref) regs[0x2c / 4] |= (1u << 3);
++        regs[0x24 / 4] = 1; // channel 1: battery divider
++        regs[0x18 / 4] = 0;
++        for (int i = 0; i < 16; i++) (void)regs[0x210 / 4];
++        uint16_t samples[64];
++        for (int i = 0; i < 64; i++) samples[i] = uint16_t(regs[0x210 / 4] & 0x3ff);
++        regs[0x18 / 4] = 1;
++        if (ref) regs[0x2c / 4] &= ~(1u << 3);
++        std::sort(samples, samples + 64);
++        unsigned sum = 0;
++        for (int i = 8; i < 56; i++) sum += samples[i];
++        return int((sum + 24) / 48);
++    };
++    if (ref_code < 0) ref_code = adc_code(true);
++    if (!ratio) {
++        ratio = 15216; // calibrated 2026-12-13: 8.102V supply showed 7.865V at 14771
++        for (const char* path : {"/persist/fpvos/cx10-vin-ratio", "/mnt/sd/fpvos/cx10-vin-ratio"}) {
++            std::ifstream in(path); long value = 0;
++            if ((in >> value) && value >= 500 && value <= 20000) { ratio = int(value); break; }
++        }
++    }
++    const int code = adc_code(false);
++    const long pin_uv = 887000L + long(code - ref_code) * 1980L;
++    if (pin_uv <= 0) return 0;
++    static int log_count = 0;
++    if (++log_count % 60 == 1)
++        std::printf("cx10-vin: code=%d ref=%d pin_mv=%ld ratio=%d\n", code, ref_code, pin_uv / 1000, ratio);
++    return int(pin_uv * ratio / 1000000);
++}
++
+ // DISPLAY > Calibrate Screen's panel (display/ascent_calibration.hpp), in the
+ // VRX Pro's words (hud/osd_calibrate.cpp, hud/osd_prompt.cpp): its intro, each
+ // step, the result, the list of modes and how each went throughout.
+@@ -342,9 +418,21 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+         auto receiver = platform::make_software_receiver(o.platform, codec, &stop);
+         // DISPLAY > Refresh Sync before the screen's first modeset: FOLLOW (its
+         // clock trimmed) only where calibration saw this screen take it.
++        // CX10 (r72): the built-in BT.1120 panel sends no EDID ID, so
++        // screen is empty and upstream saved_sync() always read AUTO and
++        // the menu never saved (OFF jumped back to AUTO). The panel is
++        // fixed, so keep Refresh Sync under a fixed CX10 key; calibration
++        // still refuses (screen stays empty for it). Default OFF on CX10:
++        // LEAD/FOLLOW are unvalidated here and cx10 pacing (ar9311_screen)
++        // handles 120->60; a saved value, once picked, is kept.
++        const std::string sync_screen = !screen.empty() ? screen
++            : cx10_board() ? std::string("cx10-f401") : std::string();
+         auto saved_sync=[&]{
+-            return screen.empty()?display::sync_verified::kAuto
+-                :display::sync_verified::menu_value(settings.get(display::setting::display_lock(screen)));
++            if(sync_screen.empty()) return display::sync_verified::kAuto;
++            const auto key=display::setting::display_lock(sync_screen);
++            if(cx10_board() && settings.text(key).empty())
++                return display::sync_verified::kOff;
++            return display::sync_verified::menu_value(settings.get(key));
+         };
+         receiver.screen->set_sync_mode(saved_sync(),screen_profile.follow_ok());
+         auto preview_sink=std::make_shared<PreviewSink>(thumbnails,receiver.screen);
+@@ -552,7 +640,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                 if(!screen::sync_takes(value,sync_facts()))
+                     throw std::runtime_error("Not offered on this screen");
+                 receiver.screen->set_sync_mode(value,screen_profile.follow_ok());
+-                if(!screen.empty()) {settings.set(display::setting::display_lock(screen),value);settings.flush();}
++                if(!sync_screen.empty()) {settings.set(display::setting::display_lock(sync_screen),value);settings.flush();}
+                 printf("menu: refresh sync %s\n",screen::refresh_sync_label(value));
+                 return std::string();
+             }
+@@ -832,6 +920,11 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                     ? kestrel_ui::Telemetry::unavailable : millidegrees/10;
+                 if(millidegrees!=platform::TemperatureReader::none) telemetry.local_stamp_us=now;
+                 telemetry.voltage_mv=supply.millivolts(now/1000);
++                // CX10 scheme B: no hwmon supply input on this board.
++                if(!telemetry.voltage_mv && cx10_board()) {
++                    const int mv=cx10_vin_mv();
++                    if(mv>0 && mv<60000) telemetry.voltage_mv=mv;
++                }
+                 if(telemetry.voltage_mv) telemetry.local_stamp_us=now;
+             }
+             telemetry.stamp_us = state.link.last_update_ms * 1000;
+diff --git a/display/ar9311_screen.cpp b/display/ar9311_screen.cpp
+index 28d03cd..c7075ad 100644
+--- a/display/ar9311_screen.cpp
++++ b/display/ar9311_screen.cpp
+@@ -509,6 +509,7 @@ class Ar9311Screen final : public PlaneScreen {
+   private:
+     display::ClockLock clock_lock_;
+     std::atomic<bool> clock_lock_on_{false};
++    bool cx10_pacing_ = false;  // r72 (pre-rebase r21/r22): in-order pacing, trim held 0
+     int lock_ratio_ = 1;
+     double refresh_us_ = 0;
+     uint64_t lock_next_us_ = 0, lock_log_us_ = 0, lock_saved_us_ = 0, prev_vblank_us_ = 0;
+@@ -621,6 +622,25 @@ class Ar9311Screen final : public PlaneScreen {
+     }
+     // Before the first modeset: the saved rate, so the bridge locks to it.
+     void clock_lock_start() {
++        // CX10 (F401/Goggles L, r72 port of pre-rebase r21/r22): BT.1120 +
++        // GM8827C LVDS panel, no DSI/LT9611 PCR for the trim to follow.
++        // Writing clock_trim_ppb slews the VO pixel clock; in non-60 fps
++        // modes the lock kept moving it and the bridge lost lock after
++        // ~10 s (picture gone, link alive). Hold trim at 0, FOLLOW off,
++        // and pace 120->60 in order instead (clock_lock_tick).
++        if (FILE *mf = std::fopen("/proc/device-tree/model", "r")) {
++            char model[96] = {};
++            const bool cx10 = std::fgets(model, sizeof model, mf) &&
++                (std::strstr(model, "Goggles L") || std::strstr(model, "CX10") ||
++                 std::strstr(model, "F401"));
++            std::fclose(mf);
++            if (cx10) {
++                cx10_pacing_ = true;
++                write_trim(0);
++                printf("screen lock: CX10 BT.1120 panel, pixel clock trim held at 0, pacing on\n");
++                return;
++            }
++        }
+         if (access(kTrimParam, W_OK) != 0) {
+             printf("screen lock: no artosyn_dsi.clock_trim_ppb on this firmware\n");
+             return;
+@@ -686,7 +706,7 @@ class Ar9311Screen final : public PlaneScreen {
+         if (refresh_us_) sync_decide(now);
+         lead_tick(vblank_us, now);
+         if (clock_lock_on_) write_trim(ramp_now(now));
+-        if (!clock_lock_on_ || now < lock_next_us_ || !refresh_us_) return;
++        if ((!clock_lock_on_ && !cx10_pacing_) || now < lock_next_us_ || !refresh_us_) return;
+         lock_next_us_ = now + 1000000;
+         // Another air unit (told at link-up, before its pictures): the lock
+         // aims at its own camera rate, slewing there (a step would be a PCR
+@@ -792,9 +812,26 @@ class Ar9311Screen final : public PlaneScreen {
+                 set_in_order(false);
+             }
+             if (in_order_) ++in_order_s_;
++        } else if (cx10_pacing_ &&
++                   sync_run_.load(std::memory_order_relaxed) == display::sync_verified::kOff) {
++            // r72: 120->60 newest-first repeats/drops as camera and panel
++            // clocks drift (stutter). Held in-order queue presents every
++            // other picture evenly; no trim is written on CX10. Under
++            // LEAD/AUTO the camera phase is moved instead, so pacing
++            // stands down rather than stack a second mechanism.
++            set_in_order(true);
++            if (in_order_) ++in_order_s_;
+         } else {
+             set_in_order(false);
+         }
++        if (cx10_pacing_ && now >= lock_log_us_) {
++            lock_log_us_ = now + 5000000;
++            printf("cx10 pacing [%d:1]: in order %us (held dropped %u, replaced %u, late %u)\n",
++                   ratio, in_order_s_, held_dropped_.exchange(0),
++                   lock_replaced_.exchange(0), lock_late_);
++            in_order_s_ = 0; lock_late_ = 0; lock_slacks_.clear();
++            return;  // never trim the CX10 pixel clock (r21)
++        }
+         // Held where it is unless FOLLOW runs (OFF; LEAD moves the camera).
+         const bool lock_off = access("/tmp/kestrel-screenlock-off", F_OK) == 0 ||
+                               sync_run_.load(std::memory_order_relaxed) != display::sync_verified::kFollow;
+@@ -1158,7 +1195,7 @@ class Ar9311Screen final : public PlaneScreen {
+             latest_ = std::move(frame);
+             latest_taken_ = false;
+             const uint64_t ready = clock_us();
+-            if (clock_lock_on_ && ready_us_.size() < 1024) ready_us_.push_back(ready);
++            if ((clock_lock_on_ || cx10_pacing_) && ready_us_.size() < 1024) ready_us_.push_back(ready);
+             // LEAD: when it was ready, with its capture on the air unit's clock.
+             if (sync_run_.load(std::memory_order_relaxed) == display::sync_verified::kLead && lead_in_.size() < 1024)
+                 lead_in_.push_back({ready, air_cap_us});
