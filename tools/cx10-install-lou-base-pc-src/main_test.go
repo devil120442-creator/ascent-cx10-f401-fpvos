@@ -49,7 +49,7 @@ func (m *mockRemote) exec(cmd string, stdin []byte) (string, error) {
 		if strings.Contains(cmd, kw) && m.truncateSeen[kw] < n {
 			m.truncateSeen[kw]++
 			// 指令實際有執行（副作用照發生），只是輸出被截斷。
-			if strings.Contains(cmd, "S46kestrel-state") {
+			if strings.Contains(cmd, "umount /persist") {
 				m.quiesced = true
 				m.unmounted["/persist"] = true
 			}
@@ -73,7 +73,7 @@ func (m *mockRemote) exec(cmd string, stdin []byte) (string, error) {
 		return sent(m.model, 0)
 	case strings.Contains(cmd, "/proc/mtd"):
 		return sent("mtd0: 08000000 00020000 \"spi0.0\"\n", 0)
-	case strings.Contains(cmd, "S46kestrel-state"):
+	case strings.Contains(cmd, "umount /persist"):
 		m.quiesced = true
 		m.unmounted["/persist"] = true
 		return sent("", 0)
@@ -250,7 +250,7 @@ func TestFailuresStop(t *testing.T) {
 		}, "cat >"},
 		{"quiesce fail", func(m *mockRemote) {
 			m.mounts += "/dev/ubi0_0 /persist ubifs rw 0 0\n"
-			m.failOn = "S46kestrel-state"
+			m.failOn = "umount /persist"
 		}, "cat >"},
 		{"persist still mounted after quiesce", func(m *mockRemote) {
 			m.mounts += "/dev/ubi0_0 /persist ubifs rw 0 0\n"
@@ -298,7 +298,7 @@ func TestPersistMountQuiescedThenInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("flow: %v\n%s", err, out)
 	}
-	qi, pi := m.index("S46kestrel-state"), m.index("nand preflight")
+	qi, pi := m.index("umount /persist"), m.index("nand preflight")
 	if qi < 0 || pi < 0 || qi > pi {
 		t.Errorf("quiesce 應在 preflight 前: %v", m.cmds)
 	}
@@ -401,7 +401,7 @@ func TestQuiesceTruncatedOutputStateOK(t *testing.T) {
 	m.mounts += "/dev/ubi0_0 /persist ubifs rw,relatime 0 0\n" +
 		"/dev/loop0 /opt/kestrel squashfs ro 0 0\n"
 	m.mountsAfterQuiesce = clean
-	m.truncateFirst["S46kestrel-state"] = 1
+	m.truncateFirst["umount /persist"] = 1
 	m.truncateFirst["S60kestrel-gnd"] = 1
 	out, err := runFlow(t, m, false)
 	if err != nil {

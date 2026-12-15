@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r64** (upstream single-copy pairing store, hardware-confirmed 2026-12-15: link issue resolved, PERSIST OK, paired count=6; r58 audio/clock also confirmed). Same-day 40MHz bench succeeded: both ends Open8030, one-click tool wrote gear 5, bw=40 MHz, link 34.51 Mbps, MCS10, picture kept (bench only, not stable-40Mbps or field validation; use legal channels for flight). r65 candidate enables `bw_auto.enable=true` exactly as upstream VRX Pro for automatic widening (menu Max Bandwidth=40 is only a cap), not yet hardware-confirmed. Skipping r63 field test for the upstream model: /var/lib/kestrel -> /persist/fpvos/kestrel, S42 strict MTD name+size 23068672, EC header, volume fpv_data, ro_mode checks, never format; mirror merge removed, SD recordings only,
+CX10 (F401 V2.0 mainboard, AR9311 platform). Hardware-confirmed build: **lou-base r64**; latest candidate: **r67** (upstream single-copy pairing store, hardware-confirmed 2026-12-15: link issue resolved, PERSIST OK, paired count=6; r58 audio/clock also confirmed). Same-day 40MHz bench succeeded: both ends Open8030, one-click tool wrote gear 5, bw=40 MHz, link 34.51 Mbps, MCS10, picture kept (bench only, not stable-40Mbps or field validation; use legal channels for flight). r65 enables `bw_auto.enable=true` exactly as upstream VRX Pro for automatic widening (menu Max Bandwidth=40 is only a cap); r65b fixed the installer quiesce step (direct /persist unmount) and installed successfully; r66 is a subset backport of the HUD Stats screen (latency p50/p99, bitrate history, MCS/bandwidth/channel/power; UI differs from upstream's new menu, rebase pending); r67 swaps in the Open8030 v0.3.0 radio image (spectator has no UI, PA/bw_auto config preserved), candidate not yet hardware-confirmed. Skipping r63 field test for the upstream model: /var/lib/kestrel -> /persist/fpvos/kestrel, S42 strict MTD name+size 23068672, EC header, volume fpv_data, ro_mode checks, never format; mirror merge removed, SD recordings only,
 with audio and clock hardware-confirmed.
 
 > [!WARNING]
@@ -23,7 +23,7 @@ with audio and clock hardware-confirmed.
    (fpvOS air unit).
 6. Bench-test first, then fly close and low before trusting it.
 
-## Current features (r64)
+## Current features (r67 candidate)
 
 | Item | State |
 |---|---|
@@ -33,7 +33,9 @@ with audio and clock hardware-confirmed.
 | HUD: GPS speed/altitude, ARMED, goggles voltage, link mode + live power | ✅ |
 | Fixed FPV full-resolution recording, gallery HUD export (multi-select/select-all, replaces original) | ✅ |
 | Link time | ~10 s (r46, 1 s peer rotation) |
-| 40MHz auto width | r65 candidate: bw_auto on as upstream VRX Pro, not hardware-confirmed |
+| 40MHz auto width | r65 bw_auto as upstream VRX Pro; r65b installer quiesce fix installed successfully |
+| HUD Stats | r66 subset backport (latency/bitrate history/MCS/bandwidth), not upstream's full UI |
+| Open8030 v0.3.0 | r67 candidate: radio image only, spectator has no UI, not hardware-confirmed |
 | Boot to keys responsive | ~18 s (r51) |
 | Clock | PCF8563 RTC, keeps time while powered off (r56 confirmed) |
 | Air-unit settings | Goggles-global, auto-applied on link |
@@ -42,7 +44,7 @@ with audio and clock hardware-confirmed.
 ## Contents
 
 - [Quick start](#quick-start)
-- [Current features (r64)](#current-features-r64)
+- [Current features (r67 candidate)](#current-features-r67-candidate)
 - [History](#history-2026-12-11-to-12-13)
 - [Open8030 air-unit audio](#open8030-air-unit-audio-hardware-confirmed-correct-2026-12-15)
 - [Layout](#layout)
