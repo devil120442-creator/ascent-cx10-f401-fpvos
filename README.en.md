@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r64** (upstream single-copy pairing store candidate, not hardware-confirmed; r58 audio/clock confirmed). Skipping r63 field test for the upstream model: /var/lib/kestrel -> /persist/fpvos/kestrel, S42 strict MTD name+size 23068672, EC header, volume fpv_data, ro_mode checks, never format; mirror merge removed, SD recordings only,
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r64** (upstream single-copy pairing store, hardware-confirmed 2026-12-15: link issue resolved, PERSIST OK, paired count=6; r58 audio/clock also confirmed). Same-day 40MHz bench succeeded: both ends Open8030, one-click tool wrote gear 5, bw=40 MHz, link 34.51 Mbps, MCS10, picture kept (bench only, not stable-40Mbps or field validation; use legal channels for flight). Skipping r63 field test for the upstream model: /var/lib/kestrel -> /persist/fpvos/kestrel, S42 strict MTD name+size 23068672, EC header, volume fpv_data, ro_mode checks, never format; mirror merge removed, SD recordings only,
 with audio and clock hardware-confirmed.
 
 > [!WARNING]
@@ -367,10 +367,10 @@ not. Audio is independent of resolution — every FPV resolution/frame
 rate carries an audio track.
 
 **Q: Is an SD card required?**
-A: Recording and persistent settings need an SD card, so keep one inserted. r64's design goal is pairing/settings on internal NAND (`/persist/fpvos/kestrel`, single copy) surviving reboots without SD; r62 did not achieve it on hardware, r64 candidate awaits hardware confirmation. Without SD there is no recording.
+A: Recording needs an SD card, so keep one inserted. r64 stores pairing/settings on internal NAND (`/persist/fpvos/kestrel`, single copy); hardware-confirmed 2026-12-15 (PERSIST OK, paired count=6, link issue resolved), so it links and survives reboots without SD. Without SD there is no recording.
 
 **Q: What happens when I swap the memory card?**
-A: r64's design goal is card swaps not affecting pairing or settings (internal NAND single copy, awaiting hardware confirmation). Recordings stay on the old card; format the new card as exFAT.
+A: On r64 card swaps do not affect pairing or settings (internal NAND single copy, link fix hardware-confirmed). Recordings stay on the old card; format the new card as exFAT.
 
 **Q: Something went wrong while flashing?**
 A: Keep the install log and do not flash repeatedly. Return-to-stock

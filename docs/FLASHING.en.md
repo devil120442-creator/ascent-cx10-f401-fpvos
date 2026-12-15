@@ -312,7 +312,7 @@ resolution, every resolution/frame rate carries a track, in both
 STOCK and Open8030 modes.
 
 **Q: Is an SD card required?**
-A: Recording and persistent settings need an SD card, so keep one inserted. From r62 the paired list is mirrored to internal NAND (`/persist/fpvos/peer`), so linking and pairing survive reboots without SD; without SD there is no recording and settings do not persist (r62 is a candidate, not yet hardware-confirmed).
+A: Recording needs an SD card, so keep one inserted. From r64 pairing/settings live on internal NAND as a single copy (`/persist/fpvos/kestrel`); hardware-confirmed 2026-12-15 (PERSIST OK, paired count=6, link issue resolved), so linking survives reboots without SD. Without SD there is no recording. Same-day 40MHz bench succeeded (bw=40 MHz, link 34.51 Mbps, MCS10); bench only, not stable-40Mbps/field validation, use legal channels for flight.
 
 **Q: What happens when I swap the memory card?**
 A: From r62, swapping cards does not affect pairing (stored on internal NAND). Recordings stay on the old card; format the new card as exFAT. Settings come from the new card and may revert to defaults, so re-check the video-link settings (power/resolution/channel) after a swap.
