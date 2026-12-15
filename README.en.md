@@ -3,7 +3,7 @@
 [中文版](README.md) | English
 
 Porting history and tools for running fpvOS on the CADDX Ascent HD Goggles
-CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r62** (paired-list internal-persist candidate, not hardware-confirmed; r58 audio/clock confirmed),
+CX10 (F401 V2.0 mainboard, AR9311 platform). Latest build: **lou-base r63** (mount internal /persist candidate, not hardware-confirmed; r58 audio/clock confirmed). r62 without SD still failed on hardware: lou-base never mounted /persist, so the mirror wrote to ramdisk and vanished; r63 mounts fpv_data UBIFS at boot and shows the blocker on screen/log,
 with audio and clock hardware-confirmed.
 
 > [!WARNING]
@@ -23,7 +23,7 @@ with audio and clock hardware-confirmed.
    (fpvOS air unit).
 6. Bench-test first, then fly close and low before trusting it.
 
-## Current features (r62)
+## Current features (r63)
 
 | Item | State |
 |---|---|
@@ -41,7 +41,7 @@ with audio and clock hardware-confirmed.
 ## Contents
 
 - [Quick start](#quick-start)
-- [Current features (r62)](#current-features-r62)
+- [Current features (r63)](#current-features-r63)
 - [History](#history-2026-12-11-to-12-13)
 - [Open8030 air-unit audio](#open8030-air-unit-audio-hardware-confirmed-correct-2026-12-15)
 - [Layout](#layout)
@@ -367,10 +367,10 @@ not. Audio is independent of resolution — every FPV resolution/frame
 rate carries an audio track.
 
 **Q: Is an SD card required?**
-A: Recording and persistent settings need an SD card, so keep one inserted. From r62 the paired list is mirrored to internal NAND (`/persist/fpvos/peer`), so linking and pairing survive reboots without SD; without SD there is no recording and settings do not persist (r62 is a candidate, not yet hardware-confirmed).
+A: Recording and persistent settings need an SD card, so keep one inserted. r63's design goal is pairing on internal NAND (`/persist/fpvos/peer`) surviving reboots without SD; r62 did not achieve it on hardware (/persist unmounted), r63 candidate awaits hardware confirmation. Without SD there is no recording and settings do not persist.
 
 **Q: What happens when I swap the memory card?**
-A: From r62, swapping cards does not affect pairing (stored on internal NAND). Recordings stay on the old card; format the new card as exFAT. Settings come from the new card and may revert to defaults, so re-check the video-link settings (power/resolution/channel) after a swap.
+A: r63's design goal is card swaps not affecting pairing (internal NAND, awaiting hardware confirmation). Recordings stay on the old card; format the new card as exFAT. Settings come from the new card and may revert to defaults, so re-check the video-link settings (power/resolution/channel) after a swap.
 
 **Q: Something went wrong while flashing?**
 A: Keep the install log and do not flash repeatedly. Return-to-stock
