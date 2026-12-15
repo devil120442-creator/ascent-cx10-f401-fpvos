@@ -311,6 +311,12 @@ A: Lite+ yes, Lite has no microphone; audio is independent of
 resolution, every resolution/frame rate carries a track, in both
 STOCK and Open8030 modes.
 
+**Q: Is an SD card required?**
+A: Recording and persistent settings need an SD card, so keep one inserted. From r62 the paired list is mirrored to internal NAND (`/persist/fpvos/peer`), so linking and pairing survive reboots without SD; without SD there is no recording and settings do not persist (r62 is a candidate, not yet hardware-confirmed).
+
+**Q: What happens when I swap the memory card?**
+A: From r62, swapping cards does not affect pairing (stored on internal NAND). Recordings stay on the old card; format the new card as exFAT. Settings come from the new card and may revert to defaults, so re-check the video-link settings (power/resolution/channel) after a swap.
+
 **Q: How do I return to stock?**
 A: Goggles: "Returning to stock"; air unit: "Air unit back to stock";
 undo only audio with rollback v2.
