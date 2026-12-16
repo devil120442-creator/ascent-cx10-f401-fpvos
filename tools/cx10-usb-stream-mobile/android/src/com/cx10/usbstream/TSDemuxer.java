@@ -37,8 +37,8 @@ public final class TSDemuxer {
     private final ByteArrayOutputStream videoBatch = new ByteArrayOutputStream();
     private final ByteArrayOutputStream audioBatch = new ByteArrayOutputStream();
 
-    public long videoPackets;
-    public long audioPackets;
+    public volatile long videoPackets;
+    public volatile long audioPackets;
     public long resyncDrops;
 
     public TSDemuxer(Listener listener) {

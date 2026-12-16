@@ -22,6 +22,7 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
+import android.os.Process;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.Surface;
@@ -41,6 +42,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -175,6 +177,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile long statAudioFrames;
     private volatile long statAudioDropped;
     private volatile long statAudioPcmBytes;
+    private volatile long statQueueBytes;
+    private volatile long statQueueOverflow;
     // /stream.ts 404 fallback expiry: retry the audio path
     // automatically instead of staying on /stream.h265 forever.
     private volatile long tsRetryAfterMs;
@@ -335,6 +339,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void workerLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
         while (running && wantConnect) {
             try {
                 streamOnce();
@@ -435,8 +440,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     try {
                         n = in.read(chunk);
                     } catch (java.net.SocketTimeoutException e) {
-                        drainOutput();
-                        drainAudioOutput();
                         String wd = decoder.checkWatchdog();
                         if (wd != null) throw new IOException(wd);
                         decoder.maybeUpdateStatus();
@@ -445,8 +448,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (n < 0) throw new IOException("串流結束（眼鏡關閉或 USB 拔除）");
                     if (n == 0) continue;
                     decoder.feed(chunk, 0, n);
-                    drainOutput();
-                    drainAudioOutput();
                 }
             } finally {
                 decoder.close();
@@ -653,8 +654,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             tcp.onFrame(frame, frame.length, now);
                         }
                     }
-                    drainOutput();
-                    drainAudioOutput();
                 } else if (n < 0) {
                     // Timeout (normal, drives timers) or disconnect.
                     if (findCx10(manager) == null) {
@@ -758,7 +757,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         private final String pathLabel;
         private final boolean tsMode;
         private final ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
-        private boolean headerDone;
+        private volatile boolean headerDone;
+        // v9: receive/decode decoupling. v8 decoded on the receive
+        // thread, so a busy decoder (feedCodec waits up to 8 ms per
+        // AU, 120 AU/s) stalled USB reads and TCP ACKs; the goggles
+        // then sent in bursts and dropped to a keyframe, seen as
+        // occasional stutter, worse while recording (goggles CPU /
+        // pool pressure makes bursts bigger). The receive thread now
+        // only enqueues copies; a decoder thread demuxes/feeds/drains.
+        private static final int QUEUE_MAX_BYTES = 3 * 1024 * 1024;
+        private final ArrayDeque<byte[]> chunkQueue = new ArrayDeque<>();
+        private long chunkQueueBytes;
+        private volatile boolean queueOverflow;
+        private volatile String fatalReason;
+        private volatile boolean decoderRunning = true;
+        private Thread decoderThread;
         private final AnnexBParser parser;
         private final TSDemuxer demuxer;
         private final AdtsParser adtsParser;
@@ -770,7 +783,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         private long waitingSinceMs;
         private long droppedWhileWaiting;
         private boolean reconnectForKeyframe;
-        private long headerDoneMs;
+        private volatile long headerDoneMs;
         private String watchdogReason;
 
         StreamDecoder(String pathLabel, boolean tsMode) {
@@ -851,6 +864,62 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     adtsParser.feed(data, off, len);
                 }
             });
+            statQueueBytes = 0;
+            statQueueOverflow = 0;
+            decoderThread = new Thread(new Runnable() {
+                @Override public void run() { decoderLoop(); }
+            }, "cx10-decoder");
+            decoderThread.start();
+        }
+
+        /** Decoder thread: demux, feed codec, drain output/audio. */
+        private void decoderLoop() {
+            Process.setThreadPriority(
+                    Process.THREAD_PRIORITY_URGENT_DISPLAY);
+            while (decoderRunning) {
+                byte[] chunk = null;
+                synchronized (chunkQueue) {
+                    if (chunkQueue.isEmpty() && !queueOverflow) {
+                        try { chunkQueue.wait(5); }
+                        catch (InterruptedException ignored) { }
+                    }
+                    if (queueOverflow) {
+                        queueOverflow = false;
+                        chunkQueue.clear();
+                        chunkQueueBytes = 0;
+                        statQueueBytes = 0;
+                        if (!headerDone) {
+                            fatalReason = "接收佇列溢位（表頭未完成），自動重連";
+                        } else {
+                            // Dropped bytes mid-stream: resync the
+                            // parsers and wait for a keyframe instead
+                            // of feeding dependent frames. The TS
+                            // demuxer resyncs on the sync byte itself.
+                            parser.reset();
+                            waitingKeyframe = true;
+                            waitingSinceMs = System.currentTimeMillis();
+                            droppedWhileWaiting = 0;
+                            statVideoState = "佇列溢位，等 keyframe";
+                        }
+                    }
+                    if (!chunkQueue.isEmpty()) {
+                        chunk = chunkQueue.poll();
+                        chunkQueueBytes -= chunk.length;
+                        statQueueBytes = chunkQueueBytes;
+                    }
+                }
+                if (chunk != null) {
+                    try {
+                        processChunk(chunk, 0, chunk.length);
+                    } catch (IOException e) {
+                        if (fatalReason == null) {
+                            fatalReason = e.getMessage();
+                        }
+                    }
+                }
+                drainOutput();
+                drainAudioOutput();
+            }
         }
 
         private void feedPayload(byte[] data, int off, int len) {
@@ -865,7 +934,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return headerDone;
         }
 
+        /** Receive thread: enqueue only, never decode here (v9). */
         void feed(byte[] data, int off, int len) throws IOException {
+            if (fatalReason != null) throw new IOException(fatalReason);
+            byte[] copy = new byte[len];
+            System.arraycopy(data, off, copy, 0, len);
+            synchronized (chunkQueue) {
+                if (chunkQueueBytes + len > QUEUE_MAX_BYTES) {
+                    // Decoder >3 MB behind (~4 s): drop this chunk
+                    // and let the decoder thread resync, rather than
+                    // blocking USB reads / TCP ACKs.
+                    queueOverflow = true;
+                    statQueueOverflow++;
+                } else {
+                    chunkQueue.add(copy);
+                    chunkQueueBytes += len;
+                    statQueueBytes = chunkQueueBytes;
+                }
+                chunkQueue.notify();
+            }
+        }
+
+        private void processChunk(byte[] data, int off, int len)
+                throws IOException {
             if (!headerDone) {
                 int i = off;
                 int end = off + len;
@@ -938,6 +1029,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
          * decoder with no rendered frame coming out.
          */
         String checkWatchdog() {
+            if (fatalReason != null) return fatalReason;
             if (watchdogReason != null) return watchdogReason;
             if (!headerDone) return null;
             if (statRendered > 0) {
@@ -1003,18 +1095,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + (statAudioPcmBytes / 1024) + "KB";
             }
             setStatus(String.format(Locale.US,
-                    "%s %s  %s  session=%d\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d"
+                    "%s %s  %s  session=%d\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d  佇列 %dKB  溢位 %d"
                             + "\n聲音 %s  音訊封包 %d  音訊幀 %d  音訊丟棄 %d"
                             + "\n上次錯誤：%s",
                     statVideoState, statSize, statNet, sessionCount,
                     statBytes * 8.0 / secs / 1e6,
                     statAus / secs, statRendered / secs, statDropped,
+                    statQueueBytes / 1024, statQueueOverflow,
                     audioDiag, demuxer.audioPackets,
                     statAudioFrames, statAudioDropped,
                     lastError));
         }
 
         void close() {
+            decoderRunning = false;
+            synchronized (chunkQueue) { chunkQueue.notify(); }
+            if (decoderThread != null
+                    && decoderThread != Thread.currentThread()) {
+                try { decoderThread.join(2000); }
+                catch (InterruptedException ignored) { }
+            }
             releaseCodec();
             // Keep the AAC decoder + AudioTrack across sessions:
             // keyframe/watchdog reconnects must not restart audio

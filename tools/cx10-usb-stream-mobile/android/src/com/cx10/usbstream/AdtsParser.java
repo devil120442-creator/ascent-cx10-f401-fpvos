@@ -32,7 +32,7 @@ public final class AdtsParser {
     private final Listener listener;
     private final ByteArrayOutputStream pending = new ByteArrayOutputStream();
 
-    public long frames;
+    public volatile long frames;
     public long resyncDrops;
 
     public AdtsParser(Listener listener) {

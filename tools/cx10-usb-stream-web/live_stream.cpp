@@ -28,6 +28,7 @@ namespace {
 constexpr int kPort = 8080;
 constexpr const char* kBindAddr = "192.168.3.1";  // the USB CDC-NCM address
 constexpr int kPoolReserve = 8;                   // as the DVR sink keeps
+constexpr size_t kCopyBudget = 2 * 1024 * 1024;   // live copies in flight
 
 uint64_t now_ms() {
     timespec ts;
@@ -109,17 +110,40 @@ void LiveStreamSink::on_parameter_sets(const std::vector<std::vector<uint8_t>>& 
 
 void LiveStreamSink::on_picture(const bus::PictureRef& pic) {
     if (!enabled_.load() || !viewer_.load()) return;
-    // Incomplete picture, or the pool running low: drop and resync on a
-    // keyframe. Copying here would spend the radio thread's time; a live
-    // viewer would rather skip than slow the link or the decoder.
-    if (pic->whole == 0 || pic->pool->free_count() < kPoolReserve) {
+    // Incomplete picture: drop and resync on a keyframe.
+    if (pic->whole == 0) {
         resync_.store(true);
         keyframe_wanted_.store(true);
         return;
     }
     Item it;
     it.keyframe = pic->keyframe;
-    it.pic = pic;
+    if (pic->pool->free_count() < kPoolReserve) {
+        // Pool running low (recording holds buffers): copy the
+        // picture out, as the DVR sink does, instead of dropping
+        // to the next keyframe (r87; that drop was the
+        // recording-makes-live-stutter path). Bounded: if copies
+        // already hold the budget the viewer is truly behind.
+        const size_t len = pic->len;
+        if (copy_bytes_.load() + len > kCopyBudget) {
+            resync_.store(true);
+            keyframe_wanted_.store(true);
+            return;
+        }
+        static uint64_t copied = 0;
+        if (++copied <= 3 || copied % 1000 == 0)
+            printf("usb-stream: pool low - picture copied out (%llu so far)\n",
+                   (unsigned long long)copied);
+        copy_bytes_.fetch_add(len);
+        it.copy = std::shared_ptr<const std::vector<uint8_t>>(
+            new std::vector<uint8_t>(pic->data(), pic->data() + len),
+            [this, len](const std::vector<uint8_t>* v) {
+                copy_bytes_.fetch_sub(len);
+                delete v;
+            });
+    } else {
+        it.pic = pic;
+    }
     if (!ring_.push(std::move(it))) {  // full: viewer behind
         resync_.store(true);
         keyframe_wanted_.store(true);
@@ -537,8 +561,8 @@ int LiveStreamSink::serve(int client, int listen_fd) {
                    ps ? ps->size() : 0);
             fflush(stdout);
         }
-        const uint8_t* p = it.pic->data();
-        const size_t n = it.pic->len;
+        const uint8_t* p = it.copy ? it.copy->data() : it.pic->data();
+        const size_t n = it.copy ? it.copy->size() : it.pic->len;
         if (ts) {
             const uint64_t t = now_ms();
             if (!epoch_ms) epoch_ms = t;
@@ -552,7 +576,6 @@ int LiveStreamSink::serve(int client, int listen_fd) {
             au.insert(au.end(), p, p + n);
             mux.video(au.data(), au.size(), pts90(t), it.keyframe);
             if (!ts_flush()) break;
-            if (!drain_audio()) break;
         } else if (mp4) {
             if (!mp4_mux && !ps) {  // parameter sets arrived after keying
                 std::lock_guard<bus::PiMutex> lk(ps_mu_); ps = ps_;
@@ -592,7 +615,6 @@ int LiveStreamSink::serve(int client, int listen_fd) {
                                             : MP4E_SAMPLE_DEFAULT);
                 if (!mp4_maybe_flush()) break;
             }
-            if (!drain_audio()) break;
         } else {
             bool ok = true;
             if (ps) for (const auto& set : *ps)

@@ -179,7 +179,7 @@ public final class TcpClient {
                     && nowMs - lastRequestMs >= 1000) {
                 sendRequest(nowMs); // retransmit, same sequence
             }
-            if (ackPendingBytes > 0 && nowMs - ackPendingSinceMs >= 40) {
+            if (ackPendingBytes > 0 && nowMs - ackPendingSinceMs >= 10) {
                 sendAck();
             }
             if (nowMs - lastRxMs >= 10000
@@ -366,7 +366,7 @@ public final class TcpClient {
                     ackPendingSinceMs = nowMs;
                 }
                 ackPendingBytes += pLen;
-                if (psh || ackPendingBytes >= 2 * OUR_MSS) {
+                if (psh || ackPendingBytes >= OUR_MSS) {
                     sendAck();
                 }
             }
