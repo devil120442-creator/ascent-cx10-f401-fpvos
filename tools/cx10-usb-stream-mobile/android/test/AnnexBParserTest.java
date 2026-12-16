@@ -17,6 +17,15 @@ public class AnnexBParserTest {
         return o.toByteArray();
     }
 
+    static byte[] sliceTid(int type, int temporalId, int fill) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        o.write(0); o.write(0); o.write(0); o.write(1);
+        o.write((type << 1) & 0x7e);
+        o.write((temporalId + 1) & 0x07); // nuh_temporal_id_plus1
+        o.write(0x80); o.write(fill); o.write(fill); o.write(0x40);
+        return o.toByteArray();
+    }
+
     static byte[] slice(int type, boolean first, int fill) {
         // first payload byte: first_slice_segment_in_pic_flag in bit 7
         return nal(type, first ? 0x80 : 0x00, fill, fill, 0x40);
@@ -32,7 +41,7 @@ public class AnnexBParserTest {
             public void onParameterSets(byte[] v, byte[] s, byte[] pp) {
                 events.add("params");
             }
-            public void onAccessUnit(byte[] d, boolean key) {
+            public void onAccessUnit(byte[] d, boolean key, int tid) {
                 events.add("au key=" + key + " len=" + d.length);
             }
         });
@@ -65,7 +74,7 @@ public class AnnexBParserTest {
         events.clear();
         AnnexBParser p2 = new AnnexBParser(new AnnexBParser.Listener() {
             public void onParameterSets(byte[] v, byte[] s, byte[] pp) { events.add("params"); }
-            public void onAccessUnit(byte[] d, boolean key) { events.add("au key=" + key); }
+            public void onAccessUnit(byte[] d, boolean key, int tid) { events.add("au key=" + key); }
         });
         ByteArrayOutputStream s2 = new ByteArrayOutputStream();
         s2.write(new byte[]{9, 9, 9});
@@ -78,6 +87,22 @@ public class AnnexBParserTest {
         p2.flush();
         System.out.println(events);
         check("resync after garbage", p2.accessUnits == 1 && p2.keyframes == 1);
+
+        // Temporal ids: base layer tid 0, enhancement tid 2.
+        final List<Integer> tids = new ArrayList<>();
+        AnnexBParser p3 = new AnnexBParser(new AnnexBParser.Listener() {
+            public void onParameterSets(byte[] v, byte[] s, byte[] pp) { }
+            public void onAccessUnit(byte[] d, boolean key, int tid) { tids.add(tid); }
+        });
+        ByteArrayOutputStream s3 = new ByteArrayOutputStream();
+        s3.write(sliceTid(19, 0, 0x11));
+        s3.write(sliceTid(1, 2, 0x22));
+        s3.write(sliceTid(1, 1, 0x33));
+        s3.write(sliceTid(1, 0, 0x44));
+        byte[] d3 = s3.toByteArray();
+        p3.feed(d3, 0, d3.length);
+        p3.flush();
+        check("temporal ids 0,2,1,0", tids.toString().equals("[0, 2, 1, 0]"));
 
         System.out.println(failures == 0 ? "ALL PASS" : failures + " FAILURES");
         System.exit(failures == 0 ? 0 : 1);

@@ -178,7 +178,7 @@ public class TsAudioTest {
         final List<Boolean> auKeys = new ArrayList<>();
         AnnexBParser annex = new AnnexBParser(new AnnexBParser.Listener() {
             public void onParameterSets(byte[] v, byte[] s, byte[] p) { }
-            public void onAccessUnit(byte[] d, boolean key) {
+            public void onAccessUnit(byte[] d, boolean key, int tid) {
                 auKeys.add(key);
             }
         });

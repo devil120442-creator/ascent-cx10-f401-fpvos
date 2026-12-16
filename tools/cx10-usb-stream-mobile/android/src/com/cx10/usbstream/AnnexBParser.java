@@ -21,8 +21,12 @@ public final class AnnexBParser {
         /** VPS/SPS/PPS (each including a 4-byte start code) changed. */
         void onParameterSets(byte[] vps, byte[] sps, byte[] pps);
 
-        /** One access unit, Annex-B with 4-byte start codes. */
-        void onAccessUnit(byte[] data, boolean keyframe);
+        /** One access unit, Annex-B with 4-byte start codes.
+         *  temporalId is the VCL nuh_temporal_id (0 = base layer;
+         *  higher layers never reference-check against dropping:
+         *  a picture may only reference temporal_id <= its own,
+         *  so shedding tid>=1 AUs cannot break the tid 0 chain). */
+        void onAccessUnit(byte[] data, boolean keyframe, int temporalId);
     }
 
     private static final int MAX_PENDING = 4 * 1024 * 1024;
@@ -32,6 +36,7 @@ public final class AnnexBParser {
     private final List<byte[]> auNals = new ArrayList<>();
     private boolean auHasVcl;
     private boolean auKeyframe;
+    private int auTemporalId;
 
     private byte[] vps, sps, pps;
     private boolean paramSetsDirty;
@@ -49,6 +54,7 @@ public final class AnnexBParser {
         auNals.clear();
         auHasVcl = false;
         auKeyframe = false;
+        auTemporalId = 0;
         vps = sps = pps = null;
         paramSetsDirty = false;
     }
@@ -155,6 +161,11 @@ public final class AnnexBParser {
 
         auNals.add(nal);
         if (isVcl) {
+            if (!auHasVcl && end - from >= 2) {
+                // nuh_temporal_id_plus1 is the low 3 bits of the
+                // second NAL header byte.
+                auTemporalId = Math.max(0, (buf[from + 1] & 0x07) - 1);
+            }
             auHasVcl = true;
             if (nalType >= 16 && nalType <= 21) {
                 auKeyframe = true; // BLA / IDR / CRA
@@ -178,13 +189,15 @@ public final class AnnexBParser {
             p += n.length;
         }
         boolean key = auKeyframe;
+        int tid = auTemporalId;
         auNals.clear();
         auHasVcl = false;
         auKeyframe = false;
+        auTemporalId = 0;
         reportParamSets();
         accessUnits++;
         if (key) keyframes++;
-        listener.onAccessUnit(data, key);
+        listener.onAccessUnit(data, key, tid);
     }
 
     private void reportParamSets() {
