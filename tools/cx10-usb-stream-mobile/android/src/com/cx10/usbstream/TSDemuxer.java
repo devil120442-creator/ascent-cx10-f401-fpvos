@@ -45,6 +45,15 @@ public final class TSDemuxer {
         this.listener = listener;
     }
 
+    /** Drop partial packets/batches after a queue overflow,
+     *  keeping counters (audioPackets drives the microphone
+     *  watchdog; zeroing it would false-trigger a reconnect). */
+    public synchronized void resetBuffers() {
+        pending.reset();
+        videoBatch.reset();
+        audioBatch.reset();
+    }
+
     public synchronized void reset() {
         pending.reset();
         videoBatch.reset();

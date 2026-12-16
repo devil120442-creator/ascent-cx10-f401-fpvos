@@ -39,6 +39,12 @@ public final class AdtsParser {
         this.listener = listener;
     }
 
+    /** Drop a partial frame after a queue overflow, keeping
+     *  counters for the status line. */
+    public synchronized void resetBuffers() {
+        pending.reset();
+    }
+
     public synchronized void reset() {
         pending.reset();
         frames = 0;

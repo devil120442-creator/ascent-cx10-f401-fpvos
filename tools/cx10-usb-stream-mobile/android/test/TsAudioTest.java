@@ -226,6 +226,22 @@ public class TsAudioTest {
                 auKeys.size() == 3 && auKeys.get(0)
                         && !auKeys.get(1) && !auKeys.get(2));
 
+        // resetBuffers (v10 queue overflow): partial TS/ADTS data
+        // is dropped but counters survive for the status line /
+        // microphone watchdog.
+        demux3.feed(auData, 0, 100); // partial TS packet held
+        long vpBefore = demux3.videoPackets;
+        demux3.resetBuffers();
+        check("demux resetBuffers keeps counters",
+                demux3.videoPackets == vpBefore);
+        AdtsParser partial = new AdtsParser(new AdtsParser.Listener() {
+            @Override public void onAudioFrame(byte[] d, int r, int c,
+                                               byte[] csd) { }
+        });
+        partial.feed(new byte[] {(byte) 0xff, (byte) 0xf1, 0x4c}, 0, 3);
+        partial.resetBuffers();
+        check("adts resetBuffers keeps counters", partial.frames == 0);
+
         if (failures > 0) {
             System.out.println(failures + " FAILURES");
             System.exit(1);

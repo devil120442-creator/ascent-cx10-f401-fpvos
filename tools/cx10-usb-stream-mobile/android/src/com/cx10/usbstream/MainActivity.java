@@ -48,7 +48,17 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v8 (r85 Pad 5 video:
+ * CX10 USB live stream viewer for Android, v10 (v9 Pad 5:
+ * sound normal but picture dropped after the first frame. v9
+ * split receive/decode but feedCodec still waited only 8 ms
+ * for an input buffer; the queue now delivers AUs in bursts
+ * instead of paced by USB arrival, so a busy decoder dropped
+ * an AU and everything after it waited for a keyframe. v10
+ * waits up to 120 ms on the decoder thread (the receive queue
+ * absorbs bursts, which is what the split was for), bounds
+ * stale queue at 1.5 MB, clears TS/ADTS partial buffers on
+ * overflow, and reconnects if frames stop coming out while
+ * data still flows. v8 (r85 Pad 5 video:
  * picture up but a black flash every few seconds, session=18->31
  * in ~50 s, status waiting-for-keyframe with 50-116 dropped AUs
  * and 1-2 rendered fps against ~110 AU fps. One busy-decoder
@@ -179,6 +189,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile long statAudioPcmBytes;
     private volatile long statQueueBytes;
     private volatile long statQueueOverflow;
+    private volatile long statFed;
+    private volatile long lastFrameProgressMs;
+    private volatile long lastDataMs;
     // /stream.ts 404 fallback expiry: retry the audio path
     // automatically instead of staying on /stream.h265 forever.
     private volatile long tsRetryAfterMs;
@@ -765,7 +778,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // occasional stutter, worse while recording (goggles CPU /
         // pool pressure makes bursts bigger). The receive thread now
         // only enqueues copies; a decoder thread demuxes/feeds/drains.
-        private static final int QUEUE_MAX_BYTES = 3 * 1024 * 1024;
+        private static final int QUEUE_MAX_BYTES = 1536 * 1024;
         private final ArrayDeque<byte[]> chunkQueue = new ArrayDeque<>();
         private long chunkQueueBytes;
         private volatile boolean queueOverflow;
@@ -790,6 +803,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             this.pathLabel = pathLabel;
             this.tsMode = tsMode;
             statBytes = 0; statAus = 0; statRendered = 0; statDecoded = 0; statDropped = 0;
+            statFed = 0; lastFrameProgressMs = 0; lastDataMs = 0;
             statAudioFrames = 0; statAudioDropped = 0;
             statAudioPcmBytes = 0;
             statAudio = tsMode ? "等音訊幀" : "無聲（眼鏡需 r83+，按重新連線重試）";
@@ -896,6 +910,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             // of feeding dependent frames. The TS
                             // demuxer resyncs on the sync byte itself.
                             parser.reset();
+                            demuxer.resetBuffers();
+                            adtsParser.resetBuffers();
                             waitingKeyframe = true;
                             waitingSinceMs = System.currentTimeMillis();
                             droppedWhileWaiting = 0;
@@ -941,7 +957,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             System.arraycopy(data, off, copy, 0, len);
             synchronized (chunkQueue) {
                 if (chunkQueueBytes + len > QUEUE_MAX_BYTES) {
-                    // Decoder >3 MB behind (~4 s): drop this chunk
+                    // Decoder >1.5 MB behind (~1-2 s of stream):
+                    // the queued picture is stale; drop this chunk
                     // and let the decoder thread resync, rather than
                     // blocking USB reads / TCP ACKs.
                     queueOverflow = true;
@@ -957,6 +974,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         private void processChunk(byte[] data, int off, int len)
                 throws IOException {
+            lastDataMs = System.currentTimeMillis();
             if (!headerDone) {
                 int i = off;
                 int end = off + len;
@@ -1050,6 +1068,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     return watchdogReason;
                 }
                 if (demuxer.audioPackets > 0) audioReconnects = 0;
+                // Picture was up but no decoded frame has come out
+                // for 4 s while data still flows (v9: first frame
+                // then drops): reconnect for a fresh keyframe
+                // instead of freezing with sound playing. The
+                // waiting-keyframe path normally fires first;
+                // this covers a codec that silently stops output.
+                long nowMs = System.currentTimeMillis();
+                if (lastFrameProgressMs > 0
+                        && nowMs - lastFrameProgressMs > 4000
+                        && nowMs - lastDataMs < 2000) {
+                    watchdogReason = "畫面停滯 4 秒（AU=" + statAus
+                            + " 餵入=" + statFed + " 丟棄=" + statDropped
+                            + " 佇列=" + (statQueueBytes / 1024)
+                            + "KB），自動重連取新 keyframe";
+                    return watchdogReason;
+                }
                 return null;
             }
             long now = System.currentTimeMillis();
@@ -1095,12 +1129,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + (statAudioPcmBytes / 1024) + "KB";
             }
             setStatus(String.format(Locale.US,
-                    "%s %s  %s  session=%d\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d  佇列 %dKB  溢位 %d"
+                    "%s %s  %s  session=%d\n%.1f Mbps  AU %.0f fps  餵入 %d  顯示 %.0f fps  丟棄 %d  佇列 %dKB  溢位 %d"
                             + "\n聲音 %s  音訊封包 %d  音訊幀 %d  音訊丟棄 %d"
                             + "\n上次錯誤：%s",
                     statVideoState, statSize, statNet, sessionCount,
                     statBytes * 8.0 / secs / 1e6,
-                    statAus / secs, statRendered / secs, statDropped,
+                    statAus / secs, statFed, statRendered / secs, statDropped,
                     statQueueBytes / 1024, statQueueOverflow,
                     audioDiag, demuxer.audioPackets,
                     statAudioFrames, statAudioDropped,
@@ -1182,11 +1216,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             // briefly for an input buffer instead of dropping on
             // a zero timeout, which used to freeze the picture
             // until the next (possibly distant) keyframe.
-            drainOutput();
-            int idx = codec.dequeueInputBuffer(keyframe ? 50000 : 8000);
-            if (idx < 0) {
+            // v10: wait properly. This runs on the decoder
+            // thread and the receive queue absorbs bursts, so
+            // blocking here paces feeding to the codec instead
+            // of dropping an AU (which then waits for a distant
+            // keyframe while sound keeps playing: v9 first
+            // frame then drops). Drain output between slices so
+            // rendered frames keep flowing while waiting.
+            long waitDeadline = System.currentTimeMillis()
+                    + (keyframe ? 200 : 120);
+            int idx = -1;
+            while (true) {
                 drainOutput();
-                idx = codec.dequeueInputBuffer(0);
+                idx = codec.dequeueInputBuffer(10000);
+                if (idx >= 0
+                        || System.currentTimeMillis() >= waitDeadline) {
+                    break;
+                }
             }
             if (idx < 0) {
                 // Decoder busy: drop rather than queue latency.
@@ -1204,6 +1250,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             long ptsUs = System.nanoTime() / 1000;
             codec.queueInputBuffer(idx, 0, data.length, ptsUs,
                     keyframe ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+            statFed++;
             return true;
         } catch (Exception e) {
             statDropped++;
@@ -1238,6 +1285,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 latest = idx;
             }
             if (latest >= 0) {
+                lastFrameProgressMs = System.currentTimeMillis();
                 // Render at most ~60 fps: the panel is 60 Hz, and
                 // rendering every 120 fps frame backpressures the
                 // SurfaceView buffer queue, stalling decoder output
