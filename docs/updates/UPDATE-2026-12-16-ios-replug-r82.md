@@ -29,8 +29,10 @@
   2s/cnt 3）；請求 header 讀完整才進串流迴圈。
 
 檔案：
-- iOS IPA（CI 建置後補雜湊）：Sideloadly 同 Apple ID 覆蓋安裝，
-  不必刪舊版；免費簽名約 7 天。
+- iOS IPA `cx10-usb-stream-ios-v3-unsigned.ipa` 94,193 bytes
+  SHA-256 `a1f489685ded6ae68daf19f9f001d6b2894c605350cc9a6efd765126d1f0f9e6`
+  （CI run 49831727906 success，版號 1.0.2/3 已驗證）：
+  Sideloadly 同 Apple ID 覆蓋安裝，不必刪舊版；免費簽名約 7 天。
 - `cx10-install-lou-base-r82.exe` SHA-256
   `ce1a42cc84c83c41b1a39d869bf02dad992468cf498290bd5e49917bb1fc6ec3`
 - `cx10-install-lou-base-r82-en.exe`（English version）SHA-256
@@ -43,7 +45,7 @@
 驗證（host）：live_stream.cpp aarch64 語法檢查通過；runtime
 交叉建置成功，squashfs 內 kestrel-gnd 含新 log 字串；r82
 打包斷言 r81 基底雜湊、MAC 00 保留、CRC/分區上限通過；
-安裝器 go vet/test 中英 PASS。iOS 以 CI 編譯為準。
+安裝器 go vet/test 中英 PASS。iOS CI 編譯成功。
 未實機確認，不宣稱已修好。
 
 測試步驟：
