@@ -1,4 +1,4 @@
-// cx10-864p60-probe v2: one-click zero-firmware-change probe whether the
+// cx10-864p60-probe v3: one-click zero-firmware-change probe whether the
 // current air unit directly accepts 1536x864@60.
 //
 // Mechanism (verified in kestrel-gnd source, work-rebase tree):
@@ -248,6 +248,34 @@ func lastRestored(logText string) (key string, w, h, fps int, ok bool) {
 	return m[1], w, h, fps, true
 }
 
+// currentMode returns the linked unit key (from the last restored-cfg
+// line) and the CURRENT mode: the last mode event in log order among
+// restored-cfg and air-report lines. Restored cfg is only printed at
+// link time, so switching mode in the menu afterwards (720p60 ->
+// 864p120, seen on hardware 2026-12-16) leaves it stale while the air
+// report shows the real current mode; v2 checked restored only and
+// falsely refused. An air report older than the last restored line is
+// stale (previous link) and does not count.
+func currentMode(logText string) (key string, w, h, fps int, ok bool) {
+	restored := reRestored.FindAllStringSubmatchIndex(logText, -1)
+	if len(restored) == 0 {
+		return "", 0, 0, 0, false
+	}
+	last := restored[len(restored)-1]
+	key = logText[last[2]:last[3]]
+	w, _ = strconv.Atoi(logText[last[4]:last[5]])
+	h, _ = strconv.Atoi(logText[last[6]:last[7]])
+	fps, _ = strconv.Atoi(logText[last[8]:last[9]])
+	for _, m := range reAirRep.FindAllStringSubmatchIndex(logText, -1) {
+		if m[0] > last[0] {
+			w, _ = strconv.Atoi(logText[m[2]:m[3]])
+			h, _ = strconv.Atoi(logText[m[4]:m[5]])
+			fps, _ = strconv.Atoi(logText[m[6]:m[7]])
+		}
+	}
+	return key, w, h, fps, true
+}
+
 type sample struct {
 	at     time.Time
 	frames uint64
@@ -382,7 +410,7 @@ func parseLogMeta(out string) (markerRC int, size int64, inode string) {
 
 func captureFresh(r runner, log io.Writer, label string) freshLog {
 	f := freshLog{
-		marker: fmt.Sprintf("cx10-864p60-probe-v2-marker-%d", time.Now().UnixNano()),
+		marker: fmt.Sprintf("cx10-864p60-probe-v3-marker-%d", time.Now().UnixNano()),
 		size:   -1,
 	}
 	// Final echo keeps RC 0 deliberately: every field is parsed and a
@@ -530,7 +558,7 @@ func run(host string, monitorSec int, dryRun bool, console io.Writer) int {
 	fmt.Fprintln(console, "========================================")
 	exe, _ := os.Executable()
 	logName := filepath.Join(filepath.Dir(exe),
-		"cx10-864p60-probe-v2-"+time.Now().Format("20060102-150405")+".log")
+		"cx10-864p60-probe-v3-"+time.Now().Format("20060102-150405")+".log")
 	logFile, err := os.Create(logName)
 	if err != nil {
 		fmt.Fprintf(console, "log create failed: %v\n", err)
@@ -555,7 +583,7 @@ func run(host string, monitorSec int, dryRun bool, console io.Writer) int {
 		return 1
 	}
 	before, _ := sectionE(r, log, "before: mode/link", grepLogTail+"30")
-	key, w, h, fps, ok := lastRestored(before)
+	key, w, h, fps, ok := currentMode(before)
 	if !ok || w != 1536 || h != 864 || fps != 120 {
 		fmt.Fprintln(log, msgNot864p120)
 		return 1

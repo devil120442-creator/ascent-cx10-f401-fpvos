@@ -196,3 +196,33 @@ func TestEditScopeAndProcCount(t *testing.T) {
 		t.Fatal("garbage proc count accepted")
 	}
 }
+
+func TestCurrentModeAfterMenuSwitch(t *testing.T) {
+	// Hardware log 2026-12-16: linked at 720p60 (restored cfg), then
+	// menu switched to 864p120; air report shows current mode.
+	logText := "ar8030: [sky_ABCD1234] restored camera cfg: ch0=1280x720@60 ev=0\n" +
+		"ar8030: air unit reports ch0=1280x720@60 ev=0\n" +
+		"ar8030: SET_CHN_RES ch0 1536x864@120 seq=0x21 -> 18\n" +
+		"ar8030: air unit reports ch0=1536x864@120 ev=0\n"
+	key, w, h, fps, ok := currentMode(logText)
+	if !ok || key != "sky_ABCD1234" || w != 1536 || h != 864 || fps != 120 {
+		t.Fatalf("currentMode %s %d %d %d %v", key, w, h, fps, ok)
+	}
+	// Stale air report from a previous link must not override a newer
+	// restored line.
+	stale := "ar8030: air unit reports ch0=1536x864@120 ev=0\n" +
+		"ar8030: [sky_ABCD1234] restored camera cfg: ch0=1280x720@60 ev=0\n"
+	_, w, h, fps, ok = currentMode(stale)
+	if !ok || w != 1280 || h != 720 || fps != 60 {
+		t.Fatalf("stale currentMode %d %d %d %v", w, h, fps, ok)
+	}
+	// Later switch away from 864p120 must be seen too.
+	away := logText + "ar8030: air unit reports ch0=1920x1080@60 ev=0\n"
+	_, w, h, fps, _ = currentMode(away)
+	if w != 1920 || h != 1080 || fps != 60 {
+		t.Fatalf("away currentMode %d %d %d", w, h, fps)
+	}
+	if _, _, _, _, ok := currentMode("ar8030: air unit reports ch0=1536x864@120 ev=0\n"); ok {
+		t.Fatal("no restored key accepted")
+	}
+}

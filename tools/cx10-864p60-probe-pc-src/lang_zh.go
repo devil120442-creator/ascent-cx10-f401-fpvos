@@ -3,7 +3,7 @@
 package main
 
 const (
-	msgTitle             = " CX10 864p60 probe v2 一鍵工具（候選，未實機確認）"
+	msgTitle             = " CX10 864p60 probe v3 一鍵工具（候選，未實機確認）"
 	msgIntro             = " 前置：眼鏡 USB 接 PC、雙端 Open8030、已連上 864p120 有畫面、bench 不飛行。工具備份 receiver.conf，只改已連天空端的 ch0_fps 120→60 並重啟眼鏡 runtime（約 45 秒監看），判 ack／天空端回報／實際解碼幀率"
 	msgRestore           = " 自動還原：無論結果如何都還原備份、重啟並驗 864p120 回來；若還原未驗證，選單手選 864p120 或重開眼鏡，不要飛行"
 	msgPressEnter        = "按 Enter 關閉..."

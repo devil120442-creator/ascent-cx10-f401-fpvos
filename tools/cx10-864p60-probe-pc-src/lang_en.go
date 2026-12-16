@@ -3,7 +3,7 @@
 package main
 
 const (
-	msgTitle             = " CX10 864p60 probe v2 one-click tool (English version) (candidate, not hardware-confirmed)"
+	msgTitle             = " CX10 864p60 probe v3 one-click tool (English version) (candidate, not hardware-confirmed)"
 	msgIntro             = " Prerequisites: goggles on USB to PC, Open8030 both ends, linked at 864p120 with picture, bench only do not fly. Backs up receiver.conf, sets only the linked unit's ch0_fps 120->60, restarts the goggles runtime (~45s monitor), judges ack / air-reported mode / decoded frame rate"
 	msgRestore           = " Auto-restore: whatever happens it restores the backup, restarts and verifies 864p120 is back; if restore is unverified, pick 864p120 in the menu or reboot the goggles, do not fly"
 	msgPressEnter        = "Press Enter to close..."
