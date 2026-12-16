@@ -135,6 +135,14 @@ public final class TcpClient {
         return lastRxMs;
     }
 
+    public int synRetries() {
+        return synRetries;
+    }
+
+    public int localPort() {
+        return localPort;
+    }
+
     public void start(long nowMs) throws IOException {
         startMs = nowMs;
         lastRxMs = nowMs;
@@ -274,12 +282,35 @@ public final class TcpClient {
         int payloadLen = end - payloadOff;
         lastRxMs = nowMs;
 
+        if (state == ST_SYN && rst) {
+            if (ackFlag && ack == isn + 1) {
+                close("對端 RST（串流服務未啟動或已關閉）");
+            }
+            // RST for some older incarnation of this 4-tuple: it
+            // cleared that socket; keep retransmitting our SYN.
+            return;
+        }
         if (rst) {
             close("對端 RST（串流服務未啟動或已關閉）");
             return;
         }
 
         if (state == ST_SYN) {
+            if (ackFlag && !syn && ack != isn + 1) {
+                // Challenge ACK from a previous incarnation of this
+                // 4-tuple still alive / in TIME_WAIT on the goggles
+                // (seen on Pad 5 v4: reconnect-for-keyframe reused
+                // local port 40000, ARP answered but every SYN was
+                // dropped and the app sat in SYN over a stale frame).
+                // RFC 793: answer with RST whose sequence is the
+                // ACK field, which kills the old socket, then retry
+                // with a fresh ISN instead of ignoring it forever.
+                sendTcp(ack, 0, 0x04, null, 0, 0);
+                isn += 0x10000;
+                synRetries = 0;
+                sendSynSegment(nowMs);
+                return;
+            }
             if (syn && ackFlag && ack == isn + 1) {
                 rcvNxt = seq + 1;
                 sndUna = ack;

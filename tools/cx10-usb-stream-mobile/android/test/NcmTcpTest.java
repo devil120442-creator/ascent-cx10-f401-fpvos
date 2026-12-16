@@ -229,6 +229,41 @@ public class NcmTcpTest {
         tcp3.tick(3000);
         check(net3.sent.size() == before, "no retransmit after ACK");
 
+        // Challenge ACK from a previous 4-tuple incarnation during
+        // SYN (Pad 5 v4 stuck-in-SYN): must RST it (seq = its ACK
+        // field) and retry SYN with a fresh ISN, then establish on
+        // the new ISN. peerTcp dst port is 40000, use that port.
+        FakeNet net4 = new FakeNet();
+        TcpClient tcp4 = new TcpClient(net4, net4, OUR_MAC, OUR_IP, PEER_IP,
+                8080, 40000, PEER_MAC, 10000);
+        tcp4.setRequest(request);
+        tcp4.start(0);
+        tcp4.onFrame(peerArpReply(), 42, 10);
+        check(tcpSeq(net4.last()) == 10000, "challenge: initial SYN ISN");
+        byte[] challenge = peerTcp(777001, 424242, 0x10, new byte[0]);
+        tcp4.onFrame(challenge, challenge.length, 20);
+        check(!tcp4.isClosed() && "SYN".equals(tcp4.stateName()),
+                "challenge ACK does not close");
+        byte[] rstOut = net4.sent.get(net4.sent.size() - 2);
+        check((tcpFlags(rstOut) & 0x04) != 0 && tcpSeq(rstOut) == 424242,
+                "challenge ACK answered with RST seq=ack");
+        int newIsn = tcpSeq(net4.last());
+        check((tcpFlags(net4.last()) & 0x02) != 0 && newIsn != 10000,
+                "SYN retried with fresh ISN");
+        tcp4.onFrame(peerTcp(8000, newIsn + 1, 0x12, new byte[0]), 54, 30);
+        check(net4.established && tcp4.isEstablished(),
+                "established after challenge ACK recovery");
+
+        // Stale RST (ack for an old ISN) during SYN must not close.
+        FakeNet net5 = new FakeNet();
+        TcpClient tcp5 = new TcpClient(net5, net5, OUR_MAC, OUR_IP, PEER_IP,
+                8080, 40000, PEER_MAC, 20000);
+        tcp5.start(0);
+        tcp5.onFrame(peerArpReply(), 42, 10);
+        byte[] staleRst = peerTcp(9000, 11111, 0x14, new byte[0]);
+        tcp5.onFrame(staleRst, staleRst.length, 20);
+        check(!tcp5.isClosed(), "stale RST during SYN ignored");
+
         if (failures > 0) {
             System.out.println("NcmTcpTest: " + failures + " FAILURES");
             System.exit(1);

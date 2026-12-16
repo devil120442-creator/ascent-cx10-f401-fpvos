@@ -46,8 +46,13 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v4 (with audio;
- * v3 could freeze on the first frame with sound continuing).
+ * CX10 USB live stream viewer for Android, v5 (with audio;
+ * v4 could sit in TCP SYN over a stale mosaic frame after its
+ * reconnect-for-keyframe: it reused local port 40000, so the
+ * goggles' previous socket for that 4-tuple answered the new
+ * SYN with a challenge ACK and dropped it. v5 rotates the
+ * ephemeral port every connection, answers a challenge ACK
+ * with RST + fresh ISN, and clears the surface per session).
  *
  * The goggles expose a CDC-NCM USB network (192.168.3.1) serving
  * MPEG-TS (H.265 + AAC-LC 8 kHz mono microphone audio) at
@@ -116,6 +121,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Thread worker;
     private Surface surface;
     private long lastPermissionRequestMs;
+    // Ephemeral source port, rotated per connection so a reconnect
+    // never reuses the previous 4-tuple (see class comment, v5).
+    private static int nextLocalPort =
+            40000 + (int) ((System.nanoTime() >>> 16) % 20000);
     private volatile boolean permissionDenied;
 
     // Stats shared with the UI thread.
@@ -354,6 +363,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             out.write(httpRequest());
             out.flush();
             InputStream in = socket.getInputStream();
+            clearSurface();
             StreamDecoder decoder = new StreamDecoder("系統乙太網路", useTs);
             byte[] chunk = new byte[64 * 1024];
             try {
@@ -413,6 +423,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 manager.requestPermission(device, intent);
             }
         });
+    }
+
+    private static synchronized int nextLocalPort() {
+        int port = nextLocalPort;
+        nextLocalPort = 40000 + (nextLocalPort - 40000 + 1) % 20000;
+        return port;
+    }
+
+    /** Black out any stale frame from the previous session. */
+    private void clearSurface() {
+        try {
+            android.graphics.Canvas canvas =
+                    surfaceView.getHolder().lockCanvas();
+            if (canvas != null) {
+                canvas.drawColor(0xff000000);
+                surfaceView.getHolder().unlockCanvasAndPost(canvas);
+            }
+        } catch (Exception ignored) { }
     }
 
     private void streamViaUsbNcm() throws IOException {
@@ -516,6 +544,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             statNet = "USB NCM 直連 192.168.3.210" + ntbInfo;
             setStatus("NCM 介面已啟用，ARP/TCP 連線眼鏡中…\n" + statNet);
 
+            clearSurface();
             decoder = new StreamDecoder("USB NCM", useTs);
             final StreamDecoder dec = decoder;
             final UsbDeviceConnection usbConn = conn;
@@ -538,7 +567,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     setStatus("TCP 已連上眼鏡，等待串流/keyframe…"
                             + "（天空端要有畫面、USB 直播 ON）");
                 }
-            }, OUR_MAC, OUR_IP, GOGGLES_IP, PORT, 40000, GOGGLES_MAC,
+            }, OUR_MAC, OUR_IP, GOGGLES_IP, PORT, nextLocalPort(), GOGGLES_MAC,
                     (int) (System.nanoTime() & 0x3fffffff));
             tcp.setRequest(httpRequest());
             tcp.start(System.currentTimeMillis());
@@ -576,6 +605,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     } else if (!tcp.isEstablished()) {
                         setStatus("NCM 連線中：" + tcp.stateName()
                                 + (tcp.arpResolved() ? "（ARP 已回應）" : "（等 ARP）")
+                                + " port=" + tcp.localPort()
+                                + " synRetry=" + tcp.synRetries()
+                                + " rx=" + tcp.rxFrames
                                 + "\n" + statNet
                                 + (ntbErrors > 0 ? "\nNTB 解析錯誤 " + ntbErrors : ""));
                     } else {
@@ -618,9 +650,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         byte[] params = new byte[28];
         int r = conn.controlTransfer(0xa1, 0x80, 0, controlId,
                 params, params.length, 1000); // GET_NTB_PARAMETERS
-        if (r >= 18) {
+        if (r >= 20) {
+            // ntb_parameters: wLength, bmFormats, dwNtbInMaxSize@4,
+            // wNdpInDivisor/Remainder/Alignment, reserved u16,
+            // dwNtbOutMaxSize@16. (v4 read @14 and showed the
+            // reserved+low-half as 1073741824.)
             int inMax = le32(params, 4);
-            int outMax = le32(params, 14);
+            int outMax = le32(params, 16);
             info.append(" NTB in/out=").append(inMax).append('/').append(outMax);
         } else {
             info.append(" GET_NTB_PARAMETERS=").append(r);
