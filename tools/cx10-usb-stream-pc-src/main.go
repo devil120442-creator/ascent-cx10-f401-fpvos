@@ -62,12 +62,24 @@ func findPlayer(want string) (string, string) {
 	return "", ""
 }
 
-func playerArgs(kind string) []string {
+// Raw Annex-B H.265 carries no timestamps, so the player invents a frame
+// rate (ffplay/VLC default ~25 fps). At 864p120 that makes every frame
+// "early": nothing is ever dropped as late and the queue grows without
+// bound -- the ~20 s latency seen on hardware. Telling the player a rate
+// at or above the real one flips that: frames arrive late, framedrop /
+// drop-late-frames discards them, and latency stays bounded. Overstating
+// fps is safe (some drops); understating it is what accumulates delay,
+// so the default is the fastest CX10 mode, 144.
+func playerArgs(kind string, fps int) []string {
 	if kind == "ffplay" {
-		return []string{"-fflags", "nobuffer", "-flags", "low_delay", "-framedrop",
+		return []string{"-f", "hevc", "-framerate", fmt.Sprint(fps),
+			"-fflags", "nobuffer", "-flags", "low_delay", "-framedrop",
+			"-probesize", "32768", "-analyzeduration", "0", "-max_delay", "0",
 			"-window_title", "CX10 USB Live", streamURL}
 	}
-	return []string{"--network-caching=150", "--clock-jitter=0",
+	return []string{fmt.Sprintf("--hevc-fps=%d", fps),
+		"--network-caching=100", "--live-caching=100", "--clock-jitter=0",
+		"--drop-late-frames", "--skip-frames",
 		"--no-video-title-show", streamURL}
 }
 
@@ -112,6 +124,7 @@ func main() {
 	dry := flag.Bool("dry-run", false, "check only, do not launch player")
 	player := flag.String("player", "auto", "auto|ffplay|vlc")
 	wait := flag.Int("wait", 30, "seconds to wait for goggles")
+	fps := flag.Int("fps", 144, "assumed stream fps, must be >= actual mode fps (60/100/120/144); higher only drops frames, lower accumulates latency")
 	flag.Parse()
 
 	logf("==================================================")
@@ -161,7 +174,12 @@ func main() {
 		return
 	}
 
-	args := playerArgs(kind)
+	if *fps < 1 || *fps > 240 {
+		logf("fps %d out of range 1..240, using 144", *fps)
+		*fps = 144
+	}
+	logf("assumed fps: %d (raw H.265 has no timestamps; must be >= actual)", *fps)
+	args := playerArgs(kind, *fps)
 	logf("%s: %s %s", msgLaunching, path, strings.Join(args, " "))
 	cmd := exec.Command(path, args...)
 	if err := cmd.Start(); err != nil {

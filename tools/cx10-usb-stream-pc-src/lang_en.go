@@ -3,7 +3,7 @@
 package main
 
 const (
-	msgTitle    = " CX10 USB Live Stream One-Click (r80, not hardware-confirmed)"
+	msgTitle    = " CX10 USB Live Stream One-Click v2 low-latency (r80)"
 	msgIntro    = " Requires r80, goggles on USB data cable, SYSTEM > USB Live ON (default OFF), air unit linked with picture. Checks 192.168.3.1:8080 and opens the correct URL in ffplay/VLC. Writes nothing to the goggles"
 	msgChecking = "Checking goggles stream server"
 	msgWaiting  = "Not reachable yet, waiting (check USB cable, USB Live ON)"
