@@ -46,7 +46,19 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v7 (with audio;
+ * CX10 USB live stream viewer for Android, v8 (r85 Pad 5 video:
+ * picture up but a black flash every few seconds, session=18->31
+ * in ~50 s, status waiting-for-keyframe with 50-116 dropped AUs
+ * and 1-2 rendered fps against ~110 AU fps. One busy-decoder
+ * drop waited for a keyframe, the 1.5 s bound reconnected, and
+ * the per-session black overlay flashed; feeding 120 fps into a
+ * 60 Hz SurfaceView also backpressures the codec output queue.
+ * v8 renders at most ~60 fps (intermediate decoded frames are
+ * released unrendered, so the surface queue cannot stall the
+ * decoder), waits up to 4 s for a natural keyframe before
+ * reconnecting, waits 8 ms for an input buffer, and keeps the
+ * last frame on screen across reconnects instead of blacking
+ * it. v7 (with audio;
  * v6 picture was normal on the Pad 5 but no audio came in.
  * v7 keeps the AAC decoder + AudioTrack alive across video
  * sessions (keyframe/watchdog reconnects used to tear audio
@@ -99,7 +111,7 @@ import java.util.Locale;
  * and after any dropped access unit the decoder waits for the
  * next keyframe instead of feeding dependent frames. The
  * encoder GOP can be long, so waiting is bounded: if no
- * keyframe arrives within 1.5 s of a drop after streaming had
+ * keyframe arrives within 4 s of a drop after streaming had
  * started, the app reconnects, which makes the goggles start
  * the new viewer on a fresh keyframe (v3 waited forever and
  * froze on the last rendered frame while audio kept playing).
@@ -134,6 +146,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private SurfaceView surfaceView;
     private View blackOverlay;
     private volatile int sessionCount;
+    private volatile boolean everRendered;
+    private long lastRenderMs;
     private volatile String lastError = "-";
     private TextView statusView;
     private Button connectButton;
@@ -154,6 +168,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile long statBytes;
     private volatile long statAus;
     private volatile long statRendered;
+    private volatile long statDecoded;
     private volatile long statDropped;
     private volatile String statSize = "-";
     private volatile String statNet = "-";
@@ -348,7 +363,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             useTs = true; // 404 fallback expired: retry audio path
         }
         sessionCount++;
-        showBlackOverlay(true);
+        // Keep the last frame across reconnects: blacking the
+        // screen every session turned the keyframe-reconnect
+        // loop into a black flash every few seconds (r85 video).
+        if (!everRendered) showBlackOverlay(true);
         // Prefer the kernel stack when Android actually gave us an
         // Ethernet network on the goggles subnet; otherwise speak
         // NCM ourselves. An Ethernet network on some other subnet
@@ -758,7 +776,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         StreamDecoder(String pathLabel, boolean tsMode) {
             this.pathLabel = pathLabel;
             this.tsMode = tsMode;
-            statBytes = 0; statAus = 0; statRendered = 0; statDropped = 0;
+            statBytes = 0; statAus = 0; statRendered = 0; statDecoded = 0; statDropped = 0;
             statAudioFrames = 0; statAudioDropped = 0;
             statAudioPcmBytes = 0;
             statAudio = tsMode ? "等音訊幀" : "無聲（眼鏡需 r83+，按重新連線重試）";
@@ -787,7 +805,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 + droppedWhileWaiting + " 幀）";
                         if (everFedVideo && waitingSinceMs > 0
                                 && System.currentTimeMillis()
-                                        - waitingSinceMs > 1500) {
+                                        - waitingSinceMs > 4000) {
                             // GOP too long to wait out: reconnecting
                             // makes the goggles start the new viewer
                             // on a fresh keyframe.
@@ -1065,7 +1083,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             // a zero timeout, which used to freeze the picture
             // until the next (possibly distant) keyframe.
             drainOutput();
-            int idx = codec.dequeueInputBuffer(keyframe ? 50000 : 4000);
+            int idx = codec.dequeueInputBuffer(keyframe ? 50000 : 8000);
             if (idx < 0) {
                 drainOutput();
                 idx = codec.dequeueInputBuffer(0);
@@ -1120,8 +1138,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 latest = idx;
             }
             if (latest >= 0) {
+                // Render at most ~60 fps: the panel is 60 Hz, and
+                // rendering every 120 fps frame backpressures the
+                // SurfaceView buffer queue, stalling decoder output
+                // until input drops cascade into the keyframe
+                // reconnect loop. Intermediate frames are released
+                // unrendered; decoding (reference chain) continues.
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - lastRenderMs < 16) {
+                    codec.releaseOutputBuffer(latest, false);
+                    statDecoded++;
+                    return;
+                }
+                lastRenderMs = nowMs;
                 codec.releaseOutputBuffer(latest, true);
                 if (statRendered == 0) showBlackOverlay(false);
+                everRendered = true;
                 statRendered++;
             }
         } catch (Exception ignored) {
