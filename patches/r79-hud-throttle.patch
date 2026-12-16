@@ -1,0 +1,61 @@
+     // The section names share the blade's width: at the larger scales they
+@@ -949,10 +949,20 @@ void View::update(uint64_t now) {
+         }
+     }
+     const bool replay=model_.scene==SceneMode::GalleryPlayback;
++    // r79 (CX10): link/flight values change most UI frames, so the HUD
++    // renderer, LVGL redraw and overlay copy ran at up to 60 Hz and
++    // competed with decode/display on the A53s -- closing the HUD made
++    // 120 fps stutter almost vanish. Refresh HUD + Betaflight OSD at
++    // 10 Hz while flying (menu closed); menu, HUD toggle and replay
++    // stay immediate. Values are readouts, 100 ms is not visible lag.
++    const bool hud_due = !initialized_ || model_.menu_open || replay ||
++        !model_.hud_visible() || old_hud_visible_ != model_.hud_visible() ||
++        now >= hud_next_update_;
++    if (hud_due) hud_next_update_ = now + 100000;
+     const auto& grid=replay?model_.backend.playback_grid:model_.backend.bf_grid;
+     const bool bf=model_.bf_osd && model_.hud_visible() && (replay?model_.backend.playback_osd_fresh:model_.backend.serial.fresh(now));
+     if(bf && bf_visible_ && old_theme_!=model_.theme) lv_obj_invalidate(bf_object_);   // its colour
+-    if(bf!=bf_visible_ || (bf && bf_grid_!=grid)) {
++    if((hud_due || !bf) && (bf!=bf_visible_ || (bf && bf_grid_!=grid))) {
+         bf_visible_=bf;
+         for(int row=0;row<20;++row) for(int col=0;col<53;++col) {
+             const int i=row*53+col;
+@@ -969,7 +979,6 @@ void View::update(uint64_t now) {
+     const auto rate=model_.fps_counter?model_.backend.frame_rate:std::string();
+     if(rate!=fps_text_ || old_theme_!=model_.theme) {fps_text_=rate;lv_obj_invalidate(fps_object_);}
+     auto clock=replay?(model_.hud_visible() && model_.clock?model_.backend.playback_clock:std::string()):model_.clock_text(std::time(nullptr),now);
+-    auto hud_data = controller_.hud_data(now);
+     if (model_.prompt != prompt_shown_ || (!prompt_shown_.empty() && prompt_theme_ != model_.theme)) {
+         prompt_shown_ = model_.prompt; prompt_theme_ = model_.theme;
+         hidden(prompt_object_, prompt_shown_.empty());
+@@ -980,7 +989,7 @@ void View::update(uint64_t now) {
+     if(clock!=clock_text_ || old_theme_!=model_.theme) {
+         clock_text_=clock; lv_obj_invalidate(clock_);
+     }
+-    hud_->update(hud_data, now);
++    if (hud_due) hud_->update(controller_.hud_data(now), now);
+     sync_hud_objects();
+     const bool hud_changed = hud_revision_ != hud_->revision();
+     const float dt = last_tick_ ? std::min(0.1f, float(now - last_tick_) / 1000000) : 0;
+@@ -1043,7 +1052,7 @@ void View::update(uint64_t now) {
+     const float next = model_.hud_visible() ? menu_progress_ + std::clamp(target - menu_progress_, -dt / 0.24f, dt / 0.24f) : 0;
+     const bool moving = next != menu_progress_;
+     const bool wing_visibility_changed = (menu_progress_ == 0) != (next == 0);
+-    // The wordmark and "Ready" move into the part of the picture an unfolded
++    // The wordmark and "就緒" move into the part of the picture an unfolded
+     // blade leaves free, as on the VRX Pro (draw_idle_title: 0.34 of the
+     // half-width, eased), and back as it folds. Not for the channel page or
+     // the trick library, which are not a blade up one side.
+@@ -1074,7 +1083,7 @@ void View::update(uint64_t now) {
+     if(model_.channel_open && (old_channel_!=model_.channel_open || channel_revision_!=model_.backend.channels.revision ||
+--
++++ b/ui_lvgl/view.hpp
+@@ -36,6 +36,7 @@ private:
+     HudSource* hud_ = nullptr;
+     hud_ipc::Layout hud_layout_;
+     uint64_t hud_revision_ = 0;
++    uint64_t hud_next_update_ = 0;  // r79: HUD/BF refresh throttle (see view.cpp)
+     std::vector<lv_obj_t*> hud_objects_;
+     std::optional<Model> menu_preview_;
+     std::optional<Model> menu_cached_model_;

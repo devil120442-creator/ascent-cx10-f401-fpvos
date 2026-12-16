@@ -1,0 +1,456 @@
+diff --git a/app/ascent_main.cpp b/app/ascent_main.cpp
+index 9a8572c..bfa31a0 100644
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -56,6 +56,11 @@
+ #include "ui/frame_cadence.hpp"
+ #include <condition_variable>
+ #include <csignal>
++#include <algorithm>
++#include <cstdint>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
+@@ -69,6 +74,77 @@
+ namespace {
+ volatile sig_atomic_t interrupted = 0, menu_requested = 0;
+ 
++// CX10 (board 401) supply voltage, scheme B (pre-rebase r67 path): the DTB
++// has no vin-channel (enabling it black-screened the panel twice), so the
++// BSP's ar9311_temp in0_input does not exist and SupplyReader returns 0.
++// Read SAR ADC ch1 from userspace via /dev/mem with the vendor sequence
++// (ar9311_temp.c), no DTB change. Divider ratio (permille) from
++// /persist/fpvos/cx10-vin-ratio or /mnt/sd/fpvos/cx10-vin-ratio; default
++// 15216 (calibrated: 8.102V supply showed 7.865V at ratio 14771).
++// Pin mV is logged once a minute as cx10-vin: for calibration.
++bool cx10_board() {
++    static int cached = -1;
++    if (cached < 0) {
++        std::ifstream file("/proc/device-tree/compatible", std::ios::binary);
++        const std::string list((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++        cached = 0;
++        for (size_t at = 0; at < list.size();) {
++            const size_t end = list.find('\0', at);
++            if (list.compare(at, (end == std::string::npos ? list.size() : end) - at, "caddx,ascent-f401") == 0) { cached = 1; break; }
++            if (end == std::string::npos) break;
++            at = end + 1;
++        }
++    }
++    return cached == 1;
++}
++int cx10_vin_mv() {
++    static volatile uint32_t* regs = nullptr;
++    static int ref_code = -1;
++    static int ratio = 0;
++    if (!regs) {
++        int fd = ::open("/dev/mem", O_RDWR | O_SYNC);
++        if (fd < 0) return 0;
++        void* map = ::mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0xa108000);
++        ::close(fd);
++        if (map == MAP_FAILED) return 0;
++        regs = static_cast<volatile uint32_t*>(map);
++        // Vendor init order: reset, reference off, burst closed, enable.
++        regs[0x200 / 4] = 0;
++        regs[0x2c / 4] &= ~(1u << 3);
++        regs[0x18 / 4] = 1;
++        regs[0x00 / 4] |= (1u << 7);
++    }
++    auto adc_code = [&](bool ref) {
++        if (ref) regs[0x2c / 4] |= (1u << 3);
++        regs[0x24 / 4] = 1; // channel 1: battery divider
++        regs[0x18 / 4] = 0;
++        for (int i = 0; i < 16; i++) (void)regs[0x210 / 4];
++        uint16_t samples[64];
++        for (int i = 0; i < 64; i++) samples[i] = uint16_t(regs[0x210 / 4] & 0x3ff);
++        regs[0x18 / 4] = 1;
++        if (ref) regs[0x2c / 4] &= ~(1u << 3);
++        std::sort(samples, samples + 64);
++        unsigned sum = 0;
++        for (int i = 8; i < 56; i++) sum += samples[i];
++        return int((sum + 24) / 48);
++    };
++    if (ref_code < 0) ref_code = adc_code(true);
++    if (!ratio) {
++        ratio = 15216; // calibrated 2026-12-13: 8.102V supply showed 7.865V at 14771
++        for (const char* path : {"/persist/fpvos/cx10-vin-ratio", "/mnt/sd/fpvos/cx10-vin-ratio"}) {
++            std::ifstream in(path); long value = 0;
++            if ((in >> value) && value >= 500 && value <= 20000) { ratio = int(value); break; }
++        }
++    }
++    const int code = adc_code(false);
++    const long pin_uv = 887000L + long(code - ref_code) * 1980L;
++    if (pin_uv <= 0) return 0;
++    static int log_count = 0;
++    if (++log_count % 60 == 1)
++        std::printf("cx10-vin: code=%d ref=%d pin_mv=%ld ratio=%d\n", code, ref_code, pin_uv / 1000, ratio);
++    return int(pin_uv * ratio / 1000000);
++}
++
+ // DISPLAY > Calibrate Screen's panel (display/ascent_calibration.hpp), in the
+ // VRX Pro's words (hud/osd_calibrate.cpp, hud/osd_prompt.cpp): its intro, each
+ // step, the result, the list of modes and how each went throughout.
+@@ -270,6 +346,13 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+             char id[64];
+             if (::screen_id(id, sizeof(id))) screen = id;
+         }
++        // CX10 (r73): fixed built-in panel, no EDID. Use the fixed
++        // cx10-f401 profile ID (same key r72 used for Refresh Sync) so
++        // Calibrate Screen can keep its result and LEAD/AUTO have a
++        // profile. FOLLOW is never tried or offered on CX10 (below):
++        // pixel-clock trim lost lock on this panel (r21), so
++        // kFollowOk is never set for this profile.
++        if (screen.empty() && cx10_board()) screen = "cx10-f401";
+         display::ScreenProfile screen_profile = display::ScreenProfile::load(settings, screen);
+         o.platform.extra_modes.clear();
+         for (const std::string& key : screen_profile.ok)
+@@ -342,11 +425,23 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+         auto receiver = platform::make_software_receiver(o.platform, codec, &stop);
+         // DISPLAY > Refresh Sync before the screen's first modeset: FOLLOW (its
+         // clock trimmed) only where calibration saw this screen take it.
++        // CX10 (r72): the built-in BT.1120 panel sends no EDID ID, so
++        // screen is empty and upstream saved_sync() always read AUTO and
++        // the menu never saved (OFF jumped back to AUTO). The panel is
++        // fixed, so keep Refresh Sync under a fixed CX10 key (r73: the
++        // same fixed ID is the calibration profile). Default OFF on CX10:
++        // LEAD/FOLLOW are unvalidated here and cx10 pacing (ar9311_screen)
++        // handles 120->60; a saved value, once picked, is kept.
++        const std::string sync_screen = !screen.empty() ? screen
++            : cx10_board() ? std::string("cx10-f401") : std::string();
+         auto saved_sync=[&]{
+-            return screen.empty()?display::sync_verified::kAuto
+-                :display::sync_verified::menu_value(settings.get(display::setting::display_lock(screen)));
++            if(sync_screen.empty()) return display::sync_verified::kAuto;
++            const auto key=display::setting::display_lock(sync_screen);
++            if(cx10_board() && settings.text(key).empty())
++                return display::sync_verified::kOff;
++            return display::sync_verified::menu_value(settings.get(key));
+         };
+-        receiver.screen->set_sync_mode(saved_sync(),screen_profile.follow_ok());
++        receiver.screen->set_sync_mode(saved_sync(),(screen_profile.follow_ok() && !cx10_board()));
+         auto preview_sink=std::make_shared<PreviewSink>(thumbnails,receiver.screen);
+         auto source_decoder=std::make_shared<hal::SourceDecoder>([&] {
+             return platform::make_software_decoder(o.platform,codec,preview_sink,&stop);
+@@ -368,6 +463,15 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+         DvrSink recording_sink(codec,recorder);
+         Ar8030Link link(radio_model, o.link, settings, codec, receiver.decoder, &stop);
+         link.add_video_sink(&recording_sink);
++        // DVR audio (CX10 r42, reconnected r76): air-unit microphone
++        // packets to the recorder; the menu switch is read at REC
++        // start, and the loop below sends sky cmd 43 en=1/0 with the
++        // recording itself. Both stock and Open8030 air units speak
++        // the same fmt3 G.726LE packets.
++        recorder.set_audio_enabled(settings.get(dvr::setting::dvr_audio_record));
++        link.set_audio_sink([&recorder](const uint8_t* data,size_t len,int port) {
++            recorder.feed_audio(data,len,port);
++        });
+         // Strips (kestrel-air's, the P1's): each decoded by a Wave5 decoder of
+         // its own straight into its rows of the whole picture (fpvOS kernel
+         // patch 0037), the live decoder letting go of the hardware meanwhile.
+@@ -481,6 +585,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+             f.calibrated=screen_profile.calibrated();
+             f.has_auto=false;   // Screen Mode here is a mode, never Auto
+             f.lead_capable=g_camera_lead_mfps.load(std::memory_order_relaxed)!=0;
++            f.lead_always=cx10_board();   // r78: fixed panel, LEAD never leaves the row
+             f.camera_fps=float(g_camera_fps.load(std::memory_order_relaxed));
+             f.now=receiver.screen->sync_status();
+             for(const auto& c:screen_choices)
+@@ -535,7 +640,9 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                 if(modes.empty())throw std::runtime_error("No screen mode to try here");
+                 // Refresh Sync FOLLOW tried last, in the mode the screen is in,
+                 // where this firmware can trim its clock.
+-                const std::string follow=receiver.screen->can_follow()
++                // CX10: never try FOLLOW (trim lost lock, r21); the
++                // calibration run then cannot set kFollowOk.
++                const std::string follow=(!cx10_board() && receiver.screen->can_follow())
+                     ?display::ascent_cal_key(mode.current,receiver.screen->lists_mode(mode.current)):std::string();
+                 printf("menu: screen calibration of %s: %zu modes%s, its intro\n",screen.c_str(),modes.size(),
+                        follow.empty()?"":" and FOLLOW");
+@@ -551,8 +658,8 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                 // kept at once.
+                 if(!screen::sync_takes(value,sync_facts()))
+                     throw std::runtime_error("Not offered on this screen");
+-                receiver.screen->set_sync_mode(value,screen_profile.follow_ok());
+-                if(!screen.empty()) {settings.set(display::setting::display_lock(screen),value);settings.flush();}
++                receiver.screen->set_sync_mode(value,(screen_profile.follow_ok() && !cx10_board()));
++                if(!sync_screen.empty()) {settings.set(display::setting::display_lock(sync_screen),value);settings.flush();}
+                 printf("menu: refresh sync %s\n",screen::refresh_sync_label(value));
+                 return std::string();
+             }
+@@ -583,6 +690,13 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                 if(value!=o.platform.picture_scale){mode.restart=true;model.quit=true;}
+                 return "Picture Size " + std::to_string(value) + "%";
+             }
++            if(id=="dvr_audio_record") {
++                settings.set(dvr::setting::dvr_audio_record,value!=0);
++                settings.flush();
++                recorder.set_audio_enabled(value!=0);
++                printf("menu: audio record %s (next recording)\n",value?"ON":"OFF");
++                return std::string(value?"錄音 ON（下次錄影生效）":"錄音 OFF");
++            }
+             if(id=="format_card") {
+                 const uint64_t t=kestrel_ui::monotonic_us();
+                 const bool busy=recorder.is_recording() || recorder.state().finishing || player.state().busy || player.state().deleting;
+@@ -722,7 +836,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+             if(cal.phase==display::AscentCalibration::Phase::Result && cal.saved) {
+                 cal.saved=false;
+                 screen_profile=display::ScreenProfile::load(settings,screen);
+-                receiver.screen->set_sync_mode(saved_sync(),screen_profile.follow_ok());
++                receiver.screen->set_sync_mode(saved_sync(),(screen_profile.follow_ok() && !cx10_board()));
+             }
+             if(cal.phase==display::AscentCalibration::Phase::Run) {
+                 if(arming || controller.armed(now)) cal.stop(mode,now);
+@@ -832,6 +946,11 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                     ? kestrel_ui::Telemetry::unavailable : millidegrees/10;
+                 if(millidegrees!=platform::TemperatureReader::none) telemetry.local_stamp_us=now;
+                 telemetry.voltage_mv=supply.millivolts(now/1000);
++                // CX10 scheme B: no hwmon supply input on this board.
++                if(!telemetry.voltage_mv && cx10_board()) {
++                    const int mv=cx10_vin_mv();
++                    if(mv>0 && mv<60000) telemetry.voltage_mv=mv;
++                }
+                 if(telemetry.voltage_mv) telemetry.local_stamp_us=now;
+             }
+             telemetry.stamp_us = state.link.last_update_ms * 1000;
+@@ -1014,6 +1133,21 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+             rec.enabled=recorder.is_recording() || (!playback.busy && recording.storage_ready && model.backend.media.video_fresh(now));
+             rec.text=recorder.is_recording()?"STOP":recording.finishing?"SAVING":"START";
+             rec.reason=recording.error.empty()?"Records the received video without re-encoding.":recording.error;
++            {
++                auto& audiorec=model.backend.controls["dvr_audio_record"]; audiorec={};
++                audiorec.known=audiorec.enabled=true;
++                audiorec.value=settings.get(dvr::setting::dvr_audio_record)?1:0;
++                audiorec.choices={{0,"OFF"},{1,"ON"}};
++                // Audio send follows the recording that actually has an
++                // audio track: en=1 at its start, en=0 at its stop.
++                static bool audio_sent=false;
++                const bool want=recorder.is_recording() && recorder.audio_session();
++                if(want!=audio_sent) {
++                    audio_sent=want;
++                    link.set_audio_send(want);
++                    printf("audio: send %s (sky cmd 43)\n",want?"ON":"OFF");
++                }
++            }
+             kestrel_ui::dvr_source_control(model.backend,false,false);
+             kestrel_ui::dvr_storage_controls(model.backend,o.recordings,int64_t(recording.free_bytes),
+                 recording.storage_ready?"":"Storage unavailable or less than 64 MiB free.");
+diff --git a/display/lead_runner.hpp b/display/lead_runner.hpp
+index f343785..9bee1b1 100644
+--- a/display/lead_runner.hpp
++++ b/display/lead_runner.hpp
+@@ -36,22 +36,39 @@ class LeadRunner {
+         if (trace_) fclose(trace_);
+     }
+ 
++    // Camera frames a refresh (1, or 2 for a 120 fps camera on a 60 Hz panel),
++    // or 0 where neither rate is a whole multiple of the other. CX10 r78:
++    // upstream only took refresh = k x camera, so LEAD vanished (and never
++    // held) at 864p120 on the fixed 60 Hz panel; the phase of every second
++    // frame is the same problem with the refresh halved.
++    static int frames_per_refresh(double Pm, double Pc) {
++        if (Pm <= 0 || Pc <= 0) return 0;
++        const double d = std::round(Pm / Pc);
++        if (d >= 1 && std::fabs(Pm - d * Pc) <= 0.01 * Pm) return (int)d;
++        return 0;
++    }
+     // Whether LEAD can hold with a refresh of Pm and a camera frame of Pc (us):
+-    // an air unit that holds its camera to a grid (its info's camlock=), the
+-    // refresh a whole multiple of the camera's frame rate - the camera is moved
+-    // by a fraction of a percent, not to another rate - and kHeadroom slower
+-    // than the fastest that camera goes. If not, why.
++    // an air unit that holds its camera to a grid (its info's camlock=), one
++    // rate a whole multiple of the other - the camera is moved by a fraction
++    // of a percent, not to another rate - and kHeadroom slower than the
++    // fastest that camera goes. If not, why.
+     static bool usable(double Pm, double Pc, const char** why) {
+         if (Pm <= 0 || Pc <= 0) { *why = "waiting for the camera's frame rate"; return false; }
+         const double fastest = g_camera_lead_mfps.load(std::memory_order_relaxed) / 1000.0;
+         if (fastest <= 0) { *why = "this air unit does not hold its camera to a screen"; return false; }
+         const double k = std::round(Pc / Pm);
+-        if (k < 1 || std::fabs(Pc - k * Pm) > 0.01 * Pc) {
+-            *why = "the refresh is not a whole multiple of the camera's frame rate";
+-            return false;
++        if (k >= 1 && std::fabs(Pc - k * Pm) <= 0.01 * Pc) {
++            if (1e6 / (k * Pm) > fastest * (1 - kHeadroom)) { *why = "the screen is faster than the camera goes"; return false; }
++            return true;
++        }
++        const int d = frames_per_refresh(Pm, Pc);
++        if (d > 1) {
++            // Nominal camera rate on the halved grid must leave headroom.
++            if (d * 1e6 / Pm > fastest * (1 - kHeadroom)) { *why = "the screen is faster than the camera goes"; return false; }
++            return true;
+         }
+-        if (1e6 / (k * Pm) > fastest * (1 - kHeadroom)) { *why = "the screen is faster than the camera goes"; return false; }
+-        return true;
++        *why = "the refresh is not a whole multiple of the camera's frame rate";
++        return false;
+     }
+ 
+     bool running() const { return running_; }
+@@ -100,11 +117,16 @@ class LeadRunner {
+         vb_prev_ = vb;
+         if (++frames_ < 10) return;
+         frames_ = 0;
+-        const double k = std::max(1.0, std::round(Pc / Pm));
++        // Camera faster than the refresh by a whole multiple (120 on 60):
++        // run the lock on the halved refresh, k=1 - arrivals fold onto the
++        // half-refresh grid, every second boundary is the vblank.
++        const int d = frames_per_refresh(Pm, Pc);
++        const double Peff = d > 1 ? Pm / d : Pm;
++        const double k = d > 1 ? 1.0 : std::max(1.0, std::round(Pc / Pm));
+         const double fastest = g_camera_lead_mfps.load(std::memory_order_relaxed) / 1000.0;
+         // What the camera can gain on the grid, us a frame.
+-        const double catchup = fastest > 0 ? k * Pm - 1e6 / fastest : 0;
+-        const bool said = lead_.update(now, Pm, (int)k, aim_us, catchup);
++        const double catchup = fastest > 0 ? k * Peff - 1e6 / fastest : 0;
++        const bool said = lead_.update(now, Peff, (int)k, aim_us, catchup);
+         if (said) {
+             const LeadLock::Request r = lead_.request();
+             g_camera_lead.store((uint64_t)r.period_q8 << 32 | r.anchor, std::memory_order_relaxed);
+diff --git a/screen/refresh_sync_menu.hpp b/screen/refresh_sync_menu.hpp
+index 74eabff..9939431 100644
+--- a/screen/refresh_sync_menu.hpp
++++ b/screen/refresh_sync_menu.hpp
+@@ -81,14 +81,14 @@ inline std::string mode_advice(const std::vector<ModeFact>& modes, float fps, bo
+         if (!m.listed && (!other || m.hz > other->hz || (m.hz == other->hz && m.fast))) other = &m;
+     }
+     if (listed)
+-        return "Set Screen Mode to " + listed->label + (has_auto ? ", or to Auto, which picks it." : ".");
++        return "把螢幕模式設為 " + listed->label + (has_auto ? "，或設自動由它選。" : "。");
+     if (other)
+-        return "Pick " + other->label + " in Screen Mode" +
+-               (has_auto ? ", or Calibrate Screen: Auto then uses it." : ".");
+-    if (!calibrated) return "Calibrate Screen finds a mode this screen takes at the camera's rate, if there is one.";
++        return "在螢幕模式選 " + other->label +
++               (has_auto ? "，或螢幕校準：自動之後會用它。" : "。");
++    if (!calibrated) return "螢幕校準會找此螢幕在相機幀率可接受的模式（若有）。";
+     const std::string rates = lead_rates(modes);
+-    if (rates.empty()) return "Calibration found no mode of this screen in step with a camera rate.";
+-    return "This screen is in step at " + rates + ": set VIDEO > Video Mode to one of them.";
++    if (rates.empty()) return "校準未找到此螢幕與相機幀率同步的模式。";
++    return "此螢幕在 " + rates + " 同步：把影像模式設為其中之一。";
+ }
+ 
+ // Whether a Refresh Sync on now has nothing to hold: no mode the screen lists
+@@ -106,6 +106,9 @@ struct SyncFacts {
+     int bits = 0;                  // the screen's calibration answers (ScreenProfile::sync)
+     bool clock_follow = false;     // FOLLOW trims the screen's clock (the AR9311s)
+     bool lead_capable = false;     // the air unit holds its camera to a screen (its info's camlock=)
++    bool lead_always = false;      // fixed built-in panel (CX10): LEAD stays in the row even
++                                   // unlinked / on a stock air unit, so the choice does not
++                                   // vanish; it only holds where lead_in_step() is true
+     std::vector<ModeFact> modes;   // the screen's, at its size now
+     bool calibrated = false;
+     bool has_auto = true;          // Screen Mode has an Auto that follows the camera
+@@ -116,11 +119,23 @@ struct SyncFacts {
+ 
+ // The calibration answers FOLLOW is offered by.
+ inline int sync_bits(const SyncFacts& f) { return f.bits; }
++// A mode in step with the camera either way round: the refresh a whole
++// multiple of the camera rate (120 Hz screen, 60 fps camera), or the camera
++// a whole multiple of the refresh (CX10's fixed 60 Hz panel, 120 fps camera:
++// every second frame lands on a refresh, LEAD holds that phase).
++inline bool mode_lead_step(const std::vector<ModeFact>& modes, float fps) {
++    if (fps <= 0) return false;
++    for (const ModeFact& m : modes)
++        if (m.native && (display::in_step(m.hz, fps) || display::in_step(fps, m.hz))) return true;
++    return false;
++}
+ // LEAD can hold here: the air unit holds its camera, and a mode is in step.
+ inline bool lead_in_step(const SyncFacts& f) {
+     const float fps = f.now.camera_fps > 0 ? f.now.camera_fps : f.camera_fps;
+-    return f.lead_capable && mode_in_step(f.modes, fps);
++    return f.lead_capable && mode_lead_step(f.modes, fps);
+ }
++// LEAD is in the row: where it can hold, or always on a fixed panel.
++inline bool lead_offered(const SyncFacts& f) { return f.lead_always || lead_in_step(f); }
+ // What the display runs for a saved value: AUTO and FOLLOW as calibration saw
+ // the screen (sync_verified::effective; the AR9311s may still move AUTO to
+ // LEAD where the trim cannot reach).
+@@ -137,37 +152,38 @@ inline std::string sync_help(int mode, const SyncFacts& f) {
+     const int running = rs.mode;
+     std::string now;
+     if (live && mode == running && running)
+-        now = rs.holding ? " Holding now." : rs.why ? sync_text(" Now: %s.", rs.why) : "";
++        now = rs.holding ? " 目前保持中。" : rs.why ? sync_text(" 目前：%s。", rs.why) : "";
+     switch (mode) {
+     case sv::kFollow:
+         if (f.clock_follow) {
+             if (live && !display::in_step(hz, fps))
+-                return "Cannot hold here: the refresh is not the camera's rate or twice it. " +
++                return "此處無法保持：刷新不是相機幀率或其兩倍。" +
+                        mode_advice(f.modes, fps, f.calibrated, f.has_auto);
+-            if (live) return sync_text("The screen's clock follows the camera's %.2f fps, by a fraction of a percent.%s",
++            if (live) return sync_text("螢幕時鐘跟隨相機 %.2f fps，差不到百分之一。%s",
+                                        fps, now.c_str());
+-            return "The screen's clock follows the camera's, by a fraction of a percent.";
++            return "螢幕時鐘跟隨相機，差不到百分之一。";
+         }
+         if (live && fps > hz / 0.995f)
+-            return sync_text("Cannot hold: the camera's %.2f fps is faster than this screen's %.2f Hz.", fps, hz);
++            return sync_text("無法保持：相機 %.2f fps 快於此螢幕 %.2f Hz。", fps, hz);
+         if (live)
+-            return sync_text("The screen's frames follow the camera's: %.2f Hz run at %.2f Hz.%s", hz,
++            return sync_text("螢幕幀跟隨相機：%.2f Hz 以 %.2f Hz 運行。%s", hz,
+                              std::max(1.0f, std::floor(hz / fps + 1e-6f)) * fps, now.c_str());
+-        return "The screen's frames follow the camera's: the lowest latency, for screens that take it.";
++        return "螢幕幀跟隨相機：延遲最低，適用可接受的螢幕。";
+     case sv::kLead:
+-        if (live && !display::in_step(hz, fps))
+-            return "Cannot hold here. " + mode_advice(f.modes, fps, f.calibrated, f.has_auto);
+-        if (live) return sync_text("The camera is held to this screen's %.2f Hz, which is left alone.%s", hz, now.c_str());
+-        return "The camera is held to the screen, which is left alone.";
++        if (!f.lead_capable && f.lead_always)
++            return "天空端不把相機保持在螢幕。";
++        if (live && !display::in_step(hz, fps) && !display::in_step(fps, hz))
++            return "此處無法保持。" + mode_advice(f.modes, fps, f.calibrated, f.has_auto);
++        if (live) return sync_text("相機被保持在此螢幕 %.2f Hz，螢幕不動。%s", hz, now.c_str());
++        return "相機被保持在螢幕，螢幕不動。";
+     case sv::kAuto: {
+         const int eff = sv::effective(sv::kAuto, sync_bits(f));
+         if (f.clock_follow && eff == sv::kFollow)
+-            return sync_text("Runs %s here: FOLLOW, seen on this screen, and LEAD where the screen's clock cannot reach "
+-                             "the camera's rate.", refresh_sync_label(running == sv::kLead ? sv::kLead : sv::kFollow));
+-        return sync_text("Runs %s here: FOLLOW where calibration saw this screen take it, else LEAD.",
++            return sync_text("此處運行 %s：FOLLOW（此螢幕已驗證），螢幕時鐘到不了相機幀率處用 LEAD。", refresh_sync_label(running == sv::kLead ? sv::kLead : sv::kFollow));
++        return sync_text("此處運行 %s：校準見此螢幕可接受處用 FOLLOW，否則 LEAD。",
+                          refresh_sync_label(eff));
+     }
+-    default: return "The screen keeps its own timing: the pictures land wherever its refresh is.";
++    default: return "螢幕保持自身時序：畫面落在刷新任意位置。";
+     }
+ }
+ 
+@@ -182,7 +198,7 @@ struct SyncRow {
+ inline SyncRow sync_row(const SyncFacts& f) {
+     namespace sv = display::sync_verified;
+     const int bits = sync_bits(f);
+-    const bool lead = lead_in_step(f);
++    const bool lead = lead_offered(f);
+     SyncRow r;
+     std::string missing;
+     for (int m : {sv::kOff, sv::kAuto, sv::kFollow, sv::kLead}) {
+@@ -190,18 +206,18 @@ inline SyncRow sync_row(const SyncFacts& f) {
+             r.choices.push_back({m, refresh_sync_label(m)});
+             r.helps.push_back(sync_help(m, f));
+         } else {
+-            const char* why = m == sv::kLead && !f.lead_capable ? "the air unit does not hold its camera to a screen"
++            const char* why = m == sv::kLead && !f.lead_capable ? "天空端不把相機保持在螢幕"
+                                                                  : sv::why_not(m, bits, lead);
+             missing += sync_text("%s%s: %s", missing.empty() ? "" : "; ", refresh_sync_label(m), why);
+         }
+     }
+-    if (!missing.empty() && !r.helps.empty()) r.helps[0] = "Not offered here - " + missing + ".";
++    if (!missing.empty() && !r.helps.empty()) r.helps[0] = "此處不提供 - " + missing + "。";
+     r.value = sv::allowed(f.shown, bits, lead) ? f.shown : sv::kOff;
+     return r;
+ }
+ // Whether the row takes value (only what this screen was seen to take).
+ inline bool sync_takes(int value, const SyncFacts& f) {
+-    return display::sync_verified::allowed(value, sync_bits(f), lead_in_step(f));
++    return display::sync_verified::allowed(value, sync_bits(f), lead_offered(f));
+ }
+ 
+ }  // namespace screen
