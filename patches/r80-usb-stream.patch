@@ -1,7 +1,7 @@
-# r80 USB live stream: new dvr/live_stream.hpp/.cpp; edits in app/ascent_main.cpp (include, sink, usb_stream apply+control), ui/menu_rows.cpp (SYSTEM row), web/settings.hpp (usb_stream default false), cmake/ascent.cmake (kg_dvr += dvr/live_stream.cpp)
+# r80 USB live stream: new dvr/live_stream.hpp/.cpp; edits in app/ascent_main.cpp, ui/menu_rows.cpp, web/settings.hpp, cmake/ascent.cmake
 diff --git a/dvr/live_stream.hpp b/dvr/live_stream.hpp
 new file mode 100644
-index 0000000..008cea1
+index 0000000..dc8211e
 --- /dev/null
 +++ b/dvr/live_stream.hpp
 @@ -0,0 +1,59 @@
@@ -46,17 +46,17 @@ index 0000000..008cea1
 +
 +private:
 +    struct Item {
-+        bus::PictureRef pic;                        // in the radio pool...
-+        std::shared_ptr<std::vector<uint8_t>> copy; // ...or copied out of it
++        bus::PictureRef pic;  // in the radio pool, never copied out of it
 +        bool keyframe = false;
 +    };
 +    void run();                 // the server thread
-+    void serve(int client);     // one connection: page or stream
++    void serve(int client, int listen_fd);  // one connection: page or stream
 +    bool send_all(int fd, const uint8_t* p, size_t n);
 +
 +    std::atomic<bool> enabled_{false};
 +    std::atomic<bool> viewer_{false};
 +    std::atomic<bool> keyframe_wanted_{false};
++    std::atomic<bool> resync_{false};  // drop to the next keyframe
 +    std::atomic<bool> stop_{false};
 +    bus::Ring<Item, 64> ring_;  // ~0.5 s at 120 pictures a second
 +    bus::Waker wake_;
@@ -66,10 +66,10 @@ index 0000000..008cea1
 +};
 diff --git a/dvr/live_stream.cpp b/dvr/live_stream.cpp
 new file mode 100644
-index 0000000..47251c8
+index 0000000..46b7723
 --- /dev/null
 +++ b/dvr/live_stream.cpp
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,247 @@
 +#include "dvr/live_stream.hpp"
 +
 +#include <arpa/inet.h>
@@ -120,13 +120,21 @@ index 0000000..47251c8
 +
 +void LiveStreamSink::on_picture(const bus::PictureRef& pic) {
 +    if (!enabled_.load() || !viewer_.load()) return;
++    // Incomplete picture, or the pool running low: drop and resync on a
++    // keyframe. Copying here would spend the radio thread's time; a live
++    // viewer would rather skip than slow the link or the decoder.
++    if (pic->whole == 0 || pic->pool->free_count() < kPoolReserve) {
++        resync_.store(true);
++        keyframe_wanted_.store(true);
++        return;
++    }
 +    Item it;
 +    it.keyframe = pic->keyframe;
-+    if (pic->pool->free_count() < kPoolReserve)
-+        it.copy = std::make_shared<std::vector<uint8_t>>(pic->data(), pic->data() + pic->len);
-+    else
-+        it.pic = pic;
-+    ring_.push(std::move(it));  // full: dropped, counted by the ring
++    it.pic = pic;
++    if (!ring_.push(std::move(it))) {  // full: viewer behind
++        resync_.store(true);
++        keyframe_wanted_.store(true);
++    }
 +}
 +
 +// ---- the server thread ------------------------------------------------------
@@ -141,7 +149,7 @@ index 0000000..47251c8
 +    return true;
 +}
 +
-+void LiveStreamSink::serve(int client) {
++void LiveStreamSink::serve(int client, int listen_fd) {
 +    // One request line is all we read.
 +    char req[1024];
 +    size_t got = 0;
@@ -184,6 +192,7 @@ index 0000000..47251c8
 +    // with the parameter sets in front of it.
 +    Item it;
 +    while (ring_.pop(it)) it = Item();
++    resync_.store(false);
 +    viewer_.store(true);
 +    keyframe_wanted_.store(true);
 +    printf("usb-stream: viewer connected, waiting for keyframe\n");
@@ -194,6 +203,21 @@ index 0000000..47251c8
 +    uint64_t drops_seen = ring_.drops();
 +    uint64_t last_log = now_ms(), last_ask = 0;
 +    while (!stop_.load() && enabled_.load()) {
++        // A second viewer gets a plain 503, not a silent backlog wait.
++        pollfd lpfd{listen_fd, POLLIN, 0};
++        if (poll(&lpfd, 1, 0) > 0) {
++            const int extra = ::accept(listen_fd, nullptr, nullptr);
++            if (extra >= 0) {
++                const char* busy = "HTTP/1.1 503 Busy\r\nConnection: close\r\n\r\n";
++                send_all(extra, (const uint8_t*)busy, strlen(busy));
++                ::close(extra);
++            }
++        }
++        if (resync_.exchange(false) && keyed) {
++            keyed = false;
++            printf("usb-stream: dropped pictures, resync on keyframe\n");
++            fflush(stdout);
++        }
 +        if (!ring_.pop(it)) {
 +            wake_.wait(200000);  // 200 ms: re-check enabled/stop
 +            if (!keyed && now_ms() - last_ask > 1000) {
@@ -226,8 +250,8 @@ index 0000000..47251c8
 +                   ps ? ps->size() : 0);
 +            fflush(stdout);
 +        }
-+        const uint8_t* p = it.copy ? it.copy->data() : it.pic->data();
-+        const size_t n = it.copy ? it.copy->size() : it.pic->len;
++        const uint8_t* p = it.pic->data();
++        const size_t n = it.pic->len;
 +        if (!send_all(client, p, n)) break;
 +        bytes += n;
 +        pics++;
@@ -288,7 +312,7 @@ index 0000000..47251c8
 +        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 +        timeval tv{2, 0};  // a stuck viewer disconnects, never stalls us
 +        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-+        serve(client);
++        serve(client, listen_fd);
 +        ::close(client);
 +    }
 +    if (listen_fd >= 0) ::close(listen_fd);

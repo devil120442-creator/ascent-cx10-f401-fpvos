@@ -1,0 +1,76 @@
+From: CX10 split work (apply on fpvOS #63 head 91e89d78)
+Subject: ascent-f401 backend: accept own DTB, enable stock restore
+
+Blocker 1: images.c still expected the VRX root compatible
+"caddx,ascent-gnd485"; the F401 DTS declares "caddx,ascent-f401",
+so dtb_valid() refused every fpvOS DTB. The restore (kind=1)
+expectation "artosyn,proxima-9311" already matches the stock DTB.
+
+Blocker 2: profile.json disabled restore (counts [3,0],
+restore_sources [], bundle limit 512). Kernel/DTB are not banked,
+so stock was not restorable through the updater. Enable the same
+restore shape as ascent-vrx: counts [3,2], kernel.before.bin /
+dtb.before.bin, bundle limit 6685184 (6 MiB + 384 KiB). Stock
+18.21.17 kernel (6291456 bytes, load 0x200a0000) and DTB
+(393216 bytes, proxima root compatible) already satisfy the
+kind=1 validation in images.c. Hardware stock->fpvOS->restore
+round trip still required before claiming restorability.
+
+Tests: scan backend sources for gnd485/Gnd485 (the gap that let
+blocker 1 through) and pin the restore profile fields.
+
+--- a/br-external/package/fpvos-update/backends/ascent-f401/images.c
++++ b/br-external/package/fpvos-update/backends/ascent-f401/images.c
+@@
+-	const char *expected = kind ? "artosyn,proxima-9311" : "caddx,ascent-gnd485";
++	const char *expected = kind ? "artosyn,proxima-9311" : "caddx,ascent-f401";
+--- a/br-external/package/fpvos-update/backends/ascent-f401/profile.json
++++ b/br-external/package/fpvos-update/backends/ascent-f401/profile.json
+@@
+   "counts": [
+     3,
+-    0
++    2
+   ],
+   "bundle_limits": [
+     21757952,
+-    512
++    6685184
+   ],
+-  "restore_sources": []
++  "restore_sources": [
++    "kernel.before.bin",
++    "dtb.before.bin"
++  ]
+ }
+--- a/br-external/board/ascent-f401/tests/test_board401.py
++++ b/br-external/board/ascent-f401/tests/test_board401.py
+@@
+-# Backend profile: board 401, partition-capped bundle, no restore yet.
++# Backend profile: board 401, partition-capped bundle, stock restore on.
+ profile = json.loads(read(ROOT / "br-external/package/fpvos-update"
+                                "/backends/ascent-f401/profile.json"))
+ check("profile board_id/hardware",
+       profile["board_id"] == 401 and profile["hardware"] == "Gnd401")
+ check("profile dtb name", profile["names"][1] == "ascent-f401.dtb")
+ check("profile bundle within fpvos partition limit",
+       profile["bundle_limits"][0] <= 21757952)
+ check("profile limits kernel/dtb/rootfs",
+       profile["limits"] == [6291456, 393216, 16777216])
++check("profile restore enabled (kernel+dtb before images)",
++      profile["counts"] == [3, 2] and
++      profile["restore_sources"] == ["kernel.before.bin", "dtb.before.bin"] and
++      profile["bundle_limits"][1] == 6291456 + 393216)
++
++# Backend sources: no VRX identity left (dtb_valid once expected the
++# VRX root compatible and refused this board's own DTB), and the
++# expected compatible is this board's DTS root compatible.
++backend = ROOT / "br-external/package/fpvos-update/backends/ascent-f401"
++for src in sorted(backend.iterdir()):
++    if src.is_file():
++        text = read(src)
++        check(f"backend {src.name} has no gnd485/Gnd485",
++              "gnd485" not in text and "Gnd485" not in text)
++check("backend dtb_valid expects the F401 root compatible",
++      '"caddx,ascent-f401"' in read(backend / "images.c") and
++      'compatible = "caddx,ascent-f401"' in dts_code)
