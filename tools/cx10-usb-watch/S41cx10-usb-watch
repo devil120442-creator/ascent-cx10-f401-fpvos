@@ -1,0 +1,69 @@
+#!/bin/sh
+# CX10 USB gadget replug watchdog (r85).
+#
+# Symptom (iPhone + Xiaomi Pad 5, r81-r84): first plug enumerates and
+# USB Ethernet appears; unplug and replug and it never comes back --
+# no Ethernet in iOS Settings, Pad 5 diag sees no device -- until the
+# goggles reboot. The gadget stays bound to the UDC the whole time, so
+# the DWC2/composite stack is not re-enumerating on its own after a
+# disconnect.
+#
+# Fix candidate: once a host has been seen configured and carrier is
+# then lost for a few seconds, soft-disconnect and rebind the gadget
+# (echo "" > UDC; echo 8000000.usb > UDC) to force re-enumeration,
+# repeating every ~8 s while carrier stays 0. Never touches the
+# gadget while carrier=1, and does nothing before the first host has
+# ever configured (first plug already works). If this does not bring
+# Ethernet back, the fault is below configfs (DWC2/VBUS) and the
+# next step is a driver-level reset, not another rebind loop.
+case "${1:-start}" in
+    start) ;;
+    *) exit 0 ;;
+esac
+(
+    g=/sys/kernel/config/usb_gadget/fpvos
+    log=/run/cx10-usb-watch.log
+    seen=0
+    lost=0
+    since_rebind=99
+    echo "cx10-usb-watch: watching usb0 carrier" >> "$log"
+    while :; do
+        sleep 1
+        carrier=$(cat /sys/class/net/usb0/carrier 2>/dev/null || echo x)
+        state=$(cat /sys/class/udc/8000000.usb/state 2>/dev/null || echo x)
+        if [ "$carrier" = "1" ] || [ "$state" = "configured" ]; then
+            if [ "$seen" = "0" ]; then
+                echo "cx10-usb-watch: host configured (carrier=$carrier state=$state)" >> "$log"
+            fi
+            seen=1
+            lost=0
+            since_rebind=99
+            continue
+        fi
+        [ "$seen" = "1" ] || continue
+        lost=$((lost + 1))
+        since_rebind=$((since_rebind + 1))
+        # Carrier lost >=4 s and at least 8 s since the last rebind:
+        # soft-disconnect + rebind to force re-enumeration. The 8 s
+        # spacing leaves a plugged host time to enumerate (carrier
+        # stays 0 until configured) without being interrupted.
+        if [ "$lost" -ge 4 ] && [ "$since_rebind" -ge 8 ]; then
+            echo "cx10-usb-watch: carrier lost ${lost}s (state=$state), rebinding gadget" >> "$log"
+            printf '\n' > "$g/UDC" 2>>"$log"
+            sleep 1
+            echo 8000000.usb > "$g/UDC" 2>>"$log"
+            ip address replace 192.168.3.1/24 dev usb0 2>>"$log"
+            ip link set usb0 up 2>>"$log"
+            # DHCP server must still be alive to hand the host an
+            # address; restart it if it died with the old session.
+            if [ ! -s /run/ar9311-usb-udhcpd/pid ] || \
+               ! kill -0 "$(cat /run/ar9311-usb-udhcpd/pid 2>/dev/null)" 2>/dev/null; then
+                echo "cx10-usb-watch: udhcpd dead, restarting" >> "$log"
+                [ -f /run/ar9311-usb-udhcpd/conf ] && \
+                    udhcpd /run/ar9311-usb-udhcpd/conf 2>>"$log"
+            fi
+            since_rebind=0
+        fi
+    done
+) &
+exit 0

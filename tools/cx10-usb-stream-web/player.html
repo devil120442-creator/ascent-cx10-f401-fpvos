@@ -43,7 +43,7 @@ code{color:#00e5ff}
 </main>
 <script>
 'use strict';
-// CX10 web player (r84): GET /stream.mp4 is fragmented MP4 (H.265 hvc1 +
+// CX10 web player (r85): GET /stream.mp4 is fragmented MP4 (H.265 hvc1 +
 // AAC-LC 8 kHz mono) muxed on the goggles; this page only appends it to a
 // SourceBuffer in 'sequence' mode and chases the live edge. Modelled on
 // upstream fpvOS webstream's live player (VRX Pro screen stream), with
@@ -89,6 +89,7 @@ function open() {
   const id = ++session, alive = () => id === session;
   const ctl = new AbortController(), ms = new MS();
   let timer = 0, bytes = 0, t0 = performance.now(), busy503 = 0;
+  let lastCt = -1, stallTicks = 0, seeks = 0;
   const teardown = () => {
     clearInterval(timer); ctl.abort();
     try { v.removeAttribute('src'); v.load(); } catch (e) {}
@@ -117,10 +118,11 @@ function open() {
     const pump = () => {
       if (!alive() || sb.updating || !q.length || ms.readyState !== 'open') return;
       try {
-        // Trim played video, keeping the last 15 s (keyframe interval
-        // can be long; removing one drops pictures up to the next).
-        if (v.buffered.length && v.currentTime - v.buffered.start(0) > 20) {
-          sb.remove(0, v.currentTime - 15); return;
+        // Trim played video aggressively (r85): Safari froze ~10 s in
+        // with lag 4.4 s; a large retained buffer plus 120 fragments/s
+        // is the suspect, so keep only ~6 s behind the playhead.
+        if (v.buffered.length && v.currentTime - v.buffered.start(0) > 8) {
+          sb.remove(0, v.currentTime - 6); return;
         }
         let n = 0; for (const c of q) n += c.length;
         const all = new Uint8Array(n); let o = 0;
@@ -141,8 +143,19 @@ function open() {
         return;
       }
       const end = v.buffered.end(v.buffered.length - 1), lag = end - v.currentTime;
-      if (lag > TARGET + 4.0) { v.currentTime = end - TARGET; v.playbackRate = 1; }
-      else if (lag > TARGET + 0.6) v.playbackRate = 1.25;
+      // r85: r84 waited for lag > 4.35 s before seeking and used
+      // playbackRate 1.25; on iPhone the picture froze ~10 s in at
+      // lag 4.4 s (CATCHING UP). Seek to the live edge much earlier,
+      // cap the catch-up rate, and watchdog a frozen playhead.
+      if (Math.abs(v.currentTime - lastCt) < 0.01 && !v.paused && lag > 0.8) stallTicks++;
+      else stallTicks = 0;
+      lastCt = v.currentTime;
+      if (stallTicks >= 8) { fail('playhead stalled'); return; }
+      if (lag > 1.5 || stallTicks >= 4) {
+        v.currentTime = Math.max(v.buffered.start(0), end - TARGET);
+        v.playbackRate = 1; seeks++; stallTicks = 0;
+      }
+      else if (lag > TARGET + 0.6) v.playbackRate = 1.1;
       else if (lag > TARGET * 1.5) v.playbackRate = 1.05;
       else if (lag > TARGET * 1.15) v.playbackRate = 1.02;
       else if (lag < TARGET * 0.5) v.playbackRate = 0.95;
@@ -155,7 +168,9 @@ function open() {
       else { setBadge('live', 'LIVE'); msg.textContent = ''; }
       stat.textContent = mbps + ' Mbps · 落後 live 約 ' + Math.round(lag * 1000) + ' ms' +
         (v.videoWidth ? ' · ' + v.videoWidth + 'x' + v.videoHeight : '') +
-        (v.muted ? ' · 靜音' : ' · 有聲') + rec;
+        (v.muted ? ' · 靜音' : ' · 有聲') +
+        (seeks ? ' · seek ' + seeks + 'x' : '') +
+        ' · rs' + v.readyState + ' · ' + quality() + rec;
     }, 500);
     try {
       for (;;) {

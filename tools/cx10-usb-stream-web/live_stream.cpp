@@ -252,12 +252,26 @@ int LiveStreamSink::serve(int client, int listen_fd) {
     mp4_h26x_writer_t mp4_wr{};
     int mp4_audio_track = -1;
     uint64_t mp4_last_pic_ms = 0;
+    uint64_t mp4_last_flush_ms = 0;
     auto mp4_flush = [&]() {
         if (mp4_buf.empty()) return true;
         const bool ok = send_all(client, mp4_buf.data(), mp4_buf.size());
         mp4_buf.clear();
         if (ok) last_send_ok = now_ms();
         return ok;
+    };
+    // r85: batch fMP4 fragments. r84 flushed one moof per picture
+    // (120/s at 864p120) plus one per audio frame; iPhone Safari
+    // froze ~10 s in with lag 4.4 s. Accumulate ~100 ms of samples
+    // per fragment instead (adds <=100 ms latency, far fewer MSE
+    // appends). Force-flush on the first fragment so the init
+    // segment reaches the page at once.
+    auto mp4_maybe_flush = [&]() {
+        const uint64_t t = now_ms();
+        if (mp4_last_flush_ms && t - mp4_last_flush_ms < 100) return true;
+        mp4_last_flush_ms = t;
+        if (mp4_mux) MP4E_flush(mp4_mux);
+        return mp4_flush();
     };
     auto mp4_init = [&](const std::shared_ptr<const std::vector<std::vector<uint8_t>>>& ps) {
         if (mp4_mux || !ps || ps->empty()) return mp4_mux != nullptr;
@@ -322,8 +336,7 @@ int LiveStreamSink::serve(int client, int listen_fd) {
             audio_frames++;
             MP4E_put_sample(mp4_mux, mp4_audio_track, frame, (int)len, 1024,
                             MP4E_SAMPLE_DEFAULT);
-            MP4E_flush(mp4_mux);
-            return mp4_flush();
+            return mp4_maybe_flush();
         }
         if (!keyed || !epoch_ms) return true;  // start audio with video
         uint8_t adts[7];
@@ -402,7 +415,7 @@ int LiveStreamSink::serve(int client, int listen_fd) {
                     return false;
             }
         }
-        return mp4 ? mp4_flush() : ts_flush();
+        return mp4 ? mp4_maybe_flush() : ts_flush();
     };
     int pending = -1;  // preempting connection for run() to serve next
     while (!stop_.load() && enabled_.load()) {
@@ -523,8 +536,7 @@ int LiveStreamSink::serve(int client, int listen_fd) {
                                 (int)smp.size(), dur,
                                 it.keyframe ? MP4E_SAMPLE_RANDOM_ACCESS
                                             : MP4E_SAMPLE_DEFAULT);
-                MP4E_flush(mp4_mux);
-                if (!mp4_flush()) break;
+                if (!mp4_maybe_flush()) break;
             }
             if (!drain_audio()) break;
         } else {
