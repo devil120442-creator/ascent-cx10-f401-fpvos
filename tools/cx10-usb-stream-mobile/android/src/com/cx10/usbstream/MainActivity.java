@@ -46,7 +46,17 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v6 (with audio;
+ * CX10 USB live stream viewer for Android, v7 (with audio;
+ * v6 picture was normal on the Pad 5 but no audio came in.
+ * v7 keeps the AAC decoder + AudioTrack alive across video
+ * sessions (keyframe/watchdog reconnects used to tear audio
+ * down every session), retries /stream.ts 30 s after a 404
+ * fallback instead of staying video-only until the button,
+ * reconnects at most twice when a TS session delivers video
+ * but zero audio packets (retriggering the goggles' cmd43
+ * microphone request), and shows which audio stage stalled:
+ * no TS audio packets / no ADTS frame / no PCM / PCM playing.
+ * v6
  * v5 cleared the SurfaceView with lockCanvas() per session and
  * the picture went black on the Pad 5: that surface belongs to
  * the MediaCodec producer, and locking it for software canvas
@@ -149,6 +159,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile String statNet = "-";
     private volatile long statAudioFrames;
     private volatile long statAudioDropped;
+    private volatile long statAudioPcmBytes;
+    // /stream.ts 404 fallback expiry: retry the audio path
+    // automatically instead of staying on /stream.h265 forever.
+    private volatile long tsRetryAfterMs;
+    private volatile int audioReconnects;
     private volatile String statAudio = "-";
     private volatile String statVideoState = "等 keyframe";
 
@@ -224,6 +239,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 wantConnect = true;
                 permissionDenied = false;
                 useTs = true; // retry the audio path first
+                tsRetryAfterMs = 0;
+                audioReconnects = 0;
                 restartWorker();
             }
         });
@@ -252,6 +269,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     protected void onDestroy() {
         wantConnect = false;
         stopWorker();
+        releaseAudioCodec();
         try { unregisterReceiver(usbReceiver); } catch (Exception ignored) { }
         super.onDestroy();
     }
@@ -326,6 +344,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void streamOnce() throws IOException {
+        if (!useTs && System.currentTimeMillis() >= tsRetryAfterMs) {
+            useTs = true; // 404 fallback expired: retry audio path
+        }
         sessionCount++;
         showBlackOverlay(true);
         // Prefer the kernel stack when Android actually gave us an
@@ -739,6 +760,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             this.tsMode = tsMode;
             statBytes = 0; statAus = 0; statRendered = 0; statDropped = 0;
             statAudioFrames = 0; statAudioDropped = 0;
+            statAudioPcmBytes = 0;
             statAudio = tsMode ? "等音訊幀" : "無聲（眼鏡需 r83+，按重新連線重試）";
             statVideoState = "等 keyframe";
             waitingKeyframe = true;
@@ -873,8 +895,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
             if (status == 404 && tsMode) {
                 // Pre-r83 firmware has no /stream.ts: fall back to
-                // video-only instead of failing the whole viewer.
+                // video-only instead of failing the whole viewer,
+                // but retry TS after 30 s (firmware may have been
+                // updated, or the 404 was transient).
                 useTs = false;
+                tsRetryAfterMs = System.currentTimeMillis() + 30000;
                 throw new IOException("眼鏡無 /stream.ts（聲音需 r83+），"
                         + "自動改連 /stream.h265 無聲畫面");
             }
@@ -896,7 +921,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
          */
         String checkWatchdog() {
             if (watchdogReason != null) return watchdogReason;
-            if (!headerDone || statRendered > 0) return null;
+            if (!headerDone) return null;
+            if (statRendered > 0) {
+                // Picture is up. If a TS session delivers no audio
+                // packets at all, the goggles may not have started
+                // the microphone (cmd43) for this viewer, e.g. it
+                // connected before the air unit linked. Reconnect
+                // at most twice to retrigger it; after that stay
+                // connected and let the status line say so (Lite
+                // has no microphone and must not loop forever).
+                if (tsMode && demuxer.audioPackets == 0
+                        && System.currentTimeMillis() - headerDoneMs > 8000
+                        && audioReconnects < 2) {
+                    audioReconnects++;
+                    watchdogReason = "影像正常但眼鏡未送音訊封包，"
+                            + "自動重連重觸發麥克風請求（第 "
+                            + audioReconnects + "/2 次）";
+                    return watchdogReason;
+                }
+                if (demuxer.audioPackets > 0) audioReconnects = 0;
+                return null;
+            }
             long now = System.currentTimeMillis();
             if (now - headerDoneMs < 5000) return null;
             if (statBytes == 0) {
@@ -923,20 +968,43 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (!force && now - lastUiMs < 500) return;
             lastUiMs = now;
             double secs = Math.max(0.5, (now - startMs) / 1000.0);
+            String audioDiag;
+            if (!tsMode) {
+                audioDiag = statAudio;
+            } else if (demuxer.audioPackets == 0) {
+                audioDiag = headerDone && now - headerDoneMs > 5000
+                        ? "眼鏡未送音訊封包（Lite無麥克風／天空端未連／"
+                                + "韌體需r83+）"
+                        : "等音訊封包";
+            } else if (adtsParser.frames == 0) {
+                audioDiag = "有音訊封包但無ADTS幀（解封裝異常）";
+            } else if (statAudioPcmBytes == 0) {
+                audioDiag = "AAC已餵但無PCM輸出（解碼器異常）";
+            } else {
+                audioDiag = statAudio + " PCM "
+                        + (statAudioPcmBytes / 1024) + "KB";
+            }
             setStatus(String.format(Locale.US,
                     "%s %s  %s  session=%d\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d"
-                            + "\n聲音 %s  音訊幀 %d  音訊丟棄 %d"
+                            + "\n聲音 %s  音訊封包 %d  音訊幀 %d  音訊丟棄 %d"
                             + "\n上次錯誤：%s",
                     statVideoState, statSize, statNet, sessionCount,
                     statBytes * 8.0 / secs / 1e6,
                     statAus / secs, statRendered / secs, statDropped,
-                    statAudio, statAudioFrames, statAudioDropped,
+                    audioDiag, demuxer.audioPackets,
+                    statAudioFrames, statAudioDropped,
                     lastError));
         }
 
         void close() {
             releaseCodec();
-            releaseAudioCodec();
+            // Keep the AAC decoder + AudioTrack across sessions:
+            // keyframe/watchdog reconnects must not restart audio
+            // every time (v6: picture normal, audio never came
+            // in). Flush stale PCM so sound resyncs to live.
+            if (audioTrack != null) {
+                try { audioTrack.flush(); } catch (Exception ignored) { }
+            }
             csd = null;
         }
     }
@@ -1127,6 +1195,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build();
+        if (audioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
+            statAudio = "AudioTrack初始化失敗 state="
+                    + audioTrack.getState();
+        }
         audioTrack.play();
     }
 
@@ -1161,7 +1233,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         }
         try {
-            int idx = audioCodec.dequeueInputBuffer(0);
+            drainAudioOutput();
+            int idx = audioCodec.dequeueInputBuffer(4000);
+            if (idx < 0) {
+                drainAudioOutput();
+                idx = audioCodec.dequeueInputBuffer(0);
+            }
             if (idx < 0) {
                 // Decoder busy: drop this 128 ms frame rather than
                 // queueing latency into the sound.
@@ -1220,7 +1297,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     buf.limit(info.offset + info.size);
                     int written = audioTrack.write(buf, info.size,
                             AudioTrack.WRITE_NON_BLOCKING);
-                    if (written < info.size) {
+                    if (written > 0) statAudioPcmBytes += written;
+                    if (written < 0) {
+                        statAudio = "AudioTrack寫入錯誤 " + written;
+                        statAudioDropped++;
+                    } else if (written < info.size) {
                         // Track buffer full = sound is lagging the
                         // picture; flush and resync to live instead
                         // of playing stale audio.
