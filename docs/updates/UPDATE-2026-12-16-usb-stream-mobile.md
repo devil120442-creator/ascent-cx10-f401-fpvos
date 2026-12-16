@@ -35,8 +35,10 @@ SYSTEM > USB 直播 ON → 關 PC 播放器 → USB-C 資料線直連 →
   AVSampleBufferDisplayLayer 硬解、到達時間 PTS、落後丟到 IDR，
   判讀分支全上畫面（含 CDC-NCM 可能被 iOS 歸類為 .other 的
   實驗性 fallback）。
-- 本機無 Mac：GitHub Actions workflow
-  `.github/workflows/cx10-ios-unsigned-ipa.yml`（手動觸發）
+- 本機無 Mac：GitHub Actions workflow 檔在
+  `tools/cx10-usb-stream-mobile/ios/ci/cx10-ios-unsigned-ipa.yml`，
+  需複製到 `.github/workflows/` 後手動觸發（目前 token 缺
+  `workflow` scope，API 推 workflow 檔回 404，尚未啟用），
   在 macOS runner 建未簽名 IPA artifact，再用
   AltStore/Sideloadly 以使用者 Apple ID 側載
   （免費簽名約 7 天過期）。
@@ -66,9 +68,11 @@ shows exactly which step fails.
   Source in `tools/cx10-usb-stream-mobile/android/`.
 - iOS: Swift UIKit source in `tools/cx10-usb-stream-mobile/ios/`,
   NWConnection forced to wired Ethernet, AVSampleBufferDisplayLayer
-  decode. No local Mac: the manual GitHub Actions workflow
-  `.github/workflows/cx10-ios-unsigned-ipa.yml` builds an unsigned
+  decode. No local Mac: a manual GitHub Actions workflow builds an unsigned
   IPA on a macOS runner for AltStore/Sideloadly sideloading
-  (free signing expires in ~7 days). First CI log is the compile
+  (free signing expires in ~7 days); the workflow file ships in
+  `tools/cx10-usb-stream-mobile/ios/ci/` and must be copied to
+  `.github/workflows/` first (current token lacks the `workflow`
+  scope, API returns 404). First CI log is the compile
   verdict; iPhone CDC-NCM acceptance is unverified.
 - Both: no HUD, no audio, single viewer, same as the PC launcher.

@@ -1,0 +1,36 @@
+name: CX10 iOS unsigned IPA
+
+# Manual only: builds the iOS USB-stream viewer on a macOS runner and
+# uploads an unsigned IPA artifact for sideloading (AltStore/Sideloadly
+# re-sign with the user's Apple ID; free signing expires in ~7 days).
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (no signing)
+        run: |
+          xcodebuild \
+            -project tools/cx10-usb-stream-mobile/ios/CX10Stream.xcodeproj \
+            -scheme CX10Stream \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package unsigned IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          echo "app: $APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry cx10-usb-stream-ios-unsigned.ipa Payload
+          ls -la cx10-usb-stream-ios-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cx10-usb-stream-ios-unsigned
+          path: cx10-usb-stream-ios-unsigned.ipa
