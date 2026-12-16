@@ -76,3 +76,11 @@ shows exactly which step fails.
   scope, API returns 404). First CI log is the compile
   verdict; iPhone CDC-NCM acceptance is unverified.
 - Both: no HUD, no audio, single viewer, same as the PC launcher.
+
+## iOS CI 已跑通（2026-12-16 晚，台灣）
+
+- 使用者給 classic token 加上 `workflow` scope 後，workflow 已放入 `.github/workflows/cx10-ios-unsigned-ipa.yml`（手動觸發）。
+- 首次觸發（run 49818477485）1 秒內被取消、無 runner：原因 `macos-14` runner image 已於 2026-11-02 退役。改 `macos-15`（workflow 與 `ios/ci/` 範本同步）後重跑成功。
+- 成功 run：https://github.com/devil120442-creator/ascent-cx10-f401-fpvos/actions/runs/49818649141 （head `a6621614`，build/package/upload 全 success）。
+- Artifact `cx10-usb-stream-ios-unsigned`（85,628 bytes zip）內含 `cx10-usb-stream-ios-unsigned.ipa` 87,036 bytes，SHA-256 `b818fc213fb9c81ad0e49e7dc89a624ee80ed7e23f12ebc0216be99e91ffb472`，Payload/CX10Stream.app 結構正常。IPA 本體不附公開庫（比照 exe/apk 慣例），由使用者側取得。
+- 未簽名 IPA 不能直接安裝：用 AltStore/Sideloadly 以使用者 Apple ID 重簽側載到 iPhone 15 Plus，免費簽名約 7 天過期。iPhone 認不認眼鏡 CDC-NCM、實機延遲仍未驗證；測試時眼鏡 USB 直播 ON、關 PC 播放器（單一 viewer）、USB-C 資料線直連，看 app 狀態列判讀。
