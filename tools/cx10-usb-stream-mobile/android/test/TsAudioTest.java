@@ -1,4 +1,5 @@
 import com.cx10.usbstream.AdtsParser;
+import com.cx10.usbstream.AnnexBParser;
 import com.cx10.usbstream.TSDemuxer;
 
 import java.io.ByteArrayOutputStream;
@@ -141,6 +142,89 @@ public class TsAudioTest {
         check("partial frame held", frames.size() == 2);
         parser.feed(adts1, adts1.length - 2, 2);
         check("completed frame emitted", frames.size() == 3);
+
+        // Coalescing: consecutive same-PID payload in one feed is
+        // one listener call, not one call per TS packet (v4 fix
+        // for the first-frame freeze: per-packet delivery made
+        // the Annex-B parser rescan the pending AU every packet).
+        final int[] videoCalls = {0};
+        final ByteArrayOutputStream video2 = new ByteArrayOutputStream();
+        TSDemuxer demux2 = new TSDemuxer(new TSDemuxer.Listener() {
+            public void onVideoData(byte[] d, int off, int len) {
+                videoCalls[0]++;
+                video2.write(d, off, len);
+            }
+            public void onAudioData(byte[] d, int off, int len) { }
+        });
+        ByteArrayOutputStream big = new ByteArrayOutputStream();
+        byte[] bigPayload = new byte[184 * 6];
+        for (int i = 0; i < bigPayload.length; i++) {
+            bigPayload[i] = (byte) (i * 7);
+        }
+        byte[] bigPes = pes(0xe0, bigPayload);
+        for (int i = 0; i < bigPes.length; i += 184) {
+            int n = Math.min(184, bigPes.length - i);
+            big.write(tsPacket(0x100, i == 0,
+                    Arrays.copyOfRange(bigPes, i, i + n)));
+        }
+        byte[] bigData = big.toByteArray();
+        demux2.feed(bigData, 0, bigData.length);
+        check("video payload coalesced to one call", videoCalls[0] == 1);
+        check("coalesced payload intact",
+                Arrays.equals(video2.toByteArray(), bigPayload));
+
+        // TS -> Annex-B chain: three AUs (IDR + 2 dependent) in
+        // PES packets must come out as three AUs, first keyframe.
+        final List<Boolean> auKeys = new ArrayList<>();
+        AnnexBParser annex = new AnnexBParser(new AnnexBParser.Listener() {
+            public void onParameterSets(byte[] v, byte[] s, byte[] p) { }
+            public void onAccessUnit(byte[] d, boolean key) {
+                auKeys.add(key);
+            }
+        });
+        TSDemuxer demux3 = new TSDemuxer(new TSDemuxer.Listener() {
+            public void onVideoData(byte[] d, int off, int len) {
+                annex.feed(d, off, len);
+            }
+            public void onAudioData(byte[] d, int off, int len) { }
+        });
+        // NAL: start code + 2-byte header (type<<1) + slice flag.
+        java.util.function.BiFunction<Integer, Integer, byte[]> nal =
+                (type, fill) -> {
+                    byte[] n = new byte[4 + 2 + 1 + fill];
+                    n[3] = 1;
+                    n[4] = (byte) (type << 1);
+                    n[6] = (byte) 0x80; // first_slice_segment_in_pic
+                    Arrays.fill(n, 7, n.length, (byte) 0x55);
+                    return n;
+                };
+        ByteArrayOutputStream auStream = new ByteArrayOutputStream();
+        for (int au = 0; au < 3; au++) {
+            ByteArrayOutputStream pesPayload = new ByteArrayOutputStream();
+            if (au == 0) {
+                pesPayload.write(nal.apply(32, 4));  // VPS
+                pesPayload.write(nal.apply(33, 4));  // SPS
+                pesPayload.write(nal.apply(34, 4));  // PPS
+                pesPayload.write(nal.apply(19, 400)); // IDR
+            } else {
+                pesPayload.write(nal.apply(1, 200));  // trailing
+            }
+            byte[] p = pes(0xe0, pesPayload.toByteArray());
+            for (int i = 0; i < p.length; i += 184) {
+                int n = Math.min(184, p.length - i);
+                auStream.write(tsPacket(0x100, i == 0,
+                        Arrays.copyOfRange(p, i, i + n)));
+            }
+        }
+        byte[] auData = auStream.toByteArray();
+        for (int i = 0; i < auData.length; i += 1460) {
+            demux3.feed(auData, i, Math.min(1460, auData.length - i));
+        }
+        annex.flush();
+        check("TS chain yields 3 AUs", auKeys.size() == 3);
+        check("TS chain first AU keyframe only",
+                auKeys.size() == 3 && auKeys.get(0)
+                        && !auKeys.get(1) && !auKeys.get(2));
 
         if (failures > 0) {
             System.out.println(failures + " FAILURES");

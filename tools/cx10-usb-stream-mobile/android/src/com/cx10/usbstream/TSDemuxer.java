@@ -12,6 +12,14 @@ import java.io.ByteArrayOutputStream;
  * arrive (video payload is Annex-B, audio payload is ADTS; both
  * may be split across TS packets at arbitrary boundaries, which
  * the downstream parsers already handle incrementally).
+ *
+ * Consecutive payload of one PID inside a single feed() call is
+ * coalesced into one listener call (flushed when the PID switches
+ * or the feed ends, so stream order is preserved). Delivering
+ * every ~184-byte TS payload separately made the Annex-B parser
+ * rescan and recopy the whole pending access unit per packet,
+ * which at 120 fps can stall the receive thread long enough for
+ * the decoder input queue to overflow.
  */
 public final class TSDemuxer {
 
@@ -26,6 +34,8 @@ public final class TSDemuxer {
 
     private final Listener listener;
     private final ByteArrayOutputStream pending = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream videoBatch = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream audioBatch = new ByteArrayOutputStream();
 
     public long videoPackets;
     public long audioPackets;
@@ -37,6 +47,8 @@ public final class TSDemuxer {
 
     public synchronized void reset() {
         pending.reset();
+        videoBatch.reset();
+        audioBatch.reset();
         videoPackets = 0;
         audioPackets = 0;
         resyncDrops = 0;
@@ -74,6 +86,20 @@ public final class TSDemuxer {
         if (pos < buf.length) {
             pending.write(buf, pos, buf.length - pos);
         }
+        flushBatches();
+    }
+
+    private void flushBatches() {
+        if (videoBatch.size() > 0) {
+            byte[] d = videoBatch.toByteArray();
+            videoBatch.reset();
+            listener.onVideoData(d, 0, d.length);
+        }
+        if (audioBatch.size() > 0) {
+            byte[] d = audioBatch.toByteArray();
+            audioBatch.reset();
+            listener.onAudioData(d, 0, d.length);
+        }
     }
 
     private void process(byte[] pkt, int base) {
@@ -104,10 +130,20 @@ public final class TSDemuxer {
         if (pos >= end) return;
         if (pid == VIDEO_PID) {
             videoPackets++;
-            listener.onVideoData(pkt, pos, end - pos);
+            if (audioBatch.size() > 0) {
+                byte[] d = audioBatch.toByteArray();
+                audioBatch.reset();
+                listener.onAudioData(d, 0, d.length);
+            }
+            videoBatch.write(pkt, pos, end - pos);
         } else {
             audioPackets++;
-            listener.onAudioData(pkt, pos, end - pos);
+            if (videoBatch.size() > 0) {
+                byte[] d = videoBatch.toByteArray();
+                videoBatch.reset();
+                listener.onVideoData(d, 0, d.length);
+            }
+            audioBatch.write(pkt, pos, end - pos);
         }
     }
 }

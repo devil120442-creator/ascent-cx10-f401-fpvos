@@ -46,7 +46,8 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v3 (with audio).
+ * CX10 USB live stream viewer for Android, v4 (with audio;
+ * v3 could freeze on the first frame with sound continuing).
  *
  * The goggles expose a CDC-NCM USB network (192.168.3.1) serving
  * MPEG-TS (H.265 + AAC-LC 8 kHz mono microphone audio) at
@@ -72,7 +73,15 @@ import java.util.Locale;
  * access units go into MediaCodec in low-latency mode with
  * arrival timestamps, output drained to the newest frame only,
  * and after any dropped access unit the decoder waits for the
- * next keyframe instead of feeding dependent frames. Audio ADTS
+ * next keyframe instead of feeding dependent frames. The
+ * encoder GOP can be long, so waiting is bounded: if no
+ * keyframe arrives within 1.5 s of a drop after streaming had
+ * started, the app reconnects, which makes the goggles start
+ * the new viewer on a fresh keyframe (v3 waited forever and
+ * froze on the last rendered frame while audio kept playing).
+ * Feeding also drains decoder output first and waits briefly
+ * for an input buffer instead of dropping on a zero timeout.
+ * Audio ADTS
  * frames (AdtsParser) go into an AAC MediaCodec + low-latency
  * AudioTrack; a full audio buffer is flushed rather than letting
  * sound lag accumulate (environment audio, latency over sync).
@@ -120,6 +129,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile long statAudioFrames;
     private volatile long statAudioDropped;
     private volatile String statAudio = "-";
+    private volatile String statVideoState = "等 keyframe";
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
         @Override
@@ -652,6 +662,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         private final AdtsParser adtsParser;
         private final long startMs = System.currentTimeMillis();
         private long lastUiMs;
+        // Bounded wait-for-keyframe after a dropped AU: reconnect
+        // (fresh keyframe from the goggles) instead of freezing.
+        private boolean everFedVideo;
+        private long waitingSinceMs;
+        private long droppedWhileWaiting;
+        private boolean reconnectForKeyframe;
 
         StreamDecoder(String pathLabel, boolean tsMode) {
             this.pathLabel = pathLabel;
@@ -659,6 +675,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             statBytes = 0; statAus = 0; statRendered = 0; statDropped = 0;
             statAudioFrames = 0; statAudioDropped = 0;
             statAudio = tsMode ? "等音訊幀" : "無聲（眼鏡需 r83+，按重新連線重試）";
+            statVideoState = "等 keyframe";
             waitingKeyframe = true;
             parser = new AnnexBParser(new AnnexBParser.Listener() {
                 @Override
@@ -678,14 +695,37 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     statAus++;
                     if (waitingKeyframe && !keyframe) {
                         statDropped++;
+                        droppedWhileWaiting++;
+                        statVideoState = "等 keyframe（已丟棄 "
+                                + droppedWhileWaiting + " 幀）";
+                        if (everFedVideo && waitingSinceMs > 0
+                                && System.currentTimeMillis()
+                                        - waitingSinceMs > 1500) {
+                            // GOP too long to wait out: reconnecting
+                            // makes the goggles start the new viewer
+                            // on a fresh keyframe.
+                            reconnectForKeyframe = true;
+                        }
                         return;
                     }
                     if (feedCodec(data, keyframe)) {
-                        if (keyframe) waitingKeyframe = false;
+                        everFedVideo = true;
+                        if (keyframe) {
+                            waitingKeyframe = false;
+                            waitingSinceMs = 0;
+                            droppedWhileWaiting = 0;
+                        }
+                        statVideoState = "直播中";
                     } else {
                         // Dropped AU: dependent frames would glitch,
-                        // wait for the next keyframe (Dot review).
+                        // wait for the next keyframe (Dot review),
+                        // but only bounded (see above).
+                        if (!waitingKeyframe) {
+                            waitingSinceMs = System.currentTimeMillis();
+                            droppedWhileWaiting = 0;
+                        }
                         waitingKeyframe = true;
+                        statVideoState = "解碼器忙碌丟幀，等 keyframe";
                     }
                 }
             });
@@ -740,6 +780,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 statBytes += len;
                 feedPayload(data, off, len);
             }
+            if (reconnectForKeyframe) {
+                reconnectForKeyframe = false;
+                throw new IOException("影像丟幀後等不到 keyframe，"
+                        + "自動重連取新 keyframe（聲音不受影響判讀）");
+            }
             maybeUpdateStatus();
         }
 
@@ -787,9 +832,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             lastUiMs = now;
             double secs = Math.max(0.5, (now - startMs) / 1000.0);
             setStatus(String.format(Locale.US,
-                    "直播中 %s  %s\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d"
+                    "%s %s  %s\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d"
                             + "\n聲音 %s  音訊幀 %d  音訊丟棄 %d",
-                    statSize, statNet,
+                    statVideoState, statSize, statNet,
                     statBytes * 8.0 / secs / 1e6,
                     statAus / secs, statRendered / secs, statDropped,
                     statAudio, statAudioFrames, statAudioDropped));
@@ -851,7 +896,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return false;
         }
         try {
-            int idx = codec.dequeueInputBuffer(keyframe ? 50000 : 0);
+            // Recycle output first: within one receive chunk many
+            // AUs are fed before the outer loop drains, and held
+            // output buffers starve the input queue. Then wait
+            // briefly for an input buffer instead of dropping on
+            // a zero timeout, which used to freeze the picture
+            // until the next (possibly distant) keyframe.
+            drainOutput();
+            int idx = codec.dequeueInputBuffer(keyframe ? 50000 : 4000);
+            if (idx < 0) {
+                drainOutput();
+                idx = codec.dequeueInputBuffer(0);
+            }
             if (idx < 0) {
                 // Decoder busy: drop rather than queue latency.
                 statDropped++;

@@ -26,6 +26,7 @@ mkdir -p "$WORK/test"
 "$JAVA_HOME/bin/java" -cp "$WORK/test" NcmTcpTest
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
   src/com/cx10/usbstream/TSDemuxer.java src/com/cx10/usbstream/AdtsParser.java \
+  src/com/cx10/usbstream/AnnexBParser.java \
   test/TsAudioTest.java
 "$JAVA_HOME/bin/java" -cp "$WORK/test" TsAudioTest
 

@@ -1,6 +1,6 @@
 # CX10 USB 直播 Android 版 / Android viewer
 
-眼鏡 USB 直播的 Android 觀看 app v3（加聲音）：USB-C 資料線
+眼鏡 USB 直播的 Android 觀看 app v4（加聲音；v3 實機卡第一幀、聲音正常，v4 修影像餵幀）：USB-C 資料線
 直連，眼鏡 r83+ 以 CDC-NCM（192.168.3.1）送 MPEG-TS
 （H.265 + AAC-LC 8 kHz mono 麥克風聲音，`/stream.ts`），
 MediaCodec 低延遲硬解影音、AudioTrack 低延遲播放。舊韌體
@@ -13,7 +13,7 @@ claim NCM 介面自己講 NTB16 + ARP/IPv4/TCP（Pad 5 等 kernel
 Pad 5 v2 已實機確認可播、延遲正常）。無 HUD、單一 viewer。
 Lite+ 有麥克風才有聲音，Lite 無麥克風沒聲屬正常。
 
-Android viewer v3 (with audio) for the CX10 USB live stream:
+Android viewer v4 (with audio; v3 froze on the first frame with sound continuing, v4 fixes video feeding) for the CX10 USB live stream:
 MPEG-TS (H.265 + AAC-LC 8 kHz mono microphone audio,
 `/stream.ts`, goggles r83+) over CDC-NCM, MediaCodec low-latency
 video decode plus AAC decode to a low-latency AudioTrack. Older
@@ -29,9 +29,9 @@ has none.
 
 ## 安裝與測試（候選，未實機確認）
 
-1. 把 `cx10-usb-stream-android-v3.apk` 傳到手機/平板
+1. 把 `cx10-usb-stream-android-v4.apk` 傳到手機/平板
    （Xiaomi Pad 5），允許安裝未知來源 app 後安裝（覆蓋舊版，
-   versionCode 3）。
+   versionCode 4）。
 2. 眼鏡 r84/r83（聲音需 r83+）：天空端連線有畫面（Lite+ 有
    麥克風），SYSTEM > USB 直播切 ON（預設 OFF）。
 3. 關掉 PC/iPhone 端播放器（單一 viewer，佔住會回 503）。
@@ -59,9 +59,13 @@ has none.
   參數集變更通知；host 測試涵蓋跨 chunk 邊界、雙 slice AU、
   垃圾前綴 resync、3-byte start code。
 - 低延遲：到達時間當 PTS（不用猜的 fps 排程）、
-  `KEY_LOW_LATENCY`（Android 11+）、解碼忙就丟 AU 不排隊、
-  輸出只呈現最新幀；丟 AU 後等下一個 keyframe 才再餵，
-  不餵相依幀破圖。
+  `KEY_LOW_LATENCY`（Android 11+）、輸出只呈現最新幀；
+  餵幀前先 drain 解碼器輸出並短等 input buffer（v3 零等待
+  丟幀後等 keyframe，GOP 長就卡第一幀、聲音照常）；丟 AU
+  後等 keyframe 但上限 1.5 秒，逾時自動重連取新 keyframe，
+  狀態列明示「等 keyframe（已丟棄 N 幀）」。TS payload 同
+  一次 feed 內同 PID 合併交付，不再每 184-byte packet 讓
+  Annex-B parser 重掃整個待組 AU。
 - `TSDemuxer` + `AdtsParser`：MPEG-TS 解封裝（video PID
   0x100 / audio PID 0x101，鏡像 iOS 版）與 ADTS AAC 解析
   （去頭、csd-0 由 header 推導、格式變更重啟解碼器），
@@ -84,6 +88,7 @@ has none.
 
 - Pad 5 已實證枚舉正常但 kernel 不建網路介面
   （ENUM_OK_NCM_NO_NET_IFACE），v2 app 講 NCM 已實機確認可播、
-  延遲正常（使用者 2026-12-16 回報）；v3 聲音、影音同步、
-  重插恢復、長時間穩定性未實機驗證。
+  延遲正常（使用者 2026-12-16 回報）；v3 實機聲音正常但
+  影像卡第一幀；v4 影像修復、影音同步、重插恢復、長時間
+  穩定性未實機驗證。
 - 其他 Android 機型（廠商 kernel 差異大）。
