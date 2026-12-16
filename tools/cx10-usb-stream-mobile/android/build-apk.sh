@@ -15,11 +15,15 @@ AJAR="$ANDROID_SDK/platforms/android-34/android.jar"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Host test for the Annex-B parser first; a broken parser must not ship.
 mkdir -p "$WORK/test"
+# Host tests first; a broken parser or NCM/TCP stack must not ship.
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
   src/com/cx10/usbstream/AnnexBParser.java test/AnnexBParserTest.java
 "$JAVA_HOME/bin/java" -cp "$WORK/test" AnnexBParserTest
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
+  src/com/cx10/usbstream/Ncm.java src/com/cx10/usbstream/TcpClient.java \
+  test/NcmTcpTest.java
+"$JAVA_HOME/bin/java" -cp "$WORK/test" NcmTcpTest
 
 mkdir -p "$WORK/classes" "$WORK/dex"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
