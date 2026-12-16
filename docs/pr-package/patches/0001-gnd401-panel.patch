@@ -1,0 +1,200 @@
+diff --git a/bsp/ascent_panel.hpp b/bsp/ascent_panel.hpp
+index 6d2fb79..1a52333 100644
+--- a/bsp/ascent_panel.hpp
++++ b/bsp/ascent_panel.hpp
+@@ -48,6 +48,45 @@ inline Key decode(uint16_t word) {
+ }
+ } // namespace gnd485
+ 
++// Caddx Ascent Goggles CX10 (Gnd401): eight keys on one ADC ladder on
++// I2C-1 (not the VRX's I2C-3), same 0x54 address and register 0. The
++// 1800 mV key is MATCH (pairing): it is Link, never a normal key. ESC is
++// 600 mV and maps to Back. There is no GPIO match key on this board
++// (GPIO2 is VRX-only), so no LINK GPIO is opened. The beeper is the
++// same first PWM controller as the Gnd485's, named in bsp/ascent.cpp
++// and driven through BoxBeeper, so no PWM facts live here.
++namespace gnd401 {
++constexpr const char *compatible = "caddx,ascent-f401";
++constexpr const char *adc_device = "/dev/i2c-1";
++constexpr uint16_t adc_address = 0x54;
++constexpr uint8_t adc_register = 0;
++struct Level {
++    Key key;
++    int mv;
++};
++// Stock CX10 table (ar_ldy_gnd .rodata, ±89 mV window). Do not use the
++// VRX table: its 1800 mV entry is Back and it has no 600 mV entry.
++constexpr Level levels[] = {{Key::Rec, 400},  {Key::Back, 600}, {Key::Up, 800},   {Key::Left, 1000},
++                            {Key::Right, 1200}, {Key::Ok, 1400},  {Key::Down, 1600}, {Key::Link, 1800}};
++constexpr bool reports(Key key) {
++    for (const auto &level : levels)
++        if (level.key == key)
++            return true;
++    return false;
++}
++// The pairing key is Link (tap = pair, 8 s hold = upgrade, handled by
++// the debouncer); there is no tap/hold OkBack key on this board.
++static_assert(reports(Key::Link) && reports(Key::Back) && !reports(Key::OkBack),
++              "the Gnd401 pairs on Link and escapes on Back, no tap/hold key");
++inline Key decode(uint16_t word) {
++    const int mv = ((word >> 4) & 255) * 3300 / 256;
++    for (const auto &level : levels)
++        if (mv >= level.mv - 89 && mv <= level.mv + 89)
++            return level.key;
++    return Key::None;
++}
++} // namespace gnd401
++
+ // Skyzone SteadyDigital: seven GPIO keys as one polled evdev device (fpvOS DT
+ // label). PAIR is this board's LINK. No beeper. The d-pad centre is hard to
+ // press without tilting the pad, so it is REC (occasional, and a hard press
+diff --git a/platform/ascent_panel.cpp b/platform/ascent_panel.cpp
+index 6f6b4d3..922b011 100644
+--- a/platform/ascent_panel.cpp
++++ b/platform/ascent_panel.cpp
+@@ -81,6 +81,10 @@ PanelKey steadydigital_key(int fd, bool &ok) {
+ 
+ struct AscentPanel::Impl {
+     Fd adc, gpio, keys;
++    const char *adc_path = nullptr; // retry open in poll (see there)
++    uint16_t adc_address = 0;
++    uint8_t adc_register = 0;
++    board::Key (*decode)(uint16_t) = nullptr;
+     std::unique_ptr<BoxBeeper> beeper;
+     std::mutex mutex;
+     std::condition_variable wake;
+@@ -96,10 +100,12 @@ struct AscentPanel::Impl {
+                 keys.value = -1;
+             }
+             printf("panel: SteadyDigital keys=%s\n", keys.value >= 0 ? "ready" : "unavailable");
+-        } else if (!board_is(board::gnd485::compatible)) {
+-            printf("panel: no front panel known for this board\n");
+-        } else {
++        } else if (board_is(board::gnd485::compatible)) {
+             open_gnd485();
++        } else if (board_is(board::gnd401::compatible)) {
++            open_gnd401();
++        } else {
++            printf("panel: no front panel known for this board\n");
+         }
+         try {
+             inputs = std::thread([this] { poll(); });
+@@ -108,13 +114,21 @@ struct AscentPanel::Impl {
+             throw;
+         }
+     }
+-    void open_gnd485() {
+-        adc.value = open(board::gnd485::adc_device, O_RDWR | O_CLOEXEC);
++    void open_adc(const char *path, uint16_t address, uint8_t reg, board::Key (*decode_fn)(uint16_t)) {
++        adc_path = path;
++        adc_address = address;
++        adc_register = reg;
++        decode = decode_fn;
++        adc.value = open(path, O_RDWR | O_CLOEXEC);
+         // Prevent another Kestrel instance consuming the same ADC presses.
+         if (adc.value >= 0 && flock(adc.value, LOCK_EX | LOCK_NB) != 0) {
+             close(adc.value);
+             adc.value = -1;
+         }
++    }
++    void open_gnd485() {
++        open_adc(board::gnd485::adc_device, board::gnd485::adc_address, board::gnd485::adc_register,
++                 board::gnd485::decode);
+         for (unsigned i = 0; i < 64; ++i) {
+             Fd chip{open(("/dev/gpiochip" + std::to_string(i)).c_str(), O_RDONLY | O_CLOEXEC)};
+             gpiochip_info info{};
+@@ -136,6 +150,16 @@ struct AscentPanel::Impl {
+         printf("panel: ADC=%s LINK=%s beeper=%s\n", adc.value >= 0 ? "ready" : "unavailable",
+                gpio.value >= 0 ? "ready" : "unavailable", beeper->available() ? "ready" : "unavailable");
+     }
++    void open_gnd401() {
++        open_adc(board::gnd401::adc_device, board::gnd401::adc_address, board::gnd401::adc_register,
++                 board::gnd401::decode);
++        // No LINK GPIO on this board: the ADC ladder's 1800 mV key is the
++        // pairing key (Key::Link), and GPIO2 is VRX-only. The beeper is
++        // the same BoxBeeper as the Gnd485's (bsp/ascent.cpp).
++        beeper = std::make_unique<BoxBeeper>(bsp::board().beeper);
++        printf("panel: ADC=%s LINK=n/a beeper=%s\n", adc.value >= 0 ? "ready" : "unavailable",
++               beeper->available() ? "ready" : "unavailable");
++    }
+     ~Impl() { finish(); }
+     void finish() {
+         {
+@@ -151,20 +175,49 @@ struct AscentPanel::Impl {
+     void poll() {
+         PanelDebouncer adc_keys, link, gpio_keys;
+         bool adc_failed = false, gpio_failed = false, keys_failed = false;
++        int retry_tick = 0, retry_count = 0;
+         for (;;) {
+             {
+                 std::unique_lock<std::mutex> lock(mutex);
+                 if (wake.wait_for(lock, std::chrono::milliseconds(20), [this] { return stop; }))
+                     return;
+             }
++            // The ADC node (/dev/i2c-1) can register after this
++            // process starts (deferred probe); a one-shot open failure used
++            // to kill every front-panel key incl. REC for the whole session
++            // (dead keys for the whole session). Retry the open every 200 ms (a 1 s retry added up to ~1 s after the node appeared).
++            if (adc.value < 0 && adc_path) {
++                if (++retry_tick >= 10) {
++                    retry_tick = 0;
++                    const int fd = open(adc_path, O_RDWR | O_CLOEXEC);
++                    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0) {
++                        adc.value = fd;
++                        printf("panel: ADC recovered (%s)\n", adc_path);
++                        fflush(stdout);
++                    } else {
++                        // Say why, about every 10 s. Open failing
++                        // (node absent) and flock failing (another kestrel
++                        // instance holds the panel, e.g. an S62 restart
++                        // whose stop was incomplete) look identical from
++                        // outside -- dead keys, no log -- but need opposite
++                        // fixes.
++                        const int why = errno; // open or flock errno, before close
++                        if (fd >= 0)
++                            close(fd);
++                        if (++retry_count % 50 == 1)
++                            printf("panel: ADC still unavailable (%s: %s%s)\n", adc_path,
++                                   fd >= 0 ? "flock held by another instance: " : "open: ", strerror(why)),
++                                fflush(stdout);
++                    }
++                }
++            }
+             if (adc.value >= 0) {
+-                uint8_t reg = board::gnd485::adc_register, bytes[2]{};
+-                i2c_msg messages[] = {{board::gnd485::adc_address, 0, 1, &reg},
+-                                      {board::gnd485::adc_address, I2C_M_RD, 2, bytes}};
++                uint8_t reg = adc_register, bytes[2]{};
++                i2c_msg messages[] = {{adc_address, 0, 1, &reg}, {adc_address, I2C_M_RD, 2, bytes}};
+                 i2c_rdwr_ioctl_data transfer{messages, 2};
+                 const bool ok = ioctl(adc.value, I2C_RDWR, &transfer) == 2;
+                 report(ok, adc_failed, "ADC");
+-                push(adc_keys.sample(board::gnd485::decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
++                push(adc_keys.sample(decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
+             }
+             if (keys.value >= 0) {
+                 bool ok = false;
+diff --git a/tools/test/ascent_panel_test.cpp b/tools/test/ascent_panel_test.cpp
+index 4ae6088..8aa5628 100644
+--- a/tools/test/ascent_panel_test.cpp
++++ b/tools/test/ascent_panel_test.cpp
+@@ -182,5 +182,19 @@ int main() {
+         got = r.take({C{11500, K::Back, true}, C{11600, K::Back, false}}, true, 0, true, 15000);
+         check(got.empty(), "a tap more than 2 s back is not played back");
+     }
++    // Gnd401 (CX10): eight ADC keys on I2C-1; ESC (600 mV) is Back and
++    // MATCH (1800 mV) is Link, never Back.
++    namespace g401 = bsp::ascent_panel::gnd401;
++    check(g401::decode(31 << 4) == K::Rec, "Gnd401 400mV REC");
++    check(g401::decode(47 << 4) == K::Back, "Gnd401 606mV BACK");
++    check(g401::decode(62 << 4) == K::Up, "Gnd401 799mV UP");
++    check(g401::decode(78 << 4) == K::Left, "Gnd401 1005mV LEFT");
++    check(g401::decode(93 << 4) == K::Right, "Gnd401 1199mV RIGHT");
++    check(g401::decode(109 << 4) == K::Ok, "Gnd401 1405mV OK");
++    check(g401::decode(124 << 4) == K::Down, "Gnd401 1598mV DOWN");
++    check(g401::decode(140 << 4) == K::Link, "Gnd401 1805mV LINK");
++    check(g401::decode(0) == K::None, "Gnd401 idle");
++    for (unsigned word = 0; word < 65536; ++word)
++        check(g401::decode(uint16_t(word)) != K::OkBack, "no Gnd401 reading is the tap/hold key");
+     puts("panel debounce, recovery, repeats, LINK, OkBack and per-board key map tests passed");
+ }
