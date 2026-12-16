@@ -12,6 +12,9 @@ import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.net.ConnectivityManager;
@@ -43,11 +46,14 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 r80/r81 USB live stream viewer for Android, v2.
+ * CX10 USB live stream viewer for Android, v3 (with audio).
  *
- * The goggles expose a CDC-NCM USB network (192.168.3.1) serving raw
- * Annex-B H.265 at http://192.168.3.1:8080/stream.h265 (single
- * viewer, no HUD, no audio). Two paths to that stream:
+ * The goggles expose a CDC-NCM USB network (192.168.3.1) serving
+ * MPEG-TS (H.265 + AAC-LC 8 kHz mono microphone audio) at
+ * http://192.168.3.1:8080/stream.ts since r83 (single viewer, no
+ * HUD). On older firmware without /stream.ts the app falls back
+ * to the raw Annex-B H.265 /stream.h265 (video only) and says so
+ * in the status line. Two paths to that stream:
  *
  * 1. System Ethernet: if Android created a usable Ethernet network
  *    on 192.168.3.x, bind a socket to it (low CPU, kernel stack).
@@ -62,16 +68,24 @@ import java.util.Locale;
  *    static 192.168.3.210 (outside the goggles' DHCP pool
  *    .200-.209, so no lease can collide).
  *
- * Decode is shared: Annex-B access units into MediaCodec in
- * low-latency mode with arrival timestamps, output drained to the
- * newest frame only, and after any dropped access unit the decoder
- * waits for the next keyframe instead of feeding dependent frames.
+ * Decode is shared: TS is demuxed (TSDemuxer), video Annex-B
+ * access units go into MediaCodec in low-latency mode with
+ * arrival timestamps, output drained to the newest frame only,
+ * and after any dropped access unit the decoder waits for the
+ * next keyframe instead of feeding dependent frames. Audio ADTS
+ * frames (AdtsParser) go into an AAC MediaCodec + low-latency
+ * AudioTrack; a full audio buffer is flushed rather than letting
+ * sound lag accumulate (environment audio, latency over sync).
  */
 public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private static final String HOST = "192.168.3.1";
     private static final int PORT = 8080;
-    private static final String PATH = "/stream.h265";
+    private static final String PATH_TS = "/stream.ts";
+    private static final String PATH_H265 = "/stream.h265";
+    // Prefer TS (audio, r83+); a 404 flips this to the video-only
+    // fallback until the user presses reconnect.
+    private volatile boolean useTs = true;
 
     // CX10 gadget identity (proven by enumeration diagnostic).
     private static final int CX10_VID = 0x1d6b;
@@ -103,6 +117,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile long statDropped;
     private volatile String statSize = "-";
     private volatile String statNet = "-";
+    private volatile long statAudioFrames;
+    private volatile long statAudioDropped;
+    private volatile String statAudio = "-";
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
         @Override
@@ -165,6 +182,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             @Override public void onClick(View v) {
                 wantConnect = true;
                 permissionDenied = false;
+                useTs = true; // retry the audio path first
                 restartWorker();
             }
         });
@@ -185,7 +203,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             registerReceiver(usbReceiver, filter);
         }
 
-        setStatus("等待畫面 Surface…\n眼鏡：天空端連線有畫面、SYSTEM > USB 直播 ON\n"
+        setStatus("等待畫面 Surface…\n眼鏡 r83+ 有聲音（Lite 無麥克風沒聲正常）、天空端連線有畫面、SYSTEM > USB 直播 ON\n"
                 + "USB-C 資料線直連，USB 權限對話框請點允許");
     }
 
@@ -303,8 +321,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return null;
     }
 
-    private static byte[] httpRequest() throws IOException {
-        return ("GET " + PATH + " HTTP/1.1\r\nHost: " + HOST
+    private String streamPath() {
+        return useTs ? PATH_TS : PATH_H265;
+    }
+
+    private byte[] httpRequest() throws IOException {
+        return ("GET " + streamPath() + " HTTP/1.1\r\nHost: " + HOST
                 + "\r\nConnection: close\r\n\r\n").getBytes("US-ASCII");
     }
 
@@ -322,7 +344,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             out.write(httpRequest());
             out.flush();
             InputStream in = socket.getInputStream();
-            StreamDecoder decoder = new StreamDecoder("系統乙太網路");
+            StreamDecoder decoder = new StreamDecoder("系統乙太網路", useTs);
             byte[] chunk = new byte[64 * 1024];
             try {
                 while (running) {
@@ -331,6 +353,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         n = in.read(chunk);
                     } catch (java.net.SocketTimeoutException e) {
                         drainOutput();
+                        drainAudioOutput();
                         decoder.maybeUpdateStatus();
                         continue;
                     }
@@ -338,6 +361,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (n == 0) continue;
                     decoder.feed(chunk, 0, n);
                     drainOutput();
+                    drainAudioOutput();
                 }
             } finally {
                 decoder.close();
@@ -482,7 +506,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             statNet = "USB NCM 直連 192.168.3.210" + ntbInfo;
             setStatus("NCM 介面已啟用，ARP/TCP 連線眼鏡中…\n" + statNet);
 
-            decoder = new StreamDecoder("USB NCM");
+            decoder = new StreamDecoder("USB NCM", useTs);
             final StreamDecoder dec = decoder;
             final UsbDeviceConnection usbConn = conn;
             final UsbEndpoint outEp = epOut;
@@ -527,6 +551,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         }
                     }
                     drainOutput();
+                    drainAudioOutput();
                 } else if (n < 0) {
                     // Timeout (normal, drives timers) or disconnect.
                     if (findCx10(manager) == null) {
@@ -611,21 +636,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // ---- Shared HTTP + Annex-B decode ---------------------------------------
 
     /**
-     * Incremental HTTP response + Annex-B decoder shared by the
+     * Incremental HTTP response + stream decoder shared by the
      * socket and USB-NCM paths. Header bytes accumulate until
-     * CRLFCRLF; the rest feeds the Annex-B parser.
+     * CRLFCRLF; the rest feeds the TS demuxer (r83+, video Annex-B
+     * + audio ADTS) or, in fallback mode, the Annex-B parser
+     * directly (video only).
      */
     private class StreamDecoder {
         private final String pathLabel;
+        private final boolean tsMode;
         private final ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
         private boolean headerDone;
         private final AnnexBParser parser;
+        private final TSDemuxer demuxer;
+        private final AdtsParser adtsParser;
         private final long startMs = System.currentTimeMillis();
         private long lastUiMs;
 
-        StreamDecoder(String pathLabel) {
+        StreamDecoder(String pathLabel, boolean tsMode) {
             this.pathLabel = pathLabel;
+            this.tsMode = tsMode;
             statBytes = 0; statAus = 0; statRendered = 0; statDropped = 0;
+            statAudioFrames = 0; statAudioDropped = 0;
+            statAudio = tsMode ? "等音訊幀" : "無聲（眼鏡需 r83+，按重新連線重試）";
             waitingKeyframe = true;
             parser = new AnnexBParser(new AnnexBParser.Listener() {
                 @Override
@@ -656,6 +689,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     }
                 }
             });
+            adtsParser = new AdtsParser(new AdtsParser.Listener() {
+                @Override
+                public void onAudioFrame(byte[] data, int sampleRate,
+                                         int channels, byte[] csd0) {
+                    feedAudio(data, sampleRate, channels, csd0);
+                }
+            });
+            demuxer = new TSDemuxer(new TSDemuxer.Listener() {
+                @Override
+                public void onVideoData(byte[] data, int off, int len) {
+                    parser.feed(data, off, len);
+                }
+                @Override
+                public void onAudioData(byte[] data, int off, int len) {
+                    adtsParser.feed(data, off, len);
+                }
+            });
+        }
+
+        private void feedPayload(byte[] data, int off, int len) {
+            if (tsMode) {
+                demuxer.feed(data, off, len);
+            } else {
+                parser.feed(data, off, len);
+            }
         }
 
         boolean isStreaming() {
@@ -676,11 +734,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
                 if (i < end) {
                     statBytes += end - i;
-                    parser.feed(data, i, end - i);
+                    feedPayload(data, i, end - i);
                 }
             } else {
                 statBytes += len;
-                parser.feed(data, off, len);
+                feedPayload(data, off, len);
             }
             maybeUpdateStatus();
         }
@@ -703,6 +761,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (status == 503) {
                 throw new IOException("HTTP 503：單一 viewer 被佔，先關 PC 播放器/VLC 分頁");
             }
+            if (status == 404 && tsMode) {
+                // Pre-r83 firmware has no /stream.ts: fall back to
+                // video-only instead of failing the whole viewer.
+                useTs = false;
+                throw new IOException("眼鏡無 /stream.ts（聲音需 r83+），"
+                        + "自動改連 /stream.h265 無聲畫面");
+            }
             if (status != 200) {
                 throw new IOException("HTTP 回應異常：" + first);
             }
@@ -722,14 +787,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             lastUiMs = now;
             double secs = Math.max(0.5, (now - startMs) / 1000.0);
             setStatus(String.format(Locale.US,
-                    "直播中 %s  %s\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d",
+                    "直播中 %s  %s\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d"
+                            + "\n聲音 %s  音訊幀 %d  音訊丟棄 %d",
                     statSize, statNet,
                     statBytes * 8.0 / secs / 1e6,
-                    statAus / secs, statRendered / secs, statDropped));
+                    statAus / secs, statRendered / secs, statDropped,
+                    statAudio, statAudioFrames, statAudioDropped));
         }
 
         void close() {
             releaseCodec();
+            releaseAudioCodec();
             csd = null;
         }
     }
@@ -839,6 +907,180 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         } catch (Exception ignored) {
             // Codec may be restarting; next AU recreates state.
+        }
+    }
+
+    // ---- Audio codec (AAC -> PCM -> AudioTrack) ---------------------------
+
+    private MediaCodec audioCodec;
+    private boolean audioCodecStarted;
+    private AudioTrack audioTrack;
+    private int audioSampleRate;
+    private int audioChannels;
+    private byte[] audioCsd;
+    private long audioFrameIndex;
+
+    private void restartAudioCodec(int sampleRate, int channels, byte[] csd0) {
+        releaseAudioCodec();
+        try {
+            audioCodec = MediaCodec.createDecoderByType(
+                    MediaFormat.MIMETYPE_AUDIO_AAC);
+            MediaFormat format = MediaFormat.createAudioFormat(
+                    MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels);
+            format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0));
+            format.setInteger(MediaFormat.KEY_AAC_PROFILE, 2); // AAC-LC
+            if (Build.VERSION.SDK_INT >= 30) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+            }
+            audioCodec.configure(format, null, null, 0);
+            audioCodec.start();
+            audioCodecStarted = true;
+            audioSampleRate = sampleRate;
+            audioChannels = channels;
+            audioCsd = csd0.clone();
+            audioFrameIndex = 0;
+            startAudioTrack(sampleRate, channels);
+            statAudio = sampleRate + "Hz " + channels + "ch";
+        } catch (Exception e) {
+            statAudio = "AAC 解碼器啟動失敗：" + describe(e);
+            releaseAudioCodec();
+        }
+    }
+
+    private void startAudioTrack(int sampleRate, int channels) {
+        if (audioTrack != null) {
+            try { audioTrack.stop(); } catch (Exception ignored) { }
+            audioTrack.release();
+            audioTrack = null;
+        }
+        int channelMask = channels == 2
+                ? AudioFormat.CHANNEL_OUT_STEREO
+                : AudioFormat.CHANNEL_OUT_MONO;
+        int minBuffer = AudioTrack.getMinBufferSize(sampleRate, channelMask,
+                AudioFormat.ENCODING_PCM_16BIT);
+        // ~250 ms ceiling: enough to absorb AAC frame bursts
+        // (128 ms/frame at 8 kHz) without building audible lag.
+        int bufferSize = Math.max(minBuffer,
+                sampleRate * channels * 2 / 4);
+        audioTrack = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(channelMask)
+                        .build())
+                .setBufferSizeInBytes(bufferSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build();
+        audioTrack.play();
+    }
+
+    private void releaseAudioCodec() {
+        if (audioCodec != null) {
+            try { if (audioCodecStarted) audioCodec.stop(); }
+            catch (Exception ignored) { }
+            try { audioCodec.release(); } catch (Exception ignored) { }
+            audioCodec = null;
+            audioCodecStarted = false;
+        }
+        if (audioTrack != null) {
+            try { audioTrack.stop(); } catch (Exception ignored) { }
+            try { audioTrack.release(); } catch (Exception ignored) { }
+            audioTrack = null;
+        }
+        audioSampleRate = 0;
+        audioChannels = 0;
+        audioCsd = null;
+    }
+
+    private void feedAudio(byte[] data, int sampleRate, int channels,
+                           byte[] csd0) {
+        if (audioCodec == null || !audioCodecStarted
+                || sampleRate != audioSampleRate
+                || channels != audioChannels
+                || !java.util.Arrays.equals(audioCsd, csd0)) {
+            restartAudioCodec(sampleRate, channels, csd0);
+            if (audioCodec == null || !audioCodecStarted) {
+                statAudioDropped++;
+                return;
+            }
+        }
+        try {
+            int idx = audioCodec.dequeueInputBuffer(0);
+            if (idx < 0) {
+                // Decoder busy: drop this 128 ms frame rather than
+                // queueing latency into the sound.
+                statAudioDropped++;
+                return;
+            }
+            ByteBuffer buf = audioCodec.getInputBuffer(idx);
+            if (buf == null || data.length > buf.capacity()) {
+                audioCodec.queueInputBuffer(idx, 0, 0, 0, 0);
+                statAudioDropped++;
+                return;
+            }
+            buf.clear();
+            buf.put(data);
+            long ptsUs = audioFrameIndex * 1024L * 1000000L / sampleRate;
+            audioFrameIndex++;
+            audioCodec.queueInputBuffer(idx, 0, data.length, ptsUs, 0);
+            statAudioFrames++;
+        } catch (Exception e) {
+            statAudioDropped++;
+        }
+        drainAudioOutput();
+    }
+
+    private void drainAudioOutput() {
+        if (audioCodec == null || !audioCodecStarted) return;
+        try {
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            while (true) {
+                int idx = audioCodec.dequeueOutputBuffer(info, 0);
+                if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat f = audioCodec.getOutputFormat();
+                    int rate = f.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                            ? f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            : audioSampleRate;
+                    int ch = f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
+                            ? f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            : audioChannels;
+                    if (rate > 0 && (audioTrack == null
+                            || rate != audioSampleRate
+                            || ch != audioChannels)) {
+                        // Decoder reports its real output format;
+                        // rebuild the track to match, keep decoding.
+                        int keepRate = audioSampleRate;
+                        int keepCh = audioChannels;
+                        startAudioTrack(rate, ch);
+                        audioSampleRate = keepRate;
+                        audioChannels = keepCh;
+                    }
+                    continue;
+                }
+                if (idx < 0) break;
+                ByteBuffer buf = audioCodec.getOutputBuffer(idx);
+                if (buf != null && info.size > 0 && audioTrack != null) {
+                    buf.position(info.offset);
+                    buf.limit(info.offset + info.size);
+                    int written = audioTrack.write(buf, info.size,
+                            AudioTrack.WRITE_NON_BLOCKING);
+                    if (written < info.size) {
+                        // Track buffer full = sound is lagging the
+                        // picture; flush and resync to live instead
+                        // of playing stale audio.
+                        audioTrack.flush();
+                        statAudioDropped++;
+                    }
+                }
+                audioCodec.releaseOutputBuffer(idx, false);
+            }
+        } catch (Exception ignored) {
+            // Codec may be restarting; next frame recreates state.
         }
     }
 

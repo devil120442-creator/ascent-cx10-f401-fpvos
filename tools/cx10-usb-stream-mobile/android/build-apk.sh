@@ -24,6 +24,10 @@ mkdir -p "$WORK/test"
   src/com/cx10/usbstream/Ncm.java src/com/cx10/usbstream/TcpClient.java \
   test/NcmTcpTest.java
 "$JAVA_HOME/bin/java" -cp "$WORK/test" NcmTcpTest
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
+  src/com/cx10/usbstream/TSDemuxer.java src/com/cx10/usbstream/AdtsParser.java \
+  test/TsAudioTest.java
+"$JAVA_HOME/bin/java" -cp "$WORK/test" TsAudioTest
 
 mkdir -p "$WORK/classes" "$WORK/dex"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \

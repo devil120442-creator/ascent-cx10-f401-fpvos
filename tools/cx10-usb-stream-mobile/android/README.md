@@ -1,31 +1,49 @@
 # CX10 USB 直播 Android 版 / Android viewer
 
-r80/r81 眼鏡 USB 直播的 Android 觀看 app v2：USB-C 資料線直連，
-眼鏡以 CDC-NCM（192.168.3.1）送裸 Annex-B H.265，MediaCodec
-低延遲硬解呈現。兩條路徑：系統乙太網路有 192.168.3.x 位址時
-綁 Ethernet transport 走 socket；否則 app 用 USB host API
+眼鏡 USB 直播的 Android 觀看 app v3（加聲音）：USB-C 資料線
+直連，眼鏡 r83+ 以 CDC-NCM（192.168.3.1）送 MPEG-TS
+（H.265 + AAC-LC 8 kHz mono 麥克風聲音，`/stream.ts`），
+MediaCodec 低延遲硬解影音、AudioTrack 低延遲播放。舊韌體
+無 `/stream.ts`（HTTP 404）自動退回裸 Annex-B H.265
+`/stream.h265` 無聲畫面，狀態列明示，按重新連線重試聲音
+路徑。兩條路徑：系統乙太網路有 192.168.3.x 位址時綁
+Ethernet transport 走 socket；否則 app 用 USB host API
 claim NCM 介面自己講 NTB16 + ARP/IPv4/TCP（Pad 5 等 kernel
-不建可用網路介面的機型，診斷實證 ENUM_OK_NCM_NO_NET_IFACE）。
-無 HUD、無聲音、單一 viewer（與 PC 版相同限制）。
+不建可用網路介面的機型，診斷實證 ENUM_OK_NCM_NO_NET_IFACE；
+Pad 5 v2 已實機確認可播、延遲正常）。無 HUD、單一 viewer。
+Lite+ 有麥克風才有聲音，Lite 無麥克風沒聲屬正常。
 
-Android viewer v2 for the CX10 r80/r81 USB live stream: raw
-Annex-B H.265 over the goggles' CDC-NCM, MediaCodec low-latency
-decode. Socket bound to the Ethernet transport when Android
-provides a 192.168.3.x Ethernet network; otherwise the app claims
-the NCM interfaces over the USB host API and speaks NTB16 +
-ARP/IPv4/TCP itself (Pad 5-class kernels that enumerate CDC-NCM
-but create no usable interface). No HUD, no audio, single viewer.
+Android viewer v3 (with audio) for the CX10 USB live stream:
+MPEG-TS (H.265 + AAC-LC 8 kHz mono microphone audio,
+`/stream.ts`, goggles r83+) over CDC-NCM, MediaCodec low-latency
+video decode plus AAC decode to a low-latency AudioTrack. Older
+firmware without `/stream.ts` (HTTP 404) falls back automatically
+to raw Annex-B H.265 `/stream.h265` video-only, stated in the
+status line; reconnect retries the audio path. Socket bound to
+the Ethernet transport when Android provides a 192.168.3.x
+Ethernet network; otherwise the app claims the NCM interfaces
+over the USB host API and speaks NTB16 + ARP/IPv4/TCP itself
+(Pad 5-class kernels; v2 hardware-confirmed playing on Pad 5).
+No HUD, single viewer. Sound needs a Lite+ microphone; the Lite
+has none.
 
 ## 安裝與測試（候選，未實機確認）
 
-1. 把 `cx10-usb-stream-android-v2.apk` 傳到手機/平板
-   （Xiaomi Pad 5），允許安裝未知來源 app 後安裝（覆蓋舊版）。
-2. 眼鏡 r81/r80：天空端連線有畫面，SYSTEM > USB 直播切 ON
-   （預設 OFF，不開沒有串流）。
+1. 把 `cx10-usb-stream-android-v3.apk` 傳到手機/平板
+   （Xiaomi Pad 5），允許安裝未知來源 app 後安裝（覆蓋舊版，
+   versionCode 3）。
+2. 眼鏡 r84/r83（聲音需 r83+）：天空端連線有畫面（Lite+ 有
+   麥克風），SYSTEM > USB 直播切 ON（預設 OFF）。
 3. 關掉 PC/iPhone 端播放器（單一 viewer，佔住會回 503）。
-4. USB-C 資料線眼鏡直連，開啟 app，USB 權限對話框點允許。
+4. USB-C 資料線眼鏡直連，開啟 app，USB 權限對話框點允許，
+   平板音量開大、對天空端說話/敲擊。
 5. 看狀態列判讀並回報：
-   - 「直播中」+ 解析度/Mbps/fps：成功，揮手對照延遲約幾秒。
+   - 「直播中」+ 解析度/Mbps/fps +「聲音 8000Hz 1ch 音訊幀
+     增加」：影音成功，揮手/說話對照延遲與同步。
+   - 「無聲（眼鏡需 r83+）」：眼鏡韌體太舊，刷 r83+ 後按
+     重新連線。
+   - 有畫面但音訊幀不增加：天空端未連線、Lite 無麥克風，
+     或截圖狀態列回報。
    - 「找不到 CX10」：線材/角色/眼鏡未開機，狀態列會列目前
      USB 裝置 VID:PID。
    - 「NCM 連線中 ARP/SYN」卡住：截圖狀態列（含 NTB in/out）。
@@ -44,6 +62,16 @@ but create no usable interface). No HUD, no audio, single viewer.
   `KEY_LOW_LATENCY`（Android 11+）、解碼忙就丟 AU 不排隊、
   輸出只呈現最新幀；丟 AU 後等下一個 keyframe 才再餵，
   不餵相依幀破圖。
+- `TSDemuxer` + `AdtsParser`：MPEG-TS 解封裝（video PID
+  0x100 / audio PID 0x101，鏡像 iOS 版）與 ADTS AAC 解析
+  （去頭、csd-0 由 header 推導、格式變更重啟解碼器），
+  host 測試 `TsAudioTest` 涵蓋跨 chunk、adaptation stuffing、
+  垃圾 resync、CRC header、半幀等待；另以 ffmpeg 產生的真實
+  HEVC+AAC 8 kHz TS 驗證 60 AU / 17 音訊幀還原。
+- 聲音低延遲：AAC MediaCodec + `PERFORMANCE_MODE_LOW_LATENCY`
+  AudioTrack（約 250 ms 緩衝上限），解碼忙丟 128 ms 幀、
+  AudioTrack 緩衝滿就 flush 重同步，不讓聲音延遲累積
+  （環境音，低延遲優先於影音同步精度）。
 - `Ncm` + `TcpClient`：NTB16 framing 與最小 ARP/IPv4/TCP
   client，純 Java、host 測試（`NcmTcpTest`）涵蓋 NTB
   往返/padding/多 datagram/畸形拒絕與 TCP 重傳/gap/RST/FIN。
@@ -55,6 +83,7 @@ but create no usable interface). No HUD, no audio, single viewer.
 ## 未驗證
 
 - Pad 5 已實證枚舉正常但 kernel 不建網路介面
-  （ENUM_OK_NCM_NO_NET_IFACE）；v2 app 講 NCM 的權限/claim、
-  bulk 吞吐、實機延遲與丟幀、重插恢復、長時間穩定性未驗證。
+  （ENUM_OK_NCM_NO_NET_IFACE），v2 app 講 NCM 已實機確認可播、
+  延遲正常（使用者 2026-12-16 回報）；v3 聲音、影音同步、
+  重插恢復、長時間穩定性未實機驗證。
 - 其他 Android 機型（廠商 kernel 差異大）。
