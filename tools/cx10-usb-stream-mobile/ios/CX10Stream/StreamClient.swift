@@ -27,6 +27,7 @@ struct StreamStats {
     var interfacesDescription: String = "-"
     var parameterSetsDescription: String = "-"
     var resyncCount: Int = 0
+    var audioFrames: Int = 0
 }
 
 protocol StreamClientDelegate: AnyObject {
@@ -42,8 +43,8 @@ protocol StreamClientDelegate: AnyObject {
 ///   CDC-NCM 乙太網路介面。不用 URLSession：URLSession 無法指定
 ///   介面，192.168.3.1 可能被路由到 Wi-Fi（家裡區網同網段時
 ///   更會連到別的裝置），而且 ATS / 快取等行為都不適合裸串流。
-/// - HTTP 用手寫 GET /stream.h265，解析完 header 後直接讀裸
-///   Annex-B H.265。另支援 Transfer-Encoding: chunked 的解碼
+/// - HTTP 用手寫 GET /stream.ts（r83 MPEG-TS，H.265 + AAC
+///   聲音），解析完 header 後 TS 解封裝再餵 Annex-B parser。另支援 Transfer-Encoding: chunked 的解碼
 ///   （以防眼鏡端 server 之後改用 chunked；目前預期是裸流）。
 /// - 2026-12-16 實機：iPhone 設定看得到「乙太網路」，app 卻報
 ///   找不到。原因：眼鏡 DHCP 只給 192.168.3.x、沒有 gateway/DNS，
@@ -70,10 +71,12 @@ final class StreamClient {
 
     private let host = "192.168.3.1"
     private let port: UInt16 = 8080
-    private let path = "/stream.h265"
+    private let path = "/stream.ts"
 
     private let queue = DispatchQueue(label: "cx10.usbstream.network")
     private let parser = AnnexBParser()
+    private let demuxer = TSDemuxer()
+    private let audioRenderer = AACAudioRenderer()
     private let renderer: HEVCDisplayRenderer
 
     private var connection: NWConnection?
@@ -121,6 +124,12 @@ final class StreamClient {
         parser.onAccessUnit = { [weak self] au in
             guard let self = self else { return }
             self.handleAccessUnit(au)
+        }
+        demuxer.onVideoData = { [weak self] data in
+            self?.parser.feed(data)
+        }
+        demuxer.onAudioData = { [weak self] data in
+            self?.audioRenderer.feed(data)
         }
     }
 
@@ -423,6 +432,7 @@ final class StreamClient {
         }
         isStreaming = false
         httpHeaderParsed = false
+        audioRenderer.stop()
         connectionReady = false
         waitingSince = 0
     }
@@ -495,7 +505,7 @@ final class StreamClient {
             "Host: \(host):\(port)\r\n" +
             "Accept: */*\r\n" +
             "Connection: close\r\n" +
-            "User-Agent: CX10Stream/1.0.2 (iOS)\r\n" +
+            "User-Agent: CX10Stream/1.0.3 (iOS)\r\n" +
             "\r\n"
         let data = Data(request.utf8)
         conn.send(content: data,
@@ -626,8 +636,10 @@ final class StreamClient {
             return
         }
 
-        // HTTP 200：之後是裸 Annex-B H.265（或 chunked 包裝）。
+        // HTTP 200：之後是 MPEG-TS（或 chunked 包裝）。
         consecutive503 = 0
+        demuxer.reset()
+        audioRenderer.reset()
         httpHeaderParsed = true
         httpOKAt = CACurrentMediaTime()
         attempt = 0
@@ -673,7 +685,7 @@ final class StreamClient {
         if let decoder = chunkedDecoder {
             let pieces = decoder.feed(data)
             for piece in pieces {
-                parser.feed(piece)
+                demuxer.feed(piece)
             }
             if decoder.isComplete {
                 emitStatus(headlineZh: "眼鏡已結束串流",
@@ -689,7 +701,7 @@ final class StreamClient {
                 scheduleReconnectLocked(delay: nextBackoffDelay(), nextStrategy: (strategyIndex + 1) % 3)
             }
         } else {
-            parser.feed(data)
+            demuxer.feed(data)
         }
     }
 
@@ -823,6 +835,7 @@ final class StreamClient {
         stats.parameterSetsDescription =
             "VPS \(parser.seenVPS ? "Y" : "-") SPS \(parser.seenSPS ? "Y" : "-") PPS \(parser.seenPPS ? "Y" : "-") AUD \(parser.seenAUD ? "Y" : "-")"
         stats.resyncCount = parser.resyncCount
+        stats.audioFrames = audioRenderer.framesEnqueued
         delegate?.streamClient(self, didUpdateStats: stats)
     }
 

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const streamURL = "http://192.168.3.1:8080/stream.h265"
+const streamURL = "http://192.168.3.1:8080/stream.ts"
 const rootURL = "http://192.168.3.1:8080/"
 
 var logLines []string
@@ -65,121 +65,30 @@ func findPlayer(want string) (string, string) {
 	return "", ""
 }
 
-// Raw Annex-B H.265 carries no timestamps, so the player invents a frame
-// rate (ffplay/VLC default ~25 fps). At 864p120 that makes every frame
-// "early": nothing is ever dropped as late and the queue grows without
-// bound -- the ~20 s latency seen on hardware. Telling the player a rate
-// at or above the real one flips that: frames arrive late, framedrop /
-// drop-late-frames discards them, and latency stays bounded. Overstating
-// fps is safe (some drops); understating it is what accumulates delay,
-// so the default is the fastest CX10 mode, 144.
-func playerArgs(kind string, fps int) []string {
+// r83: /stream.ts is MPEG-TS with PTS on both tracks (H.265 + AAC
+// audio), so no fps guessing or measure pass is needed -- the raw
+// /stream.h265 timing problem (player inventing ~25 fps, unbounded
+// queue) does not exist here. Keep only low-latency/no-cache flags.
+// ffplay -hwaccel needs a value (v3 omitted it and could fail to
+// start; Dot flagged this), "auto" is the portable choice.
+func playerArgs(kind string) []string {
 	if kind == "ffplay" {
-		// -sync ext: present on arrival, no invented clock to chase.
-		// -hwaccel: 120 fps software decode is itself a latency source.
-		return []string{"-f", "hevc", "-framerate", fmt.Sprint(fps),
-			"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
-			"-framedrop", "-sync", "ext", "-hwaccel",
-			"-probesize", "32768", "-analyzeduration", "0", "-max_delay", "0",
+		return []string{"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
+			"-framedrop", "-hwaccel", "auto",
+			"-probesize", "262144", "-analyzeduration", "1000000", "-max_delay", "0",
 			"-window_title", "CX10 USB Live", streamURL}
 	}
 	if kind == "mpv" {
-		return []string{"--profile=low-latency", "--untimed", "--no-cache",
-			"--demuxer-lavf-format=hevc",
-			fmt.Sprintf("--demuxer-lavf-o=framerate=%d", fps),
+		return []string{"--profile=low-latency", "--no-cache",
 			"--hwdec=auto-safe", "--title=CX10 USB Live", streamURL}
 	}
 	// VLC: zero caching, no clock sync/jitter smoothing, hardware decode,
 	// few decoder threads (frame threading adds whole frames of delay).
-	return []string{fmt.Sprintf("--hevc-fps=%d", fps),
-		"--network-caching=0", "--live-caching=0", "--file-caching=0",
+	return []string{"--network-caching=0", "--live-caching=0", "--file-caching=0",
 		"--clock-jitter=0", "--clock-synchro=0",
 		"--drop-late-frames", "--skip-frames",
 		"--avcodec-hw=any", "--avcodec-threads=2",
 		"--no-video-title-show", streamURL}
-}
-
-// measureFPS briefly opens the stream and counts pictures (HEVC slice
-// NALs with first_slice_segment_in_pic_flag) over ~1.5 s, so the player
-// gets the real mode rate instead of an overstated guess. Overstating
-// (144 for a 120 stream) bounds latency but makes the player clock run
-// fast and drop frames in bursts; the exact rate + zero caching is
-// smoother and no later. Returns 0 if it cannot measure (viewer busy,
-// no keyframe yet); caller falls back to 144.
-// countPictures counts HEVC pictures in an Annex-B chunk: slice NALs
-// (types 0-9, 16-21) whose first_slice_segment_in_pic_flag is set.
-func countPictures(data []byte) int {
-	pics := 0
-	for i := 0; i+4 < len(data); i++ {
-		if data[i] != 0 || data[i+1] != 0 || data[i+2] != 1 {
-			continue
-		}
-		nal := data[i+3:]
-		if len(nal) < 3 {
-			break
-		}
-		typ := (nal[0] >> 1) & 0x3f
-		if (typ <= 9 || (typ >= 16 && typ <= 21)) && nal[2]&0x80 != 0 {
-			pics++
-		}
-		i += 2
-	}
-	return pics
-}
-
-func measureFPS() int {
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Get(streamURL)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-			logf("fps measure: HTTP %d, falling back", resp.StatusCode)
-		} else {
-			logf("fps measure: %v, falling back", err)
-		}
-		return 0
-	}
-	defer resp.Body.Close()
-	buf := make([]byte, 65536)
-	var tail []byte
-	pics := 0
-	var start time.Time
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			data := append(tail, buf[:n]...)
-			found := countPictures(data)
-			if found > 0 && start.IsZero() {
-				start = time.Now()
-			}
-			pics += found
-			if len(data) > 4 {
-				tail = append([]byte{}, data[len(data)-4:]...)
-			} else {
-				tail = data
-			}
-			if !start.IsZero() && time.Since(start) >= 1500*time.Millisecond {
-				break
-			}
-		}
-		if rerr != nil {
-			break
-		}
-	}
-	if pics < 10 || start.IsZero() {
-		logf("fps measure: only %d pictures, falling back", pics)
-		return 0
-	}
-	elapsed := time.Since(start).Seconds()
-	measured := float64(pics-1) / elapsed
-	logf("fps measure: %d pictures in %.2f s = %.1f fps", pics, elapsed, measured)
-	for _, mode := range []int{60, 100, 120, 144} {
-		if measured > float64(mode)*0.88 && measured < float64(mode)*1.12 {
-			return mode
-		}
-	}
-	return int(measured + 0.5)
 }
 
 func checkServer() bool {
@@ -223,7 +132,6 @@ func main() {
 	dry := flag.Bool("dry-run", false, "check only, do not launch player")
 	player := flag.String("player", "auto", "auto|ffplay|vlc")
 	wait := flag.Int("wait", 30, "seconds to wait for goggles")
-	fps := flag.Int("fps", 0, "0=auto-measure actual fps; or force fps (60/100/120/144)")
 	flag.Parse()
 
 	logf("==================================================")
@@ -273,18 +181,8 @@ func main() {
 		return
 	}
 
-	if *fps == 0 {
-		*fps = measureFPS()
-		// Let the goggles see the measure viewer leave before the
-		// player connects (single viewer).
-		time.Sleep(400 * time.Millisecond)
-	}
-	if *fps < 1 || *fps > 240 {
-		logf("fps %d out of range, using 144", *fps)
-		*fps = 144
-	}
-	logf("player fps: %d (raw H.265 has no timestamps)", *fps)
-	args := playerArgs(kind, *fps)
+	logf("MPEG-TS with PTS + AAC audio (needs r83; older firmware has no /stream.ts)")
+	args := playerArgs(kind)
 	logf("%s: %s %s", msgLaunching, path, strings.Join(args, " "))
 	cmd := exec.Command(path, args...)
 	if err := cmd.Start(); err != nil {

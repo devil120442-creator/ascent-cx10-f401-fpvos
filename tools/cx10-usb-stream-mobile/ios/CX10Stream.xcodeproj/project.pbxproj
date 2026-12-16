@@ -11,6 +11,8 @@
 		0000000000000000C1000018 /* ViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C1000011 /* ViewController.swift */; };
 		0000000000000000C1000019 /* StreamClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C1000012 /* StreamClient.swift */; };
 		0000000000000000C100001A /* AnnexBParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C1000013 /* AnnexBParser.swift */; };
+		0000000000000000C100001B /* TSDemuxer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C1000014 /* TSDemuxer.swift */; };
+		0000000000000000C100001C /* AACAudioRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C1000015 /* AACAudioRenderer.swift */; };
 		0000000000000000C100001B /* HEVCDisplayRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C1000014 /* HEVCDisplayRenderer.swift */; };
 		0000000000000000C100001C /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C1000016 /* LaunchScreen.storyboard */; };
 /* End PBXBuildFile section */
@@ -21,6 +23,8 @@
 		0000000000000000C1000011 /* ViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewController.swift; sourceTree = "<group>"; };
 		0000000000000000C1000012 /* StreamClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamClient.swift; sourceTree = "<group>"; };
 		0000000000000000C1000013 /* AnnexBParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnexBParser.swift; sourceTree = "<group>"; };
+		0000000000000000C1000014 /* TSDemuxer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TSDemuxer.swift; sourceTree = "<group>"; };
+		0000000000000000C1000015 /* AACAudioRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AACAudioRenderer.swift; sourceTree = "<group>"; };
 		0000000000000000C1000014 /* HEVCDisplayRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HEVCDisplayRenderer.swift; sourceTree = "<group>"; };
 		0000000000000000C1000015 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		0000000000000000C1000016 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -52,6 +56,8 @@
 				0000000000000000C1000011 /* ViewController.swift */,
 				0000000000000000C1000012 /* StreamClient.swift */,
 				0000000000000000C1000013 /* AnnexBParser.swift */,
+				0000000000000000C1000014 /* TSDemuxer.swift */,
+				0000000000000000C1000015 /* AACAudioRenderer.swift */,
 				0000000000000000C1000014 /* HEVCDisplayRenderer.swift */,
 				0000000000000000C1000015 /* Info.plist */,
 				0000000000000000C1000016 /* LaunchScreen.storyboard */,
@@ -140,6 +146,8 @@
 				0000000000000000C1000018 /* ViewController.swift in Sources */,
 				0000000000000000C1000019 /* StreamClient.swift in Sources */,
 				0000000000000000C100001A /* AnnexBParser.swift in Sources */,
+				0000000000000000C100001B /* TSDemuxer.swift in Sources */,
+				0000000000000000C100001C /* AACAudioRenderer.swift in Sources */,
 				0000000000000000C100001B /* HEVCDisplayRenderer.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -195,7 +203,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -205,7 +213,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.cx10.usbstream;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -219,7 +227,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -229,7 +237,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				PRODUCT_BUNDLE_IDENTIFIER = com.cx10.usbstream;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;

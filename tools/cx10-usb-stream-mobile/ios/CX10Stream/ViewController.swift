@@ -222,7 +222,7 @@ final class ViewController: UIViewController, StreamClientDelegate {
             self.statsLabel.text =
                 "fps \(fpsText)   \(mbpsText) Mbps   解析度 \(resolution)   " +
                 "幀 \(stats.enqueuedFrames) 丟 \(stats.droppedFrames)\n" +
-                "NAL \(stats.nalCount) AU \(stats.accessUnitCount) IDR \(stats.idrCount)  " +
+                "NAL \(stats.nalCount) AU \(stats.accessUnitCount) IDR \(stats.idrCount) 音訊幀 \(stats.audioFrames)  " +
                 "\(stats.parameterSetsDescription)  介面 \(stats.interfacesDescription)"
         }
     }
