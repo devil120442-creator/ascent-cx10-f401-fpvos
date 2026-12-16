@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import QuartzCore
+import Darwin
 
 /// 畫面狀態列要顯示的狀態（中文主文 + 英文小字）。
 struct StreamStatus {
@@ -44,12 +45,17 @@ protocol StreamClientDelegate: AnyObject {
 /// - HTTP 用手寫 GET /stream.h265，解析完 header 後直接讀裸
 ///   Annex-B H.265。另支援 Transfer-Encoding: chunked 的解碼
 ///   （以防眼鏡端 server 之後改用 chunked；目前預期是裸流）。
-/// - 若 wiredEthernet 一直等不到、但系統有 .other 介面
-///   （CDC-NCM 在 iOS 上被歸類成 other 的可能性），6 秒後會
-///   改用 requiredInterface 指定該介面重試一次，並在畫面明示。
-///   注意 requiredInterfaceType 的預設值就是 .other（代表不指定），
-///   所以 fallback 必須用 requiredInterface 指定介面物件，
-///   不能只把 requiredInterfaceType 設成 .other。
+/// - 2026-12-16 實機：iPhone 設定看得到「乙太網路」，app 卻報
+///   找不到。原因：眼鏡 DHCP 只給 192.168.3.x、沒有 gateway/DNS，
+///   NWPathMonitor(requiredInterfaceType:.wiredEthernet) 的 path
+///   status 因此是 unsatisfied（無預設路由），舊版拿它判「有沒有
+///   乙太網路」必然誤報；requiredInterfaceType 的 NWConnection
+///   也會卡在 waiting 等 path satisfied。
+///   修法：存在與否改看 general monitor 的 availableInterfaces
+///   （wiredEthernet/.other）與 getifaddrs 的 192.168.3.x 位址，
+///   不看 path satisfied；連線策略輪替：指定介面物件 ->
+///   禁 Wi-Fi/行動網路 -> 不限制 -> wiredEthernet 型別，
+///   每種等 4 秒沒 ready 就換下一種。
 /// - 執行緒：所有內部狀態都在 networkQueue（serial）上，
 ///   delegate 回呼也從該 queue 發出，UI 端自行切回 main。
 final class StreamClient {
@@ -71,6 +77,9 @@ final class StreamClient {
     private var attempt: Int = 0
     private var triedFallbackInterface: Bool = false
     private var usingFallbackInterface: Bool = false
+    /// 連線策略輪替索引（見 connectLocked 的 strategy 參數）。
+    private var strategyIndex: Int = 0
+    private var connectionReady: Bool = false
 
     private var wiredMonitor: NWPathMonitor?
     private var generalMonitor: NWPathMonitor?
@@ -112,7 +121,7 @@ final class StreamClient {
             self.started = true
             self.startPathMonitorsLocked()
             self.startWatchdogLocked()
-            self.connectLocked(fallbackInterface: nil)
+            self.connectLocked(strategy: 0)
         }
     }
 
@@ -147,7 +156,7 @@ final class StreamClient {
             self.reconnectWorkItem = nil
             self.attempt = 0
             self.triedFallbackInterface = false
-            self.connectLocked(fallbackInterface: nil)
+            self.connectLocked(strategy: 0)
         }
     }
 
@@ -157,31 +166,19 @@ final class StreamClient {
         let wired = NWPathMonitor(requiredInterfaceType: .wiredEthernet)
         wired.pathUpdateHandler = { [weak self] path in
             guard let self = self else { return }
-            // pathUpdateHandler 在我們指定的 queue 上執行（network queue）。
+            // 注意：眼鏡 DHCP 無 gateway 時 path.status 會是
+            // unsatisfied，即使設定裡有乙太網路、介面有 IP。
+            // satisfied 只當「剛出現可用路徑」的加速訊號，
+            // 絕不能反過來判「找不到乙太網路」。
             let satisfied = (path.status == .satisfied)
             let wasSatisfied = self.wiredPathSatisfied
             self.wiredPathSatisfied = satisfied
             if satisfied && wasSatisfied == false {
-                // 乙太網路剛出現（false -> true；首次回報 nil -> true 不算，
-                // 避免 app 啟動時把剛建立的連線立刻拆掉重連，
-                // 撞上眼鏡單一 viewer 的釋放延遲）：
-                // 若還沒在串流，立即重連，不必等 waiting 狀態自己恢復。
                 if !self.isStreaming && self.httpHeaderParsed == false {
                     self.reconnectWorkItem?.cancel()
                     self.reconnectWorkItem = nil
                     self.attempt = 0
-                    self.triedFallbackInterface = false
-                    self.connectLocked(fallbackInterface: nil)
-                }
-            } else if !satisfied && wasSatisfied != false {
-                // 乙太網路消失（拔線 / 眼鏡關閉 USB 直播），
-                // 或首次回報就沒有乙太網路（wasSatisfied == nil）。
-                if wasSatisfied == true && (self.isStreaming || self.httpHeaderParsed) {
-                    self.teardownConnectionLocked()
-                    self.emitWaitingForEthernet(detail: "USB 乙太網路已中斷")
-                    self.scheduleReconnectLocked(delay: 1.0)
-                } else if !self.isStreaming && !self.httpHeaderParsed && !self.usingFallbackInterface {
-                    self.emitWaitingForEthernet(detail: "找不到 USB 乙太網路介面")
+                    self.connectLocked(strategy: 0)
                 }
             }
         }
@@ -191,7 +188,16 @@ final class StreamClient {
         let general = NWPathMonitor()
         general.pathUpdateHandler = { [weak self] path in
             guard let self = self else { return }
+            let hadEthernet = self.ethernetPresent()
             self.availableInterfaces = path.availableInterfaces
+            if !hadEthernet && self.ethernetPresent()
+                && !self.isStreaming && !self.httpHeaderParsed {
+                // 乙太網路介面剛出現：立刻用指定介面策略重連。
+                self.reconnectWorkItem?.cancel()
+                self.reconnectWorkItem = nil
+                self.attempt = 0
+                self.connectLocked(strategy: 0)
+            }
         }
         general.start(queue: queue)
         generalMonitor = general
@@ -208,14 +214,49 @@ final class StreamClient {
         return nil
     }
 
-    private func interfacesDescription() -> String {
-        if availableInterfaces.isEmpty {
-            return "-"
+    /// 乙太網路是否存在：看介面清單與本機 192.168.3.x 位址，
+    /// 不看 NWPath satisfied（無 gateway 時必然 unsatisfied）。
+    private func ethernetPresent() -> Bool {
+        if availableInterfaces.contains(where: { $0.type == .wiredEthernet || $0.type == .other }) {
+            return true
         }
-        let parts = availableInterfaces.map { interface -> String in
+        return localGogglesSubnetAddress() != nil
+    }
+
+    /// getifaddrs 掃本機 IPv4，找 192.168.3.x（眼鏡 DHCP 網段）。
+    /// 回傳 "en3=192.168.3.200" 形式；沒有回 nil。
+    private func localGogglesSubnetAddress() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            guard let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: current.pointee.ifa_name)
+            if name == "lo0" { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                           &host, socklen_t(host.count),
+                           nil, 0, NI_NUMERICHOST) == 0 {
+                let ip = String(cString: host)
+                if ip.hasPrefix("192.168.3.") {
+                    return "\(name)=\(ip)"
+                }
+            }
+        }
+        return nil
+    }
+
+    private func interfacesDescription() -> String {
+        var parts = availableInterfaces.map { interface -> String in
             return "\(interface.name)(\(typeName(interface.type)))"
         }
-        return parts.joined(separator: ", ")
+        if let local = localGogglesSubnetAddress() {
+            parts.append(local)
+        }
+        return parts.isEmpty ? "-" : parts.joined(separator: ", ")
     }
 
     private func typeName(_ type: NWInterface.InterfaceType) -> String {
@@ -231,7 +272,10 @@ final class StreamClient {
 
     // MARK: - 連線
 
-    private func connectLocked(fallbackInterface: NWInterface?) {
+    /// strategy: 0=指定乙太網路介面物件（無則禁 Wi-Fi/行動網路）
+    /// 1=禁 Wi-Fi/行動網路/loopback  2=不限制（靠直連路由）
+    /// 3=requiredInterfaceType .wiredEthernet（舊行為，最後手段）
+    private func connectLocked(strategy: Int) {
         guard started else { return }
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
@@ -239,8 +283,14 @@ final class StreamClient {
 
         generation += 1
         let gen = generation
-        usingFallbackInterface = (fallbackInterface != nil)
-        if fallbackInterface != nil {
+        strategyIndex = strategy
+        connectionReady = false
+        let specificInterface = (strategy == 0)
+            ? (availableInterfaces.first(where: { $0.type == .wiredEthernet })
+               ?? fallbackCandidateInterface())
+            : nil
+        usingFallbackInterface = (specificInterface != nil)
+        if specificInterface != nil {
             triedFallbackInterface = true
         }
 
@@ -264,10 +314,18 @@ final class StreamClient {
         }
 
         let parameters = NWParameters.tcp
-        if let fallback = fallbackInterface {
-            parameters.requiredInterface = fallback
+        switch strategy {
+        case 0:
+            if let iface = specificInterface {
+                parameters.requiredInterface = iface
+            } else {
+                parameters.prohibitedInterfaceTypes = [.wifi, .cellular, .loopback]
+            }
+        case 1:
             parameters.prohibitedInterfaceTypes = [.wifi, .cellular, .loopback]
-        } else {
+        case 2:
+            break // 不限制：192.168.3.1 走直連路由；同網段 Wi-Fi 時可能連錯，僅作最後手段並明示
+        default:
             parameters.requiredInterfaceType = .wiredEthernet
         }
         if let tcpOptions = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
@@ -288,18 +346,13 @@ final class StreamClient {
         }
         conn.start(queue: queue)
 
-        if fallbackInterface != nil {
-            emitStatus(headlineZh: "改用 Other 介面嘗試連線…",
-                       detailZh: "wiredEthernet 等不到，改指定 \(fallbackInterface?.name ?? "other") 介面連 \(host):\(port)（實驗性 fallback）",
-                       detailEn: "Trying fallback interface (CDC-NCM may be classified as Other)",
+        if ethernetPresent() {
+            emitStatus(headlineZh: "已偵測乙太網路，連線中…",
+                       detailZh: "介面 \(interfacesDescription())，策略 \(strategy) 連 \(host):\(port)",
+                       detailEn: "Ethernet present, connecting (strategy \(strategy))",
                        isError: false, isStreaming: false)
-        } else if wiredPathSatisfied == false {
-            emitWaitingForEthernet(detail: "找不到 USB 乙太網路介面")
         } else {
-            emitStatus(headlineZh: "連線中…",
-                       detailZh: "經 USB 乙太網路連 \(host):\(port)",
-                       detailEn: "Connecting via wired Ethernet",
-                       isError: false, isStreaming: false)
+            emitWaitingForEthernet(detail: "介面清單 \(interfacesDescription())，無乙太網路、無 192.168.3.x 位址")
         }
     }
 
@@ -318,28 +371,29 @@ final class StreamClient {
                                        generation gen: Int) {
         switch state {
         case .setup, .preparing:
-            if wiredPathSatisfied == false && !usingFallbackInterface {
-                emitWaitingForEthernet(detail: "找不到 USB 乙太網路介面")
-            } else {
-                emitStatus(headlineZh: "連線中…",
-                           detailZh: "經 USB 乙太網路連 \(host):\(port)",
-                           detailEn: "Connecting via wired Ethernet",
+            if ethernetPresent() {
+                emitStatus(headlineZh: "已偵測乙太網路，連線中…",
+                           detailZh: "介面 \(interfacesDescription())，策略 \(strategyIndex) 連 \(host):\(port)",
+                           detailEn: "Ethernet present, connecting",
                            isError: false, isStreaming: false)
+            } else {
+                emitWaitingForEthernet(detail: "介面清單 \(interfacesDescription())")
             }
 
         case .waiting(let error):
             // waiting = 目前沒有可用路徑，系統會在路徑出現時自動繼續。
             // 這是最重要的判讀分支：分清「無乙太網路」與「有介面但連不上」。
-            if wiredPathSatisfied == false && !usingFallbackInterface {
-                emitWaitingForEthernet(detail: "找不到 USB 乙太網路介面（\(error)）")
-            } else {
-                emitStatus(headlineZh: "有介面但連不上眼鏡",
-                           detailZh: "連 \(host):\(port) 等待路徑中（\(error)）。請確認眼鏡 USB 直播已開啟、iPhone 已取得 IP（設定 > 乙太網路）",
-                           detailEn: "Interface present but no route to goggles; check DHCP/IP and goggles USB stream setting",
+            if ethernetPresent() {
+                emitStatus(headlineZh: "有乙太網路但連不上眼鏡",
+                           detailZh: "介面 \(interfacesDescription())，策略 \(strategyIndex) 等待路徑（\(error)），將自動換策略。請確認：眼鏡 USB 直播 ON、設定 > 乙太網路有 192.168.3.x、設定 > 隱私權與安全性 > 本機網路已允許 CX10直播、PC 播放器已關（單一 viewer）",
+                           detailEn: "Ethernet present but no route; rotating strategy. Check USB stream ON, 192.168.3.x IP, Local Network permission, single viewer",
                            isError: true, isStreaming: false)
+            } else {
+                emitWaitingForEthernet(detail: "介面清單 \(interfacesDescription())（\(error)）")
             }
 
         case .ready:
+            connectionReady = true
             sendHTTPRequestLocked(connection: conn, generation: gen)
             receiveLoopLocked(connection: conn, generation: gen)
 
@@ -603,7 +657,7 @@ final class StreamClient {
         let item = DispatchWorkItem { [weak self] in
             guard let self = self, self.started, token == self.reconnectToken else { return }
             self.triedFallbackInterface = false
-            self.connectLocked(fallbackInterface: nil)
+            self.connectLocked(strategy: (self.strategyIndex + 1) % 4)
         }
         reconnectWorkItem = item
         queue.asyncAfter(deadline: .now() + delay, execute: item)
@@ -628,14 +682,11 @@ final class StreamClient {
         let now = CACurrentMediaTime()
         emitStatsLocked(now: now)
 
-        // wiredEthernet 等太久且有 .other 介面：試一次 fallback。
-        if !usingFallbackInterface,
-           !triedFallbackInterface,
-           !httpHeaderParsed,
-           wiredPathSatisfied != true,
-           now - connectionStartedAt > 6.0,
-           let candidate = fallbackCandidateInterface() {
-            connectLocked(fallbackInterface: candidate)
+        // 連線 4 秒還沒 ready（卡 waiting 等 path satisfied 是
+        // 無 gateway 乙太網路的典型症狀）：換下一個策略。
+        if !connectionReady, !httpHeaderParsed,
+           now - connectionStartedAt > 4.0 {
+            connectLocked(strategy: (strategyIndex + 1) % 4)
             return
         }
 
