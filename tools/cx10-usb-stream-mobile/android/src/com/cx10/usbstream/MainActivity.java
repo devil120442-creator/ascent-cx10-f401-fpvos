@@ -46,7 +46,16 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v5 (with audio;
+ * CX10 USB live stream viewer for Android, v6 (with audio;
+ * v5 cleared the SurfaceView with lockCanvas() per session and
+ * the picture went black on the Pad 5: that surface belongs to
+ * the MediaCodec producer, and locking it for software canvas
+ * drawing can disconnect/break codec output on some devices.
+ * v6 never touches the producer surface; a black overlay View
+ * above the SurfaceView masks any stale frame until the first
+ * rendered frame of the session, and a first-frame watchdog
+ * reports distinct blockers (no data / AU but no rendered
+ * frame) instead of sitting on a silent black screen. v5
  * v4 could sit in TCP SYN over a stale mosaic frame after its
  * reconnect-for-keyframe: it reused local port 40000, so the
  * goggles' previous socket for that 4-tuple answered the new
@@ -113,6 +122,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             "com.cx10.usbstream.USB_PERMISSION";
 
     private SurfaceView surfaceView;
+    private View blackOverlay;
+    private volatile int sessionCount;
+    private volatile String lastError = "-";
     private TextView statusView;
     private Button connectButton;
 
@@ -182,6 +194,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         surfaceView = new SurfaceView(this);
         surfaceView.getHolder().addCallback(this);
         root.addView(surfaceView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+
+        // Opaque overlay masking any stale decoder frame until the
+        // first rendered frame of a session. Never lockCanvas() the
+        // SurfaceView itself: it is the MediaCodec producer surface
+        // and software-canvas locking broke picture output (v5).
+        blackOverlay = new View(this);
+        blackOverlay.setBackgroundColor(0xff000000);
+        root.addView(blackOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
@@ -284,6 +306,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             try {
                 streamOnce();
             } catch (Exception e) {
+                lastError = describe(e);
                 if (running) {
                     setStatus("連線失敗：" + describe(e)
                             + "\n判讀：找不到 CX10=線材/角色/眼鏡未開機；"
@@ -303,6 +326,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void streamOnce() throws IOException {
+        sessionCount++;
+        showBlackOverlay(true);
         // Prefer the kernel stack when Android actually gave us an
         // Ethernet network on the goggles subnet; otherwise speak
         // NCM ourselves. An Ethernet network on some other subnet
@@ -363,7 +388,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             out.write(httpRequest());
             out.flush();
             InputStream in = socket.getInputStream();
-            clearSurface();
             StreamDecoder decoder = new StreamDecoder("系統乙太網路", useTs);
             byte[] chunk = new byte[64 * 1024];
             try {
@@ -374,6 +398,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     } catch (java.net.SocketTimeoutException e) {
                         drainOutput();
                         drainAudioOutput();
+                        String wd = decoder.checkWatchdog();
+                        if (wd != null) throw new IOException(wd);
                         decoder.maybeUpdateStatus();
                         continue;
                     }
@@ -431,16 +457,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return port;
     }
 
-    /** Black out any stale frame from the previous session. */
-    private void clearSurface() {
-        try {
-            android.graphics.Canvas canvas =
-                    surfaceView.getHolder().lockCanvas();
-            if (canvas != null) {
-                canvas.drawColor(0xff000000);
-                surfaceView.getHolder().unlockCanvasAndPost(canvas);
+    /** Mask any stale frame without touching the codec surface. */
+    private void showBlackOverlay(final boolean show) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (blackOverlay != null) {
+                    blackOverlay.setVisibility(
+                            show ? View.VISIBLE : View.GONE);
+                }
             }
-        } catch (Exception ignored) { }
+        });
     }
 
     private void streamViaUsbNcm() throws IOException {
@@ -544,7 +570,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             statNet = "USB NCM 直連 192.168.3.210" + ntbInfo;
             setStatus("NCM 介面已啟用，ARP/TCP 連線眼鏡中…\n" + statNet);
 
-            clearSurface();
             decoder = new StreamDecoder("USB NCM", useTs);
             final StreamDecoder dec = decoder;
             final UsbDeviceConnection usbConn = conn;
@@ -600,6 +625,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 tcp.tick(now);
                 if (now - lastStatusMs >= 500) {
                     lastStatusMs = now;
+                    String wd = decoder.checkWatchdog();
+                    if (wd != null) throw new IOException(wd);
                     if (decoder.isStreaming()) {
                         decoder.maybeUpdateStatus(true);
                     } else if (!tcp.isEstablished()) {
@@ -704,6 +731,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         private long waitingSinceMs;
         private long droppedWhileWaiting;
         private boolean reconnectForKeyframe;
+        private long headerDoneMs;
+        private String watchdogReason;
 
         StreamDecoder(String pathLabel, boolean tsMode) {
             this.pathLabel = pathLabel;
@@ -853,8 +882,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 throw new IOException("HTTP 回應異常：" + first);
             }
             headerDone = true;
+            headerDoneMs = System.currentTimeMillis();
             setStatus("已連上串流（" + pathLabel + "），等待 keyframe…"
                     + "（天空端要有畫面）");
+        }
+
+        /**
+         * Distinct first-frame blockers, checked by both receive
+         * loops. Returns a reconnect reason or null. A silent black
+         * screen (v5 report) must say which stage stalled: TCP/HTTP
+         * done but no bytes, bytes but no AU, or AU fed to the
+         * decoder with no rendered frame coming out.
+         */
+        String checkWatchdog() {
+            if (watchdogReason != null) return watchdogReason;
+            if (!headerDone || statRendered > 0) return null;
+            long now = System.currentTimeMillis();
+            if (now - headerDoneMs < 5000) return null;
+            if (statBytes == 0) {
+                watchdogReason = "已連上但 5 秒無串流資料"
+                        + "（天空端未連線或 USB 直播未 ON），自動重連";
+            } else if (statAus == 0) {
+                watchdogReason = "有資料但 5 秒無影像 AU"
+                        + "（解封裝/參數集異常），自動重連";
+            } else {
+                watchdogReason = "有 AU 但解碼器 5 秒無顯示幀"
+                        + "（AU=" + statAus + " 丟棄=" + statDropped
+                        + "），自動重連重建解碼器";
+            }
+            return watchdogReason;
         }
 
         void maybeUpdateStatus() {
@@ -868,12 +924,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             lastUiMs = now;
             double secs = Math.max(0.5, (now - startMs) / 1000.0);
             setStatus(String.format(Locale.US,
-                    "%s %s  %s\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d"
-                            + "\n聲音 %s  音訊幀 %d  音訊丟棄 %d",
-                    statVideoState, statSize, statNet,
+                    "%s %s  %s  session=%d\n%.1f Mbps  AU %.0f fps  顯示 %.0f fps  丟棄 %d"
+                            + "\n聲音 %s  音訊幀 %d  音訊丟棄 %d"
+                            + "\n上次錯誤：%s",
+                    statVideoState, statSize, statNet, sessionCount,
                     statBytes * 8.0 / secs / 1e6,
                     statAus / secs, statRendered / secs, statDropped,
-                    statAudio, statAudioFrames, statAudioDropped));
+                    statAudio, statAudioFrames, statAudioDropped,
+                    lastError));
         }
 
         void close() {
@@ -995,6 +1053,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
             if (latest >= 0) {
                 codec.releaseOutputBuffer(latest, true);
+                if (statRendered == 0) showBlackOverlay(false);
                 statRendered++;
             }
         } catch (Exception ignored) {
