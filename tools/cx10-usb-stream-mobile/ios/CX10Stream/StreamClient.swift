@@ -54,8 +54,14 @@ protocol StreamClientDelegate: AnyObject {
 ///   修法：存在與否改看 general monitor 的 availableInterfaces
 ///   （wiredEthernet/.other）與 getifaddrs 的 192.168.3.x 位址，
 ///   不看 path satisfied；連線策略輪替：指定介面物件 ->
-///   禁 Wi-Fi/行動網路 -> 不限制 -> wiredEthernet 型別，
-///   每種等 4 秒沒 ready 就換下一種。
+///   禁 Wi-Fi/行動網路 -> wiredEthernet 型別。
+/// - 2026-12-16 實機：iPhone 直播與同時錄影正常，但重新插拔後
+///   連不上。重插後舊 NWInterface 物件失效、已 ready 的連線轉
+///   .waiting 後舊版只顯示狀態不主動重連、策略輪替還包含
+///   「不限制」可能連到 Wi-Fi 同網段的別台裝置。v1.0.2 修法：
+///   介面簽名（名稱+型別+本機位址）一變就立刻用新介面物件
+///   重連；ready 後轉 waiting 視為斷線立即重連；拿掉不限制
+///   策略；503（眼鏡單一 viewer 名額未釋放）1.5 秒重試並計數。
 /// - 執行緒：所有內部狀態都在 networkQueue（serial）上，
 ///   delegate 回呼也從該 queue 發出，UI 端自行切回 main。
 final class StreamClient {
@@ -80,6 +86,11 @@ final class StreamClient {
     /// 連線策略輪替索引（見 connectLocked 的 strategy 參數）。
     private var strategyIndex: Int = 0
     private var connectionReady: Bool = false
+    /// 乙太網路介面簽名（名稱+型別+本機 192.168.3.x）：重插後
+    /// 介面物件失效，簽名一變就必須換新物件重連，不能沿用舊的。
+    private var ethernetSignature: String = ""
+    private var waitingSince: Double = 0
+    private var consecutive503: Int = 0
 
     private var wiredMonitor: NWPathMonitor?
     private var generalMonitor: NWPathMonitor?
@@ -148,14 +159,27 @@ final class StreamClient {
         }
     }
 
-    /// 使用者按「重新連線」：立即取消現有連線、重置退避，從 wiredEthernet 重新開始。
+    /// 使用者按「重新連線」：立即取消現有連線、重置退避，從策略 0 重新開始。
     func reconnectNow() {
         queue.async { [weak self] in
             guard let self = self, self.started else { return }
             self.reconnectWorkItem?.cancel()
             self.reconnectWorkItem = nil
             self.attempt = 0
+            self.consecutive503 = 0
             self.triedFallbackInterface = false
+            self.connectLocked(strategy: 0)
+        }
+    }
+
+    /// App 回到前景：若不在串流中，立刻用目前介面重連（重插後
+    /// 使用者常切回 app 查看，不能等看門狗慢慢輪替）。
+    func appBecameActive() {
+        queue.async { [weak self] in
+            guard let self = self, self.started, !self.isStreaming else { return }
+            self.reconnectWorkItem?.cancel()
+            self.reconnectWorkItem = nil
+            self.attempt = 0
             self.connectLocked(strategy: 0)
         }
     }
@@ -188,15 +212,26 @@ final class StreamClient {
         let general = NWPathMonitor()
         general.pathUpdateHandler = { [weak self] path in
             guard let self = self else { return }
-            let hadEthernet = self.ethernetPresent()
             self.availableInterfaces = path.availableInterfaces
-            if !hadEthernet && self.ethernetPresent()
-                && !self.isStreaming && !self.httpHeaderParsed {
-                // 乙太網路介面剛出現：立刻用指定介面策略重連。
-                self.reconnectWorkItem?.cancel()
-                self.reconnectWorkItem = nil
-                self.attempt = 0
-                self.connectLocked(strategy: 0)
+            // 介面簽名變化 = 插拔/換介面/DHCP 位址變化。舊連線綁的
+            // NWInterface 物件此時已失效（重插連不上的主因之一），
+            // 立刻用新介面物件重連；簽名沒變的一般 path 更新不打擾串流。
+            let signature = self.currentEthernetSignature()
+            if signature != self.ethernetSignature {
+                let hadEthernet = !self.ethernetSignature.isEmpty
+                self.ethernetSignature = signature
+                if self.ethernetPresent() {
+                    self.reconnectWorkItem?.cancel()
+                    self.reconnectWorkItem = nil
+                    self.attempt = 0
+                    self.consecutive503 = 0
+                    self.connectLocked(strategy: 0)
+                } else if hadEthernet {
+                    // 乙太網路剛消失（拔線）：立刻拆舊連線並進入
+                    // 重連等待，不要等資料停滯看門狗。
+                    self.emitWaitingForEthernet(detail: "USB 乙太網路已移除，等待重新插入")
+                    self.scheduleReconnectLocked(delay: 1.0, nextStrategy: 0)
+                }
             }
         }
         general.start(queue: queue)
@@ -217,10 +252,25 @@ final class StreamClient {
     /// 乙太網路是否存在：看介面清單與本機 192.168.3.x 位址，
     /// 不看 NWPath satisfied（無 gateway 時必然 unsatisfied）。
     private func ethernetPresent() -> Bool {
-        if availableInterfaces.contains(where: { $0.type == .wiredEthernet || $0.type == .other }) {
+        if availableInterfaces.contains(where: { $0.type == .wiredEthernet }) {
             return true
         }
+        // .other 可能是 VPN/隧道，不能單獨算乙太網路（會讓拔線後
+        // 仍誤判存在、重插時不觸發重連）；要有眼鏡網段本機位址
+        // （且不在 Wi-Fi en0 上）才算。
         return localGogglesSubnetAddress() != nil
+    }
+
+    /// 目前乙太網路簽名：wired/other 介面名稱+型別與本機位址。
+    private func currentEthernetSignature() -> String {
+        let ifaces = availableInterfaces
+            .filter { $0.type == .wiredEthernet || $0.type == .other }
+            .map { "\($0.name):\(typeName($0.type))" }
+            .sorted()
+            .joined(separator: ",")
+        let local = localGogglesSubnetAddress() ?? ""
+        if ifaces.isEmpty && local.isEmpty { return "" }
+        return ifaces + "|" + local
     }
 
     /// getifaddrs 掃本機 IPv4，找 192.168.3.x（眼鏡 DHCP 網段）。
@@ -235,7 +285,11 @@ final class StreamClient {
             guard let addr = current.pointee.ifa_addr,
                   addr.pointee.sa_family == UInt8(AF_INET) else { continue }
             let name = String(cString: current.pointee.ifa_name)
-            if name == "lo0" { continue }
+            // en0 是 Wi-Fi：家裡區網若同為 192.168.3.x，en0 的位址
+            // 不是眼鏡，算進來會誤判乙太網路存在、拔線不觸發重連。
+            // utun/pdp_ip 是 VPN/行動網路，同樣排除。
+            if name == "lo0" || name == "en0"
+                || name.hasPrefix("utun") || name.hasPrefix("pdp_ip") { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
                            &host, socklen_t(host.count),
@@ -273,8 +327,9 @@ final class StreamClient {
     // MARK: - 連線
 
     /// strategy: 0=指定乙太網路介面物件（無則禁 Wi-Fi/行動網路）
-    /// 1=禁 Wi-Fi/行動網路/loopback  2=不限制（靠直連路由）
-    /// 3=requiredInterfaceType .wiredEthernet（舊行為，最後手段）
+    /// 1=禁 Wi-Fi/行動網路/loopback
+    /// 2=requiredInterfaceType .wiredEthernet（最後手段）
+    /// 不用「不限制」策略：Wi-Fi 同為 192.168.3.x 時會連到別台裝置。
     private func connectLocked(strategy: Int) {
         guard started else { return }
         reconnectWorkItem?.cancel()
@@ -285,8 +340,14 @@ final class StreamClient {
         let gen = generation
         strategyIndex = strategy
         connectionReady = false
+        waitingSince = 0
+        // 優先選帶眼鏡網段本機位址的那張介面（重插後名稱可能變），
+        // 其次 wiredEthernet，最後 .other。
+        let localName = localGogglesSubnetAddress()?
+            .split(separator: "=").first.map(String.init)
         let specificInterface = (strategy == 0)
-            ? (availableInterfaces.first(where: { $0.type == .wiredEthernet })
+            ? (availableInterfaces.first(where: { $0.name == localName })
+               ?? availableInterfaces.first(where: { $0.type == .wiredEthernet })
                ?? fallbackCandidateInterface())
             : nil
         usingFallbackInterface = (specificInterface != nil)
@@ -323,8 +384,6 @@ final class StreamClient {
             }
         case 1:
             parameters.prohibitedInterfaceTypes = [.wifi, .cellular, .loopback]
-        case 2:
-            break // 不限制：192.168.3.1 走直連路由；同網段 Wi-Fi 時可能連錯，僅作最後手段並明示
         default:
             parameters.requiredInterfaceType = .wiredEthernet
         }
@@ -364,6 +423,8 @@ final class StreamClient {
         }
         isStreaming = false
         httpHeaderParsed = false
+        connectionReady = false
+        waitingSince = 0
     }
 
     private func handleConnectionState(_ state: NWConnection.State,
@@ -381,8 +442,20 @@ final class StreamClient {
             }
 
         case .waiting(let error):
-            // waiting = 目前沒有可用路徑，系統會在路徑出現時自動繼續。
-            // 這是最重要的判讀分支：分清「無乙太網路」與「有介面但連不上」。
+            // 已 ready/串流中轉 waiting = 路徑消失（拔線）。舊版只
+            // 顯示狀態、等系統自動繼續，但綁的介面物件已失效，
+            // 重插後永遠等不到；視為斷線立刻拆掉重連。
+            if connectionReady || httpHeaderParsed || isStreaming {
+                emitStatus(headlineZh: "USB 已斷線，等待重插…",
+                           detailZh: "連線路徑消失（\(error)），重新插入後將自動重連",
+                           detailEn: "USB path lost; will reconnect after replug",
+                           isError: true, isStreaming: false)
+                scheduleReconnectLocked(delay: 0.5, nextStrategy: 0)
+                return
+            }
+            if waitingSince == 0 { waitingSince = CACurrentMediaTime() }
+            // waiting = 目前沒有可用路徑。這是最重要的判讀分支：
+            // 分清「無乙太網路」與「有介面但連不上」。
             if ethernetPresent() {
                 emitStatus(headlineZh: "有乙太網路但連不上眼鏡",
                            detailZh: "介面 \(interfacesDescription())，策略 \(strategyIndex) 等待路徑（\(error)），將自動換策略。請確認：眼鏡 USB 直播 ON、設定 > 乙太網路有 192.168.3.x、設定 > 隱私權與安全性 > 本機網路已允許 CX10直播、PC 播放器已關（單一 viewer）",
@@ -394,6 +467,7 @@ final class StreamClient {
 
         case .ready:
             connectionReady = true
+            waitingSince = 0
             sendHTTPRequestLocked(connection: conn, generation: gen)
             receiveLoopLocked(connection: conn, generation: gen)
 
@@ -402,7 +476,7 @@ final class StreamClient {
                        detailZh: "連 \(host):\(port) 失敗（\(error)），將自動重連。請確認眼鏡 USB 直播已開啟、線材支援資料傳輸",
                        detailEn: "Connection failed; will retry",
                        isError: true, isStreaming: false)
-            scheduleReconnectLocked(delay: nextBackoffDelay())
+            scheduleReconnectLocked(delay: nextBackoffDelay(), nextStrategy: (strategyIndex + 1) % 3)
 
         case .cancelled:
             break
@@ -421,7 +495,7 @@ final class StreamClient {
             "Host: \(host):\(port)\r\n" +
             "Accept: */*\r\n" +
             "Connection: close\r\n" +
-            "User-Agent: CX10Stream/1.0 (iOS)\r\n" +
+            "User-Agent: CX10Stream/1.0.2 (iOS)\r\n" +
             "\r\n"
         let data = Data(request.utf8)
         conn.send(content: data,
@@ -435,7 +509,7 @@ final class StreamClient {
                                 detailZh: "HTTP GET 送出失敗（\(error)），將自動重連",
                                 detailEn: "Failed to send HTTP request; will retry",
                                 isError: true, isStreaming: false)
-                self.scheduleReconnectLocked(delay: self.nextBackoffDelay())
+                self.scheduleReconnectLocked(delay: self.nextBackoffDelay(), nextStrategy: (self.strategyIndex + 1) % 3)
             }
         })
     }
@@ -459,7 +533,7 @@ final class StreamClient {
                                 detailZh: "接收錯誤（\(error)），將自動重連",
                                 detailEn: "Receive error; will retry",
                                 isError: true, isStreaming: false)
-                self.scheduleReconnectLocked(delay: self.nextBackoffDelay())
+                self.scheduleReconnectLocked(delay: self.nextBackoffDelay(), nextStrategy: (self.strategyIndex + 1) % 3)
                 return
             }
             if isComplete {
@@ -475,7 +549,7 @@ final class StreamClient {
                                     detailEn: "Connection closed before HTTP response; will retry",
                                     isError: true, isStreaming: false)
                 }
-                self.scheduleReconnectLocked(delay: self.nextBackoffDelay())
+                self.scheduleReconnectLocked(delay: self.nextBackoffDelay(), nextStrategy: (self.strategyIndex + 1) % 3)
                 return
             }
             self.receiveLoopLocked(connection: conn, generation: gen)
@@ -497,7 +571,7 @@ final class StreamClient {
                            detailZh: "收到 \(headerBuffer.count) bytes 仍找不到 header 結尾，可能不是 HTTP server",
                            detailEn: "No HTTP header terminator found",
                            isError: true, isStreaming: false)
-                scheduleReconnectLocked(delay: nextBackoffDelay())
+                scheduleReconnectLocked(delay: nextBackoffDelay(), nextStrategy: (strategyIndex + 1) % 3)
             }
             return
         }
@@ -530,22 +604,30 @@ final class StreamClient {
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespaces)
             if statusCode == 503 {
-                emitStatus(headlineZh: "串流已被占用 (503)",
-                           detailZh: "眼鏡只允許單一 viewer，請先關閉 PC 或其他裝置的觀看，3 秒後自動重試。\(bodySnippet)",
-                           detailEn: "Single viewer only; close the other viewer first",
+                // 重插後常見：眼鏡端舊 viewer 名額還沒釋放（死連線
+                // 未被偵測）。1.5 秒重試並計數；持續占用才提示
+                // 手動切換 USB 直播開關釋放名額。
+                consecutive503 += 1
+                let hint = consecutive503 >= 10
+                    ? "已持續占用約 15 秒：請確認 PC 播放器已關，或將眼鏡 SYSTEM > USB 直播切 OFF 再 ON 釋放名額。"
+                    : "眼鏡只允許單一 viewer，請先關閉 PC 或其他裝置的觀看；重插後名額釋放需數秒。"
+                emitStatus(headlineZh: "串流已被占用 (503) 第 \(consecutive503) 次",
+                           detailZh: "\(hint)1.5 秒後自動重試。\(bodySnippet)",
+                           detailEn: "Single viewer only (attempt \(consecutive503)); retrying",
                            isError: true, isStreaming: false)
-                scheduleReconnectLocked(delay: 3.0)
+                scheduleReconnectLocked(delay: 1.5, nextStrategy: 0)
             } else {
                 emitStatus(headlineZh: "HTTP 錯誤 \(statusCode)",
                            detailZh: "\(statusLine) \(bodySnippet)，將自動重連",
                            detailEn: "Unexpected HTTP status; will retry",
                            isError: true, isStreaming: false)
-                scheduleReconnectLocked(delay: nextBackoffDelay())
+                scheduleReconnectLocked(delay: nextBackoffDelay(), nextStrategy: (strategyIndex + 1) % 3)
             }
             return
         }
 
         // HTTP 200：之後是裸 Annex-B H.265（或 chunked 包裝）。
+        consecutive503 = 0
         httpHeaderParsed = true
         httpOKAt = CACurrentMediaTime()
         attempt = 0
@@ -598,13 +680,13 @@ final class StreamClient {
                            detailZh: "chunked 串流結束，將自動重連",
                            detailEn: "Chunked stream ended; will retry",
                            isError: true, isStreaming: false)
-                scheduleReconnectLocked(delay: 1.0)
+                scheduleReconnectLocked(delay: 0.5, nextStrategy: 0)
             } else if decoder.hasError {
                 emitStatus(headlineZh: "串流格式錯誤",
                            detailZh: "chunked 解碼失敗，將自動重連",
                            detailEn: "Chunked decoding failed; will retry",
                            isError: true, isStreaming: false)
-                scheduleReconnectLocked(delay: nextBackoffDelay())
+                scheduleReconnectLocked(delay: nextBackoffDelay(), nextStrategy: (strategyIndex + 1) % 3)
             }
         } else {
             parser.feed(data)
@@ -648,7 +730,7 @@ final class StreamClient {
         return max(1.0, delay)
     }
 
-    private func scheduleReconnectLocked(delay: Double) {
+    private func scheduleReconnectLocked(delay: Double, nextStrategy: Int = 0) {
         guard started else { return }
         teardownConnectionLocked()
         reconnectWorkItem?.cancel()
@@ -657,7 +739,7 @@ final class StreamClient {
         let item = DispatchWorkItem { [weak self] in
             guard let self = self, self.started, token == self.reconnectToken else { return }
             self.triedFallbackInterface = false
-            self.connectLocked(strategy: (self.strategyIndex + 1) % 4)
+            self.connectLocked(strategy: nextStrategy % 3)
         }
         reconnectWorkItem = item
         queue.asyncAfter(deadline: .now() + delay, execute: item)
@@ -682,23 +764,34 @@ final class StreamClient {
         let now = CACurrentMediaTime()
         emitStatsLocked(now: now)
 
-        // 連線 4 秒還沒 ready（卡 waiting 等 path satisfied 是
+        // 連線 3 秒還沒 ready（卡 waiting 等 path satisfied 是
         // 無 gateway 乙太網路的典型症狀）：換下一個策略。
+        // waiting 已持續 2.5 秒同樣換策略，不等滿 3 秒。
         if !connectionReady, !httpHeaderParsed,
+           (now - connectionStartedAt > 3.0
+            || (waitingSince > 0 && now - waitingSince > 2.5)) {
+            connectLocked(strategy: (strategyIndex + 1) % 3)
+            return
+        }
+        // 已 ready 但 4 秒沒收到 HTTP header：半開連線或連錯裝置，
+        // 拆掉換策略（舊版只看資料停滯，header 未到時不會觸發）。
+        if connectionReady, !httpHeaderParsed,
            now - connectionStartedAt > 4.0 {
-            connectLocked(strategy: (strategyIndex + 1) % 4)
+            scheduleReconnectLocked(delay: 0.5,
+                                    nextStrategy: (strategyIndex + 1) % 3)
             return
         }
 
         if httpHeaderParsed {
             let lastActivity = max(lastByteAt, httpOKAt)
-            if now - lastActivity > 5.0 {
-                // 已連上但 5 秒沒資料：server 停送 / 天空端斷線等。
+            if now - lastActivity > 3.0 {
+                // 已連上但 3 秒沒資料：拔線/server 停送/天空端斷線。
+                // 用策略 0（目前介面物件）重連，不要盲目輪替。
                 emitStatus(headlineZh: "串流停滯",
-                           detailZh: "已連線但 5 秒沒有收到資料，將自動重連。請確認天空端已連線、眼鏡 USB 直播開啟中",
-                           detailEn: "No data for 5s; reconnecting",
+                           detailZh: "已連線但 3 秒沒有收到資料，將自動重連。請確認天空端已連線、眼鏡 USB 直播開啟中",
+                           detailEn: "No data for 3s; reconnecting",
                            isError: true, isStreaming: false)
-                scheduleReconnectLocked(delay: 1.0)
+                scheduleReconnectLocked(delay: 0.5, nextStrategy: 0)
                 return
             }
             if !isStreaming && now - httpOKAt > 5.0 {

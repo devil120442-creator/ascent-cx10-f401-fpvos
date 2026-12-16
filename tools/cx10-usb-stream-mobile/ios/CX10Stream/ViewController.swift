@@ -50,6 +50,10 @@ final class ViewController: UIViewController, StreamClientDelegate {
         client.delegate = self
         self.client = client
         client.start()
+        // 回到前景時若不在串流中立刻重連（重插後切回 app 的情境）。
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appBecameActive),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
     }
 
     override func viewDidLayoutSubviews() {
@@ -166,6 +170,10 @@ final class ViewController: UIViewController, StreamClientDelegate {
             infoButton.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
             infoButton.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12)
         ])
+    }
+
+    @objc private func appBecameActive() {
+        client?.appBecameActive()
     }
 
     @objc private func reconnectTapped() {
