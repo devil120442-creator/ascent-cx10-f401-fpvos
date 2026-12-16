@@ -43,7 +43,7 @@ code{color:#00e5ff}
 </main>
 <script>
 'use strict';
-// CX10 web player (r85): GET /stream.mp4 is fragmented MP4 (H.265 hvc1 +
+// CX10 web player (r86): GET /stream.mp4 is fragmented MP4 (H.265 hvc1 +
 // AAC-LC 8 kHz mono) muxed on the goggles; this page only appends it to a
 // SourceBuffer in 'sequence' mode and chases the live edge. Modelled on
 // upstream fpvOS webstream's live player (VRX Pro screen stream), with
@@ -71,14 +71,24 @@ $('diag').textContent =
   ' · ' + (TYPE || 'no supported hvc1 type') +
   ' · ' + navigator.userAgent;
 const setBadge = (kind, text) => { badge.className = 'pill ' + kind; badge.textContent = text; };
-$('unmute').onclick = () => {
+// r86: unmuting while seconds behind live (with catch-up rate >1)
+// froze Safari outright. Jump to the live edge at rate 1 first,
+// then unmute; the goggles also pad the audio track into A/V sync.
+const unmute = () => {
+  if (v.buffered.length) {
+    const end = v.buffered.end(v.buffered.length - 1);
+    if (end - v.currentTime > TARGET + 0.4)
+      v.currentTime = Math.max(v.buffered.start(0), end - TARGET);
+  }
+  v.playbackRate = 1;
   v.muted = false;
   $('unmute').style.display = 'none';
   v.play().catch(() => {});
 };
+$('unmute').onclick = unmute;
 v.onclick = () => {
-  v.muted = !v.muted;
-  $('unmute').style.display = v.muted ? 'block' : 'none';
+  if (v.muted) unmute();
+  else { v.muted = true; $('unmute').style.display = 'block'; }
 };
 let session = 0, recoveries = 0, lastErr = '';
 const quality = () => {
@@ -89,7 +99,7 @@ function open() {
   const id = ++session, alive = () => id === session;
   const ctl = new AbortController(), ms = new MS();
   let timer = 0, bytes = 0, t0 = performance.now(), busy503 = 0;
-  let lastCt = -1, stallTicks = 0, seeks = 0;
+  let lastCt = -1, stallTicks = 0, seeks = 0, lagTicks = 0, qBytes = 0;
   const teardown = () => {
     clearInterval(timer); ctl.abort();
     try { v.removeAttribute('src'); v.load(); } catch (e) {}
@@ -127,7 +137,7 @@ function open() {
         let n = 0; for (const c of q) n += c.length;
         const all = new Uint8Array(n); let o = 0;
         for (const c of q) { all.set(c, o); o += c.length; }
-        q.length = 0;
+        q.length = 0; qBytes = 0;
         sb.appendBuffer(all);
       } catch (e) { fail('append ' + e.name); }
     };
@@ -151,15 +161,23 @@ function open() {
       else stallTicks = 0;
       lastCt = v.currentTime;
       if (stallTicks >= 8) { fail('playhead stalled'); return; }
-      if (lag > 1.5 || stallTicks >= 4) {
+      // r86: seeking into the middle of a GOP at 864p120 makes the
+      // decoder churn through dependent frames and lag regrows;
+      // reconnecting starts clean on a fresh keyframe with an empty
+      // buffer, bounding delay. Small lag: gentle rate nudge only,
+      // never above 1.05 muted / 1.0 with sound, never slow down.
+      if (lag > 2.5) lagTicks++; else lagTicks = 0;
+      if (lagTicks >= 2 || qBytes > 2e6) {
+        fail('lag ' + Math.round(lag * 1000) + 'ms q' + Math.round(qBytes / 1024) + 'KB');
+        return;
+      }
+      if (stallTicks >= 4) {
         v.currentTime = Math.max(v.buffered.start(0), end - TARGET);
         v.playbackRate = 1; seeks++; stallTicks = 0;
       }
-      else if (lag > TARGET + 0.6) v.playbackRate = 1.1;
-      else if (lag > TARGET * 1.5) v.playbackRate = 1.05;
-      else if (lag > TARGET * 1.15) v.playbackRate = 1.02;
-      else if (lag < TARGET * 0.5) v.playbackRate = 0.95;
-      else if (lag < TARGET * 0.85) v.playbackRate = 0.98;
+      else if (!v.muted) v.playbackRate = 1;
+      else if (lag > TARGET + 0.6) v.playbackRate = 1.05;
+      else if (lag > TARGET * 1.5) v.playbackRate = 1.02;
       else v.playbackRate = 1;
       if (v.paused) {
         v.play().catch(() => {});
@@ -170,6 +188,7 @@ function open() {
         (v.videoWidth ? ' · ' + v.videoWidth + 'x' + v.videoHeight : '') +
         (v.muted ? ' · 靜音' : ' · 有聲') +
         (seeks ? ' · seek ' + seeks + 'x' : '') +
+        ' · q' + Math.round(qBytes / 1024) + 'KB' +
         ' · rs' + v.readyState + ' · ' + quality() + rec;
     }, 500);
     try {
@@ -192,7 +211,7 @@ function open() {
         for (;;) {
           const { done, value } = await rd.read();
           if (done || !alive()) break;
-          bytes += value.length; q.push(value); pump();
+          bytes += value.length; qBytes += value.length; q.push(value); pump();
         }
         break;
       }

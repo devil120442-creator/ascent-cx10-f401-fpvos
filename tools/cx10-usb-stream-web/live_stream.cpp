@@ -253,6 +253,16 @@ int LiveStreamSink::serve(int client, int listen_fd) {
     int mp4_audio_track = -1;
     uint64_t mp4_last_pic_ms = 0;
     uint64_t mp4_last_flush_ms = 0;
+    // r86 timeline anchoring: sample durations must sum to real
+    // elapsed time. r84/r85 clamped each arrival interval to
+    // [375,4500] (90 kHz); pictures popped in bursts (0 ms apart,
+    // then a gap) inflated the timeline faster than real time, so
+    // Safari's lag grew without bound (huge muted delay). Anchor
+    // the cumulative timeline to elapsed time and carry the error.
+    uint64_t mp4_epoch_ms = 0;
+    uint64_t mp4_timeline90 = 0;
+    uint64_t mp4_audio_frames = 0;  // incl. silence padding
+    std::vector<uint8_t> mp4_silence;  // one silent AAC frame, lazy
     auto mp4_flush = [&]() {
         if (mp4_buf.empty()) return true;
         const bool ok = send_all(client, mp4_buf.data(), mp4_buf.size());
@@ -333,7 +343,32 @@ int LiveStreamSink::serve(int client, int listen_fd) {
     auto mux_aac = [&](const uint8_t* frame, size_t len, uint64_t arrival_ms) {
         if (mp4) {
             if (!keyed || !mp4_mux || mp4_audio_track < 0) return true;
+            // r86 A/V alignment: the audio track timeline starts at 0
+            // whenever the first AAC frame is muxed, but cmd43 audio
+            // starts after the first keyframe, so the audio track ran
+            // behind the video track by that offset. Muted playback
+            // hid it; unmuting made Safari sync to an audio track
+            // that ended before the playhead and froze. Pad silence
+            // so audio time tracks video time; drop audio that runs
+            // >500 ms ahead instead of letting it pull sync forward.
+            const uint64_t video_ms = mp4_timeline90 / 90;
+            while (mp4_audio_frames * 128 + 128 < video_ms &&
+                   video_ms - mp4_audio_frames * 128 > 250) {
+                if (mp4_silence.empty()) {
+                    dvr::AacEncoder enc;
+                    int16_t zeros[dvr::AacEncoder::kFrameSamples] = {};
+                    if (!enc.ok() || !enc.encode(zeros, mp4_silence) ||
+                        mp4_silence.empty())
+                        break;
+                }
+                MP4E_put_sample(mp4_mux, mp4_audio_track,
+                                mp4_silence.data(), (int)mp4_silence.size(),
+                                1024, MP4E_SAMPLE_DEFAULT);
+                mp4_audio_frames++;
+            }
+            if (mp4_audio_frames * 128 > video_ms + 500) return true;
             audio_frames++;
+            mp4_audio_frames++;
             MP4E_put_sample(mp4_mux, mp4_audio_track, frame, (int)len, 1024,
                             MP4E_SAMPLE_DEFAULT);
             return mp4_maybe_flush();
@@ -524,9 +559,28 @@ int LiveStreamSink::serve(int client, int listen_fd) {
             }
             if (!mp4_init(ps)) { skipped++; it = Item(); continue; }
             const uint64_t t = now_ms();
+            // r86: anchored duration (see mp4_timeline90 above). The
+            // cumulative timeline after this picture equals 750 plus
+            // real elapsed time, so bursts cannot inflate it. A real
+            // gap (>250 ms, link loss) pauses the timeline instead of
+            // inserting a multi-second sample Safari must play through.
             int dur = 750;
-            if (mp4_last_pic_ms && t > mp4_last_pic_ms) {
-                dur = (int)std::clamp<uint64_t>((t - mp4_last_pic_ms) * 90, 375, 4500);
+            if (!mp4_epoch_ms) {
+                mp4_epoch_ms = t;
+                mp4_timeline90 = 750;
+            } else {
+                const uint64_t want = 750 + (t - mp4_epoch_ms) * 90;
+                if (want > mp4_timeline90 + 22500) {
+                    dur = 2250;
+                    mp4_timeline90 += 2250;
+                    mp4_epoch_ms = t - (mp4_timeline90 - 750) / 90;
+                } else if (want > mp4_timeline90 + 75) {
+                    dur = (int)(want - mp4_timeline90);
+                    mp4_timeline90 = want;
+                } else {
+                    dur = 75;
+                    mp4_timeline90 += 75;
+                }
             }
             mp4_last_pic_ms = t;
             std::vector<uint8_t> smp;
