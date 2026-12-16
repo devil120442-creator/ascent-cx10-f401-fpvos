@@ -1,0 +1,3 @@
++    { "864p60",   1536,  864,  60,  0x40 },  // same feature bit as 864p120
+// kFpvModes entry added before 864p120 in radio/ar8030_sky.cpp;
+// sky_modes_test.cpp gains 864p60 size/rate/need/modes_of/offered checks.

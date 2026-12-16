@@ -9,7 +9,7 @@ A repair tool for a 864p60 probe interrupted by power loss is also included (too
 with audio and clock hardware-confirmed.
 
 > [!WARNING]
-> Unofficial port. Flashing risks bricking the goggles and voiding the
+> Unofficial port. r88 candidate adds the 864p60 menu mode (1536x864@60, same feature bit as 864p120, not offered to stock air units; probe measured 59.2 fps on hardware), see docs/updates/UPDATE-2026-12-17-lou-base-r88-864p60.md. Flashing risks bricking the goggles and voiding the
 > warranty. Read the [flashing guide](docs/FLASHING.en.md) first.
 
 ## Quick start
