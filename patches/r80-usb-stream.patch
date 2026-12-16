@@ -1,0 +1,295 @@
+# r80 USB live stream: new dvr/live_stream.hpp/.cpp; edits in app/ascent_main.cpp (include, sink, usb_stream apply+control), ui/menu_rows.cpp (SYSTEM row), web/settings.hpp (usb_stream default false), cmake/ascent.cmake (kg_dvr += dvr/live_stream.cpp)
+diff --git a/dvr/live_stream.hpp b/dvr/live_stream.hpp
+new file mode 100644
+index 0000000..008cea1
+--- /dev/null
++++ b/dvr/live_stream.hpp
+@@ -0,0 +1,59 @@
++#pragma once
++// CX10 r80 prototype: raw FPV H.265 over the USB network (CDC-NCM).
++//
++// A VideoSink like the DVR's: on the radio thread it only queues a picture
++// reference (a copy while the radio pool runs low) and returns at once.
++// Its own thread serves one HTTP viewer on 192.168.3.1:8080:
++//   GET /            a small page saying how to watch
++//   GET /stream.h265 the received stream itself, Annex-B, parameter sets
++//                    first, starting on a keyframe (ffplay / VLC / curl)
++// No decode, no re-encode, no HUD, no audio. Default OFF (SYSTEM > USB
++// stream); while OFF or unwatched it queues nothing and holds no socket.
++// A viewer that falls behind drops pictures up to the next keyframe; the
++// radio and decoder are never backpressured.
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include "base/bus.hpp"
++
++class LiveStreamSink : public bus::VideoSink {
++public:
++    explicit LiveStreamSink(bool enabled);
++    ~LiveStreamSink() override;
++    LiveStreamSink(const LiveStreamSink&) = delete;
++    LiveStreamSink& operator=(const LiveStreamSink&) = delete;
++
++    void set_enabled(bool on) { enabled_.store(on); }
++    bool enabled() const { return enabled_.load(); }
++
++    // The radio thread.
++    void on_picture(const bus::PictureRef& pic) override;
++    void on_parameter_sets(const std::vector<std::vector<uint8_t>>& ps) override;
++    bool take_keyframe_request() override { return keyframe_wanted_.exchange(false); }
++    // Whole pictures while a viewer watches (not strips).
++    bool needs_stream() const override { return enabled_.load() && viewer_.load(); }
++
++private:
++    struct Item {
++        bus::PictureRef pic;                        // in the radio pool...
++        std::shared_ptr<std::vector<uint8_t>> copy; // ...or copied out of it
++        bool keyframe = false;
++    };
++    void run();                 // the server thread
++    void serve(int client);     // one connection: page or stream
++    bool send_all(int fd, const uint8_t* p, size_t n);
++
++    std::atomic<bool> enabled_{false};
++    std::atomic<bool> viewer_{false};
++    std::atomic<bool> keyframe_wanted_{false};
++    std::atomic<bool> stop_{false};
++    bus::Ring<Item, 64> ring_;  // ~0.5 s at 120 pictures a second
++    bus::Waker wake_;
++    bus::PiMutex ps_mu_;  // the radio thread takes it (on_parameter_sets)
++    std::shared_ptr<const std::vector<std::vector<uint8_t>>> ps_;
++    std::thread thread_;
++};
+diff --git a/dvr/live_stream.cpp b/dvr/live_stream.cpp
+new file mode 100644
+index 0000000..47251c8
+--- /dev/null
++++ b/dvr/live_stream.cpp
+@@ -0,0 +1,223 @@
++#include "dvr/live_stream.hpp"
++
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <poll.h>
++#include <pthread.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <string>
++
++namespace {
++constexpr int kPort = 8080;
++constexpr const char* kBindAddr = "192.168.3.1";  // the USB CDC-NCM address
++constexpr int kPoolReserve = 8;                   // as the DVR sink keeps
++
++uint64_t now_ms() {
++    timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
++}
++}  // namespace
++
++LiveStreamSink::LiveStreamSink(bool enabled) : enabled_(enabled) {
++    ring_.set_waker(&wake_);
++    thread_ = std::thread(&LiveStreamSink::run, this);
++}
++
++LiveStreamSink::~LiveStreamSink() {
++    stop_.store(true);
++    wake_.poke();
++    thread_.join();
++}
++
++// ---- the radio thread -------------------------------------------------------
++
++void LiveStreamSink::on_parameter_sets(const std::vector<std::vector<uint8_t>>& ps) {
++    auto copy = std::make_shared<const std::vector<std::vector<uint8_t>>>(ps);
++    std::lock_guard<bus::PiMutex> lk(ps_mu_);
++    ps_ = std::move(copy);
++}
++
++void LiveStreamSink::on_picture(const bus::PictureRef& pic) {
++    if (!enabled_.load() || !viewer_.load()) return;
++    Item it;
++    it.keyframe = pic->keyframe;
++    if (pic->pool->free_count() < kPoolReserve)
++        it.copy = std::make_shared<std::vector<uint8_t>>(pic->data(), pic->data() + pic->len);
++    else
++        it.pic = pic;
++    ring_.push(std::move(it));  // full: dropped, counted by the ring
++}
++
++// ---- the server thread ------------------------------------------------------
++
++bool LiveStreamSink::send_all(int fd, const uint8_t* p, size_t n) {
++    while (n) {
++        const ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL);
++        if (w > 0) { p += w; n -= (size_t)w; continue; }
++        if (w < 0 && errno == EINTR) continue;
++        return false;  // timeout (SO_SNDTIMEO), reset, or gone
++    }
++    return true;
++}
++
++void LiveStreamSink::serve(int client) {
++    // One request line is all we read.
++    char req[1024];
++    size_t got = 0;
++    while (got + 1 < sizeof(req)) {
++        pollfd pfd{client, POLLIN, 0};
++        if (poll(&pfd, 1, 3000) <= 0) return;
++        const ssize_t r = ::recv(client, req + got, sizeof(req) - 1 - got, 0);
++        if (r <= 0) return;
++        got += (size_t)r;
++        req[got] = 0;
++        if (strstr(req, "\r\n\r\n") || strchr(req, '\n')) break;
++    }
++    req[got] = 0;
++    char path[256] = "";
++    if (sscanf(req, "GET %255s", path) != 1) return;
++
++    if (strcmp(path, "/stream.h265") != 0) {
++        const char* body =
++            "<!doctype html><title>CX10 USB stream</title>"
++            "<h1>CX10 USB stream (r80 prototype)</h1>"
++            "<p>Raw FPV H.265, no HUD, no audio. Watch with ffplay or VLC:</p>"
++            "<pre>ffplay -fflags nobuffer -flags low_delay "
++            "http://192.168.3.1:8080/stream.h265</pre>"
++            "<p>Or capture: curl http://192.168.3.1:8080/stream.h265 -o cap.h265</p>";
++        char hdr[256];
++        const int hn = snprintf(hdr, sizeof(hdr),
++            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %zu\r\n"
++            "Connection: close\r\n\r\n", strlen(body));
++        send_all(client, (const uint8_t*)hdr, (size_t)hn);
++        send_all(client, (const uint8_t*)body, strlen(body));
++        return;
++    }
++
++    const char* hdr =
++        "HTTP/1.1 200 OK\r\nContent-Type: video/h265\r\n"
++        "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
++    if (!send_all(client, (const uint8_t*)hdr, strlen(hdr))) return;
++
++    // Drain whatever queued before this viewer, then start on a keyframe
++    // with the parameter sets in front of it.
++    Item it;
++    while (ring_.pop(it)) it = Item();
++    viewer_.store(true);
++    keyframe_wanted_.store(true);
++    printf("usb-stream: viewer connected, waiting for keyframe\n");
++    fflush(stdout);
++
++    bool keyed = false;
++    uint64_t bytes = 0, pics = 0, skipped = 0;
++    uint64_t drops_seen = ring_.drops();
++    uint64_t last_log = now_ms(), last_ask = 0;
++    while (!stop_.load() && enabled_.load()) {
++        if (!ring_.pop(it)) {
++            wake_.wait(200000);  // 200 ms: re-check enabled/stop
++            if (!keyed && now_ms() - last_ask > 1000) {
++                last_ask = now_ms();
++                keyframe_wanted_.store(true);
++            }
++            continue;
++        }
++        const uint64_t drops = ring_.drops();
++        if (drops != drops_seen) {  // fell behind: resync on a keyframe
++            skipped += drops - drops_seen;
++            drops_seen = drops;
++            if (keyed) {
++                keyed = false;
++                keyframe_wanted_.store(true);
++                printf("usb-stream: viewer behind, dropping to next keyframe\n");
++                fflush(stdout);
++            }
++        }
++        if (!keyed && !it.keyframe) { skipped++; it = Item(); continue; }
++        if (!keyed) {
++            std::shared_ptr<const std::vector<std::vector<uint8_t>>> ps;
++            { std::lock_guard<bus::PiMutex> lk(ps_mu_); ps = ps_; }
++            bool ok = true;
++            if (ps) for (const auto& set : *ps)
++                ok = ok && send_all(client, set.data(), set.size());
++            if (!ok) break;
++            keyed = true;
++            printf("usb-stream: keyframe, streaming (%zu parameter sets)\n",
++                   ps ? ps->size() : 0);
++            fflush(stdout);
++        }
++        const uint8_t* p = it.copy ? it.copy->data() : it.pic->data();
++        const size_t n = it.copy ? it.copy->size() : it.pic->len;
++        if (!send_all(client, p, n)) break;
++        bytes += n;
++        pics++;
++        it = Item();  // pool buffer back at once
++        const uint64_t t = now_ms();
++        if (t - last_log >= 5000) {
++            printf("usb-stream: %llu pictures, %.2f MB, %llu skipped (5 s)\n",
++                   (unsigned long long)pics, bytes / 1e6,
++                   (unsigned long long)skipped);
++            fflush(stdout);
++            last_log = t; bytes = pics = skipped = 0;
++        }
++    }
++    viewer_.store(false);
++    while (ring_.pop(it)) it = Item();
++    printf("usb-stream: viewer gone\n");
++    fflush(stdout);
++}
++
++void LiveStreamSink::run() {
++    pthread_setname_np(pthread_self(), "usb_stream");
++    int listen_fd = -1;
++    while (!stop_.load()) {
++        if (!enabled_.load()) {
++            if (listen_fd >= 0) { ::close(listen_fd); listen_fd = -1; }
++            wake_.wait(500000);
++            continue;
++        }
++        if (listen_fd < 0) {
++            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
++            if (listen_fd < 0) { wake_.wait(1000000); continue; }
++            int one = 1;
++            setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++            sockaddr_in addr{};
++            addr.sin_family = AF_INET;
++            addr.sin_port = htons(kPort);
++            const char* bind_addr = getenv("CX10_USB_STREAM_ADDR");
++            addr.sin_addr.s_addr = inet_addr(bind_addr ? bind_addr : kBindAddr);
++            // The USB address may not exist yet (no cable): retry, quietly.
++            if (::bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) != 0 ||
++                ::listen(listen_fd, 2) != 0) {
++                ::close(listen_fd);
++                listen_fd = -1;
++                wake_.wait(2000000);
++                continue;
++            }
++            printf("usb-stream: listening on %s:%d/stream.h265\n",
++                   bind_addr ? bind_addr : kBindAddr, kPort);
++            fflush(stdout);
++        }
++        pollfd pfd{listen_fd, POLLIN, 0};
++        if (poll(&pfd, 1, 500) <= 0) continue;
++        sockaddr_in peer{};
++        socklen_t plen = sizeof(peer);
++        const int client = ::accept(listen_fd, (sockaddr*)&peer, &plen);
++        if (client < 0) continue;
++        int one = 1;
++        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++        timeval tv{2, 0};  // a stuck viewer disconnects, never stalls us
++        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        serve(client);
++        ::close(client);
++    }
++    if (listen_fd >= 0) ::close(listen_fd);
++}
