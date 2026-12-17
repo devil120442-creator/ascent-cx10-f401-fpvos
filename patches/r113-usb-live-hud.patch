@@ -1,0 +1,63 @@
+# CX10 r113 source candidate: tablet HUD over USB live /stream.ts.
+# Apply to the kestrel-gnd runtime tree together with:
+#   tools/cx10-usb-stream-web/live_hud.hpp    -> dvr/live_hud.hpp
+#   tools/cx10-usb-stream-web/live_stream.hpp -> dvr/live_stream.hpp
+#   tools/cx10-usb-stream-web/live_stream.cpp -> dvr/live_stream.cpp
+#   tools/cx10-usb-stream-web/ts_mux.hpp      -> dvr/ts_mux.hpp
+# Not yet built into a firmware image (see the r113/v13 update doc).
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -35,6 +35,7 @@
+ #include "ui/region_controls.hpp"
+ #include "dvr/dvr_sink.hpp"
+ #include "dvr/live_stream.hpp"
++#include "dvr/live_hud.hpp"
+ #include "web/settings.hpp"
+ #include "dvr/stream_recorder.hpp"
+ #include "ui/record_on_arm.hpp"
+@@ -65,6 +66,7 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <exception>
++#include <ctime>
+ #include <filesystem>
+ #include <fstream>
+ #include <cstdio>
+@@ -1435,6 +1437,36 @@
+                     fprintf(stderr,"telemetry snapshot: %s\n",e.what());
+                 }
+             }
++            // CX10 r113 source candidate: HUD state for the tablet
++            // viewer, drawn there with its own Canvas/GPU. Only while
++            // a /stream.ts viewer is connected, about 10 Hz, on this
++            // UI thread (controller/model are not thread-safe to read
++            // from the stream server thread). hud_data(now,false)
++            // mirrors what the goggles show (HUD off/menu/arena
++            // included), unlike the recording snapshot above which
++            // forces the panels visible. The packet also carries the
++            // Betaflight grid and clock text; the sink keeps only the
++            // newest packet, so this never queues latency.
++            if(live_sink.hud_viewer_connected()) {
++                static uint64_t last_hud_us=0;
++                static uint32_t hud_seq=0;
++                if(ui_now-last_hud_us>=100000) {
++                    last_hud_us=ui_now;
++                    try {
++                        auto packet=dvr::build_live_hud_packet(
++                            ++hud_seq,ui_now,
++                            kestrel_ui::hud_ipc::encode(
++                                controller.hud_data(ui_now,false)),
++                            &model.backend.bf_grid,
++                            model.clock_text(std::time(nullptr),ui_now),
++                            model.backend.serial.fresh(ui_now),
++                            model.bf_osd);
++                        if(!packet.empty())
++                            live_sink.feed_hud(std::move(packet),ui_now);
++                    } catch(const std::exception& e) {
++                        fprintf(stderr,"live HUD snapshot: %s\n",e.what());
++                    }
++                }
++            }
+             model.backend.playback_hud.reset();model.backend.playback_osd_fresh=false;
+             model.backend.playback_dx=model.backend.playback_dy=model.backend.playback_bank=0;
+             model.backend.playback_warning=0;model.backend.playback_clock.clear();model.backend.playback_tricks_valid=false;

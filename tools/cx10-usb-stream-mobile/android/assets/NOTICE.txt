@@ -1,0 +1,4 @@
+betaflight.kui.gz: Betaflight OSD glyph atlas (KBF1, 28x43, 512 glyphs),
+copied from the PC HUD compose tool assets (baked by kestrel-gnd
+tools/ui_bf_bake from the Betaflight OSD font). Uncompressed
+SHA-256 ff34abc356bbae08dd1e6bd235c0c042a48f905732002c26bc4fee05df30c1f3.

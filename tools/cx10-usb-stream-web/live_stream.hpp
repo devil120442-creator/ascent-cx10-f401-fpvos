@@ -10,8 +10,10 @@
 //   GET /stream.ts   the same pictures in MPEG-TS with the air unit's
 //                    microphone as AAC-LC 8 kHz mono (r83; fmt3 G.726LE
 //                    decoded and encoded, fmt2 AAC passed through),
-//                    PTS on both tracks (VLC / ffplay / phone apps)
-// No video decode or re-encode, no HUD. Default OFF (SYSTEM > USB
+//                    PTS on both tracks (VLC / ffplay / phone apps),
+//                    plus HUD state as a private-data PES (PID 0x102,
+//                    r113 source candidate; the viewer draws it)
+// No video decode or re-encode. Default OFF (SYSTEM > USB
 // stream); while OFF or unwatched it queues nothing and holds no socket.
 // A viewer that falls behind drops pictures up to the next keyframe; the
 // radio and decoder are never backpressured.
@@ -50,6 +52,15 @@ public:
     // microphone audio (sky cmd 43) while this holds.
     bool ts_viewer_connected() const { return ts_viewer_.load(); }
 
+    // HUD state for a /stream.ts viewer (r113 source candidate).
+    // The UI thread builds one packet (dvr/live_hud.hpp) about every
+    // 100 ms while hud_viewer_connected() holds and hands it over;
+    // only the newest is kept, so a slow viewer drops stale HUD
+    // instead of queueing latency. The server thread muxes it with
+    // PTS on the video timeline. Never backpressures the UI/radio.
+    bool hud_viewer_connected() const { return hud_viewer_.load(); }
+    void feed_hud(std::vector<uint8_t>&& packet, uint64_t capture_us);
+
 private:
     struct Item {
         bus::PictureRef pic;  // in the radio pool...
@@ -77,8 +88,17 @@ private:
     std::atomic<bool> enabled_{false};
     std::atomic<bool> viewer_{false};
     std::atomic<bool> ts_viewer_{false};
+    std::atomic<bool> hud_viewer_{false};  // /stream.ts only (not fMP4)
     bus::PiMutex audio_mu_;  // the radio thread takes it (feed_audio)
     std::deque<AudioPacket> audio_queue_;
+    struct HudPacket {
+        std::vector<uint8_t> bytes;
+        uint64_t capture_us = 0;
+        uint64_t feed_seq = 0;
+    };
+    bus::PiMutex hud_mu_;  // the UI thread takes it (feed_hud)
+    HudPacket hud_latest_;
+    uint64_t hud_feed_seq_ = 0;
     std::atomic<bool> keyframe_wanted_{false};
     std::atomic<bool> resync_{false};  // drop to the next keyframe
     std::atomic<bool> stop_{false};

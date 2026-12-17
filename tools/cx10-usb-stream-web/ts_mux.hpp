@@ -7,8 +7,11 @@
 // and dependency-free so a host test can mux a file and ffprobe it.
 //
 // Layout: PAT (PID 0) -> PMT (PID 0x1000), video PID 0x100
-// (stream_type 0x24 HEVC), audio PID 0x101 (0x0F AAC ADTS), PCR on the
-// video PID. PCR rides the first packet of EVERY access unit (r112):
+// (stream_type 0x24 HEVC), audio PID 0x101 (0x0F AAC ADTS), HUD
+// private data PID 0x102 (0x06, PES stream_id 0xBD; r113 source
+// candidate, dvr/live_hud.hpp), PCR on the video PID. Players that
+// do not know the HUD PID ignore it; the Android viewer draws the
+// HUD itself. PCR rides the first packet of EVERY access unit (r112):
 // keyframe-only PCR left VLC's clock recovery starved between GOPs
 // (PC report 2026-12-17: ~3 s latency, no audio), and the TS spec
 // wants PCR at least every 40 ms. PAT/PMT repeat before every keyframe and at least every
@@ -27,6 +30,7 @@ public:
     static constexpr uint16_t kPmtPid = 0x1000;
     static constexpr uint16_t kVideoPid = 0x100;
     static constexpr uint16_t kAudioPid = 0x101;
+    static constexpr uint16_t kHudPid = 0x102;
 
     // Sink for finished 188-byte packets, in order.
     using Sink = std::function<bool(const uint8_t*, size_t)>;
@@ -53,6 +57,15 @@ public:
         std::vector<uint8_t> pes = pes_header(0xC0, pts90k, false, len);
         pes.insert(pes.end(), adts, adts + len);
         return packetize(kAudioPid, pes, false, 0);
+    }
+
+    // One HUD packet (dvr/live_hud.hpp) as a private-data PES with
+    // PTS on the video timeline. The payload is small (a few KB);
+    // PES length is explicit, unlike video.
+    bool hud(const uint8_t* data, size_t len, uint64_t pts90k) {
+        std::vector<uint8_t> pes = pes_header(0xBD, pts90k, false, len);
+        pes.insert(pes.end(), data, data + len);
+        return packetize(kHudPid, pes, false, 0);
     }
 
     // ADTS header for AAC-LC (profile 1 in ADTS terms), 8 kHz mono --
@@ -88,11 +101,12 @@ private:
     }
 
     std::vector<uint8_t> pmt() {
-        std::vector<uint8_t> s = {0x00, 0x02, 0xB0, 0x17, 0x00, 0x01, 0xC1, 0x00, 0x00,
+        std::vector<uint8_t> s = {0x00, 0x02, 0xB0, 0x1C, 0x00, 0x01, 0xC1, 0x00, 0x00,
                                   0xE0 | (kVideoPid >> 8), kVideoPid & 0xFF,  // PCR PID
                                   0xF0, 0x00,                                  // program info
                                   0x24, 0xE0 | (kVideoPid >> 8), kVideoPid & 0xFF, 0xF0, 0x00,
-                                  0x0F, 0xE0 | (kAudioPid >> 8), kAudioPid & 0xFF, 0xF0, 0x00};
+                                  0x0F, 0xE0 | (kAudioPid >> 8), kAudioPid & 0xFF, 0xF0, 0x00,
+                                  0x06, 0xE0 | (kHudPid >> 8), kHudPid & 0xFF, 0xF0, 0x00};
         append_crc(s);
         return s;
     }
@@ -149,7 +163,8 @@ private:
         pkt[0] = 0x47;
         pkt[1] = (start ? 0x40 : 0) | (uint8_t)(pid >> 8);
         pkt[2] = (uint8_t)pid;
-        uint8_t& cc = cc_[pid == 0 ? 0 : pid == kPmtPid ? 1 : pid == kVideoPid ? 2 : 3];
+        uint8_t& cc = cc_[pid == 0 ? 0 : pid == kPmtPid ? 1
+                          : pid == kVideoPid ? 2 : pid == kAudioPid ? 3 : 4];
         size_t pos = 4;
         const size_t room = 184 - (with_pcr ? 8 : 0);
         if (len < room || with_pcr) {
@@ -201,7 +216,7 @@ private:
     }
 
     Sink sink_;
-    uint8_t cc_[4] = {0, 0, 0, 0};
+    uint8_t cc_[5] = {0, 0, 0, 0, 0};
 };
 
 }  // namespace dvr

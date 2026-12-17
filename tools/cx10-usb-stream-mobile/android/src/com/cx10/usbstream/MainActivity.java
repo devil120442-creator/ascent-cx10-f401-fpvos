@@ -24,6 +24,8 @@ import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Process;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -32,6 +34,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
@@ -48,7 +51,18 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v12 (Pad 5 v11
+ * CX10 USB live stream viewer for Android, v13 (tablet HUD:
+ * the goggles send display-ready HUD state as a private-data PES
+ * in /stream.ts, PID 0x102, r113 source candidate; this app
+ * parses hud_v1 + Betaflight grid + clock and draws canopy/arena
+ * panels, status and BF OSD itself on a transparent overlay at
+ * ~10 Hz, scheduled against the rendered frame PTS so HUD does
+ * not lead the picture. Old firmware without the HUD PID keeps
+ * working video/audio and the status line says HUD is waiting;
+ * no reconnect loop. HUD/BF buttons bottom-left; BF follows the
+ * goggles setting by default. v12 was user-confirmed OK on the
+ * Pad 5 2026-12-17, audio slightly delayed but acceptable.
+ * v12 (Pad 5 v11
  * video 2026-12-17: 1536x864, AU 90 fps, display 40-42 fps,
  * receive queue 524->1217 KB in ~3 s, shed count 0, overflow
  * at 1535 KB peak, session=11 -- the encoder marks every AU
@@ -198,6 +212,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private SurfaceView surfaceView;
     private View blackOverlay;
+    private HudOverlayView hudOverlay;
+    private Button hudButton;
+    private Button bfButton;
+    private boolean hudEnabled = true;
+    private int bfMode; // 0 follow goggles, 1 off, 2 on
     private volatile int sessionCount;
     private volatile boolean everRendered;
     private long lastRenderMs;
@@ -244,6 +263,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile int audioReconnects;
     private volatile String statAudio = "-";
     private volatile String statVideoState = "等 keyframe";
+    // HUD (v13): packets parsed on the decoder thread, drawn on
+    // the UI thread against the rendered frame PTS.
+    private volatile long statHudPackets;
+    private volatile long statHudErrors;
+    private volatile long statHudSeq;
+    private volatile long lastHudPacketMs;
+    private volatile long renderedPtsUs;
+    private volatile String statHud = "等待 HUD（眼鏡需 r113+）";
+    private final ArrayDeque<HudData.Packet> pendingHud =
+            new ArrayDeque<>();
+    private HudData.Packet currentHud;
+    private final Handler hudHandler =
+            new Handler(Looper.getMainLooper());
+    private boolean hudTickScheduled;
+    private final Runnable hudTick = new Runnable() {
+        @Override public void run() {
+            hudTickScheduled = false;
+            processHudQueue();
+        }
+    };
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
         @Override
@@ -300,6 +339,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
+        // HUD overlay above the picture (and the black mask), below
+        // status/buttons. Transparent; fitSurface keeps it aligned
+        // with the letterboxed video rect.
+        hudOverlay = new HudOverlayView(this);
+        root.addView(hudOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+
         statusView = new TextView(this);
         statusView.setTextColor(0xffffffff);
         statusView.setTextSize(14);
@@ -327,6 +374,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
         root.addView(connectButton, bp);
 
+        LinearLayout hudButtons = new LinearLayout(this);
+        hudButtons.setOrientation(LinearLayout.HORIZONTAL);
+        hudButton = new Button(this);
+        hudButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                hudEnabled = !hudEnabled;
+                updateHudButtons();
+                updateHudOverlay();
+            }
+        });
+        hudButtons.addView(hudButton);
+        bfButton = new Button(this);
+        bfButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                bfMode = (bfMode + 1) % 3;
+                updateHudButtons();
+                updateHudOverlay();
+            }
+        });
+        hudButtons.addView(bfButton);
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
+        root.addView(hudButtons, hp);
+        updateHudButtons();
+
         setContentView(root);
 
         IntentFilter filter = new IntentFilter();
@@ -339,7 +413,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             registerReceiver(usbReceiver, filter);
         }
 
-        setStatus("等待畫面 Surface…\n眼鏡 r83+ 有聲音（Lite 無麥克風沒聲正常）、天空端連線有畫面、SYSTEM > USB 直播 ON\n"
+        setStatus("等待畫面 Surface…\n眼鏡 r83+ 有聲音（Lite 無麥克風沒聲正常）、r113+ 平板繪製 HUD、天空端連線有畫面、SYSTEM > USB 直播 ON\n"
                 + "USB-C 資料線直連，USB 權限對話框請點允許");
     }
 
@@ -369,6 +443,122 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     public void surfaceDestroyed(SurfaceHolder holder) {
         surface = null;
         stopWorker();
+    }
+
+    // ---- HUD (v13) ---------------------------------------------------------
+
+    private void updateHudButtons() {
+        if (hudButton != null) {
+            hudButton.setText(hudEnabled ? "HUD ON" : "HUD OFF");
+        }
+        if (bfButton != null) {
+            bfButton.setText(bfMode == 0 ? "BF 跟隨眼鏡"
+                    : bfMode == 1 ? "BF OFF" : "BF ON");
+        }
+    }
+
+    private boolean bfVisibleFor(HudData.Packet packet) {
+        return hudEnabled && packet != null
+                && (bfMode == 2 || (bfMode == 0 && packet.bfEnabled));
+    }
+
+    private void updateHudOverlay() {
+        if (hudOverlay == null) return;
+        if (!hudEnabled || currentHud == null) {
+            hudOverlay.clear();
+        } else {
+            hudOverlay.setPacket(currentHud, bfVisibleFor(currentHud));
+        }
+    }
+
+    /** Decoder thread: parse and queue; drawing stays on the UI. */
+    private void queueHudPacket(byte[] data, long ptsUs) {
+        try {
+            HudData.Packet packet = HudData.parse(data, ptsUs);
+            statHudPackets++;
+            statHudSeq = packet.sequence;
+            lastHudPacketMs = System.currentTimeMillis();
+            statHud = "接收中";
+            synchronized (pendingHud) {
+                pendingHud.add(packet);
+                while (pendingHud.size() > 20) pendingHud.poll();
+            }
+            scheduleHudTick();
+        } catch (Exception e) {
+            statHudErrors++;
+            statHud = "HUD 解析錯誤（" + e.getMessage() + "）";
+        }
+    }
+
+    private void scheduleHudTick() {
+        hudHandler.post(new Runnable() {
+            @Override public void run() {
+                if (!hudTickScheduled) {
+                    hudTickScheduled = true;
+                    hudHandler.postDelayed(hudTick, 30);
+                }
+            }
+        });
+    }
+
+    /** UI thread: draw the newest HUD whose PTS the picture has
+     *  reached; a packet older than 700 ms draws anyway so a
+     *  stalled/odd PTS path cannot hide HUD forever. */
+    private void processHudQueue() {
+        long now = System.currentTimeMillis();
+        boolean changed = false;
+        synchronized (pendingHud) {
+            while (!pendingHud.isEmpty()) {
+                HudData.Packet next = pendingHud.peek();
+                long age = now - next.receivedMs;
+                boolean due = next.ptsUs <= renderedPtsUs + 20000
+                        || age > 700;
+                if (!due) break;
+                pendingHud.poll();
+                if (currentHud == null
+                        || next.sequence != currentHud.sequence) {
+                    currentHud = next;
+                    changed = true;
+                }
+            }
+        }
+        if (currentHud != null && lastHudPacketMs > 0
+                && now - lastHudPacketMs > 2500) {
+            currentHud = null;
+            changed = true;
+            statHud = "HUD 已停止（等待新封包）";
+        } else if (currentHud != null) {
+            statHud = "繪製中 seq=" + currentHud.sequence
+                    + " age=" + Math.max(0, now - currentHud.receivedMs)
+                    + "ms";
+        }
+        if (changed) updateHudOverlay();
+        boolean more;
+        synchronized (pendingHud) {
+            more = !pendingHud.isEmpty();
+        }
+        if ((more || currentHud != null) && !hudTickScheduled) {
+            hudTickScheduled = true;
+            hudHandler.postDelayed(hudTick, 50);
+        }
+    }
+
+    private void clearHudState() {
+        synchronized (pendingHud) {
+            pendingHud.clear();
+        }
+        currentHud = null;
+        renderedPtsUs = 0;
+        statHudPackets = 0;
+        statHudErrors = 0;
+        statHudSeq = 0;
+        lastHudPacketMs = 0;
+        statHud = "等待 HUD（眼鏡需 r113+）";
+        hudHandler.post(new Runnable() {
+            @Override public void run() {
+                if (hudOverlay != null) hudOverlay.clear();
+            }
+        });
     }
 
     // ---- Worker ------------------------------------------------------------
@@ -845,6 +1035,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         private boolean reconnectForKeyframe;
         private volatile long headerDoneMs;
         private String watchdogReason;
+        // TS PTS (v13): video PES PTS queue aligned to access
+        // units, 33-bit unwrap shared with HUD PTS so both land on
+        // one microsecond timeline.
+        private final ArrayDeque<Long> videoPtsQueue = new ArrayDeque<>();
+        private long lastRawPts90 = -1;
+        private long ptsWrapOffset90;
+        private long lastVideoPtsUs;
 
         StreamDecoder(String pathLabel, boolean tsMode) {
             this.pathLabel = pathLabel;
@@ -858,6 +1055,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             statAudioPcmBytes = 0;
             statAudio = tsMode ? "等音訊幀" : "無聲（眼鏡需 r83+，按重新連線重試）";
             statVideoState = "等 keyframe";
+            clearHudState();
+            if (!tsMode) statHud = "無 HUD（裸串流，眼鏡需 r113+）";
             waitingKeyframe = true;
             parser = new AnnexBParser(new AnnexBParser.Listener() {
                 @Override
@@ -876,6 +1075,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 public void onAccessUnit(byte[] data, boolean keyframe,
                                          int temporalId) {
                     statAus++;
+                    long ptsUs = -1;
+                    if (tsMode) {
+                        Long queued = videoPtsQueue.poll();
+                        if (queued != null) {
+                            ptsUs = queued;
+                        } else if (lastVideoPtsUs > 0) {
+                            // Parser/demuxer misalignment guard: keep
+                            // the timeline monotonic instead of
+                            // jumping to nanoTime and breaking HUD
+                            // scheduling.
+                            ptsUs = lastVideoPtsUs + 8333;
+                        } else {
+                            ptsUs = 1000000;
+                        }
+                        lastVideoPtsUs = ptsUs;
+                    }
                     if (temporalId > statMaxTid) {
                         statMaxTid = temporalId;
                     }
@@ -907,7 +1122,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         }
                         return;
                     }
-                    if (feedCodec(data, keyframe)) {
+                    if (feedCodec(data, keyframe, ptsUs)) {
                         everFedVideo = true;
                         if (keyframe) {
                             waitingKeyframe = false;
@@ -944,6 +1159,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 public void onAudioData(byte[] data, int off, int len) {
                     adtsParser.feed(data, off, len);
                 }
+                @Override
+                public void onVideoPts(long pts90) {
+                    videoPtsQueue.add(unwrapPts90(pts90));
+                    while (videoPtsQueue.size() > 240) {
+                        videoPtsQueue.poll();
+                    }
+                }
+                @Override
+                public void onHudData(byte[] data, long pts90) {
+                    queueHudPacket(data,
+                            pts90 >= 0 ? unwrapPts90(pts90) : -1);
+                }
             });
             statQueueBytes = 0;
             statQueueOverflow = 0;
@@ -951,6 +1178,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 @Override public void run() { decoderLoop(); }
             }, "cx10-decoder");
             decoderThread.start();
+        }
+
+        /** 33-bit 90 kHz PTS -> microseconds, unwrapped in stream
+         *  order (video and HUD share the state). */
+        private long unwrapPts90(long raw90) {
+            if (lastRawPts90 >= 0
+                    && raw90 < lastRawPts90 - (1L << 32)) {
+                ptsWrapOffset90 += 1L << 33;
+            }
+            lastRawPts90 = raw90;
+            return (raw90 + ptsWrapOffset90) * 100 / 9;
         }
 
         /** Decoder thread: demux, feed codec, drain output/audio. */
@@ -1215,6 +1453,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             setStatus(String.format(Locale.US,
                     "%s %s  %s  session=%d\n%.1f Mbps  AU %.0f fps  餵入 %d  輸出 %.0f fps  顯示 %.0f fps  丟棄 %d  佇列 %dKB  峰值 %dKB  捨層 %d  tid峰值 %d  等待峰值 %dms  溢位 %d"
                             + "\n聲音 %s  音訊封包 %d  音訊幀 %d  音訊丟棄 %d"
+                            + "\nHUD %s  HUD封包 %d  HUD錯誤 %d"
                             + "\n上次錯誤：%s",
                     statVideoState, statSize, statNet, sessionCount,
                     statBytes * 8.0 / secs / 1e6,
@@ -1225,6 +1464,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     statFeedWaitMaxMs, statQueueOverflow,
                     audioDiag, demuxer.audioPackets,
                     statAudioFrames, statAudioDropped,
+                    statHud, statHudPackets, statHudErrors,
                     lastError));
         }
 
@@ -1291,7 +1531,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     /** Returns true if the access unit was queued to the decoder. */
-    private boolean feedCodec(byte[] data, boolean keyframe) {
+    private boolean feedCodec(byte[] data, boolean keyframe, long ptsUs) {
         if (codec == null || !codecStarted) {
             statDropped++;
             return false;
@@ -1340,8 +1580,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
             buf.clear();
             buf.put(data);
-            long ptsUs = System.nanoTime() / 1000;
-            codec.queueInputBuffer(idx, 0, data.length, ptsUs,
+            // TS mode stamps the stream PTS (v13) so output PTS can
+            // schedule HUD; raw fallback keeps arrival time.
+            long stampUs = ptsUs >= 0 ? ptsUs : System.nanoTime() / 1000;
+            codec.queueInputBuffer(idx, 0, data.length, stampUs,
                     keyframe ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
             statFed++;
             return true;
@@ -1376,6 +1618,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             int latest = -1;
+            long latestPtsUs = -1;
             while (true) {
                 int idx = codec.dequeueOutputBuffer(info, 0);
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -1392,6 +1635,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
                 if (idx < 0) break;
                 statOutput++;
+                latestPtsUs = info.presentationTimeUs;
                 if (latest >= 0) {
                     codec.releaseOutputBuffer(latest, false); // superseded
                     statDropped++;
@@ -1423,6 +1667,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
                 lastRenderMs = nowMs;
                 codec.releaseOutputBuffer(latest, true);
+                if (latestPtsUs >= 0) renderedPtsUs = latestPtsUs;
                 if (statRendered == 0) showBlackOverlay(false);
                 everRendered = true;
                 statRendered++;
@@ -1630,6 +1875,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 Math.round(vw * scale), Math.round(vh * scale), Gravity.CENTER);
         surfaceView.setLayoutParams(lp);
+        if (hudOverlay != null) {
+            hudOverlay.setLayoutParams(new FrameLayout.LayoutParams(
+                    Math.round(vw * scale), Math.round(vh * scale),
+                    Gravity.CENTER));
+        }
     }
 
     private void setStatus(final String text) {

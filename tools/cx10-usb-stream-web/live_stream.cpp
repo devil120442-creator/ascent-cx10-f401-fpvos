@@ -167,6 +167,16 @@ void LiveStreamSink::feed_audio(const uint8_t* data, size_t len, int /*port*/) {
     wake_.poke();
 }
 
+void LiveStreamSink::feed_hud(std::vector<uint8_t>&& packet,
+                              uint64_t capture_us) {
+    if (!enabled_.load() || !hud_viewer_.load() || packet.empty()) return;
+    std::lock_guard<bus::PiMutex> lk(hud_mu_);
+    hud_latest_.bytes = std::move(packet);
+    hud_latest_.capture_us = capture_us;
+    hud_latest_.feed_seq = ++hud_feed_seq_;
+    wake_.poke();
+}
+
 // ---- the server thread ------------------------------------------------------
 
 bool LiveStreamSink::send_all(int fd, const uint8_t* p, size_t n) {
@@ -234,7 +244,9 @@ int LiveStreamSink::serve(int client, int listen_fd) {
     resync_.store(false);
     viewer_.store(true);
     ts_viewer_.store(ts || mp4);  // both carry audio: cmd43 follows
+    hud_viewer_.store(ts);        // HUD rides /stream.ts only
     { std::lock_guard<bus::PiMutex> lk(audio_mu_); audio_queue_.clear(); }
+    { std::lock_guard<bus::PiMutex> lk(hud_mu_); hud_latest_ = HudPacket(); }
     keyframe_wanted_.store(true);
     printf("usb-stream: viewer connected, waiting for keyframe\n");
     fflush(stdout);
@@ -419,6 +431,31 @@ int LiveStreamSink::serve(int client, int listen_fd) {
         audio_frames++;
         return mux.audio(wrapped.data(), wrapped.size(), pts);
     };
+    // HUD (r113 source candidate): newest packet only, PTS from its
+    // capture time on the video timeline. Packets captured before
+    // the epoch (pre-keyframe) or already stale are dropped, never
+    // queued: the viewer draws HUD against the frame it belongs to,
+    // and a late HUD is worse than a skipped one.
+    uint64_t hud_sent_seq = 0, hud_packets = 0;
+    auto drain_hud = [&]() {
+        if (!ts || !keyed || !epoch_ms) return true;
+        HudPacket pkt;
+        {
+            std::lock_guard<bus::PiMutex> lk(hud_mu_);
+            if (hud_latest_.feed_seq == hud_sent_seq ||
+                hud_latest_.bytes.empty())
+                return true;
+            pkt = hud_latest_;
+        }
+        hud_sent_seq = pkt.feed_seq;
+        const uint64_t capture_ms = pkt.capture_us / 1000;
+        if (capture_ms < epoch_ms || now_ms() - capture_ms > 500)
+            return true;  // stale: skip, the next tick is 100 ms away
+        if (!mux.hud(pkt.bytes.data(), pkt.bytes.size(), pts90(capture_ms)))
+            return false;
+        hud_packets++;
+        return ts_flush();
+    };
     std::function<bool()> drain_audio = [&]() {
         if (!ts && !mp4) return true;
         for (;;) {
@@ -502,6 +539,7 @@ int LiveStreamSink::serve(int client, int listen_fd) {
             }
         }
         if (!drain_audio()) break;
+        if (!drain_hud()) break;
         // Dead viewer, case 2: client closed/reset (poll HUP/ERR, or
         // recv 0). Checked every loop, including while no pictures
         // flow -- the old code only noticed on a failed send.
@@ -644,11 +682,14 @@ int LiveStreamSink::serve(int client, int listen_fd) {
     }
     viewer_.store(false);
     ts_viewer_.store(false);
+    hud_viewer_.store(false);
     { std::lock_guard<bus::PiMutex> lk(audio_mu_); audio_queue_.clear(); }
+    { std::lock_guard<bus::PiMutex> lk(hud_mu_); hud_latest_ = HudPacket(); }
     if (mp4_mux) { MP4E_close(mp4_mux); mp4_h26x_write_close(&mp4_wr); }
-    if (ts || mp4) printf("usb-stream: %s audio frames %llu (fmt%d)\n",
+    if (ts || mp4) printf("usb-stream: %s audio frames %llu (fmt%d) hud packets %llu\n",
                    mp4 ? "fMP4" : "TS",
-                   (unsigned long long)audio_frames, audio_fmt);
+                   (unsigned long long)audio_frames, audio_fmt,
+                   (unsigned long long)hud_packets);
     while (ring_.pop(it)) it = Item();
     printf("usb-stream: viewer gone\n");
     fflush(stdout);

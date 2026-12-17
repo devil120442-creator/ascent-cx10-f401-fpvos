@@ -32,6 +32,10 @@ mkdir -p "$WORK/test"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
   src/com/cx10/usbstream/LoadShedder.java test/LoadShedderTest.java
 "$JAVA_HOME/bin/java" -cp "$WORK/test" LoadShedderTest
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
+  src/com/cx10/usbstream/HudData.java src/com/cx10/usbstream/TSDemuxer.java \
+  test/HudPacketTest.java
+"$JAVA_HOME/bin/java" -cp "$WORK/test" HudPacketTest
 
 mkdir -p "$WORK/classes" "$WORK/dex"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
@@ -40,7 +44,8 @@ mkdir -p "$WORK/classes" "$WORK/dex"
   $(find "$WORK/classes" -name '*.class')
 
 "$BT/aapt2" link -o "$WORK/unsigned.apk" -I "$AJAR" \
-  --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34
+  --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 \
+  -A assets
 cd "$WORK/dex" && zip -q "$WORK/unsigned.apk" classes.dex && cd - >/dev/null
 "$BT/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 
