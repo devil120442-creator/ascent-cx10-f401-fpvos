@@ -1,4 +1,4 @@
-/* CX10 USB gallery MTP responder (r102 candidate; r101 still auto-OFF: bcdDevice 0x010B is not valid BCD, kernel refused the write (see script header). r100 was Dot 19:47 review of r99:
+/* CX10 USB gallery MTP responder (r103 candidate; r102 user-confirmed working, r103 adds MSC composite for iPhone; r101 still auto-OFF: bcdDevice 0x010B is not valid BCD, kernel refused the write (see script header). r100 was Dot 19:47 review of r99:
  * first write was 8192+12, small files also stuck at 0%, and
  * early EOF could still answer OK with fewer bytes than declared).
  *
@@ -448,8 +448,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r102");
-    buf_str(b, "CX10-GALLERY-R102"); /* DeviceInfo serial only (not the USB descriptor serial) */
+    buf_str(b, "fpvOS r103");
+    buf_str(b, "CX10-GALLERY-R103"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
@@ -1074,7 +1074,15 @@ static bool write_descriptors(int ep0) {
     return ok;
 }
 
+int cx10_msc_main(int argc, char **argv);
 int main(int argc, char **argv) {
+    /* r103: one static binary serves both functions (partition
+     * headroom cannot hold a second static daemon). --msc runs
+     * the mass-storage responder for iPhone Files. */
+    if (argc > 1 && !strcmp(argv[1], "--msc")) {
+        argv[1] = argv[0];
+        return cx10_msc_main(argc - 1, argv + 1);
+    }
     const char *ffs_dir = "/run/ffs-mtp";
     const char *ready = "/run/cx10-usb-gallery.ready";
     const char *logfile = NULL;

@@ -1,7 +1,18 @@
 #!/bin/sh
-# CX10 USB gallery (r102 candidate): switch the USB gadget from
-# NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
-# ONLY the gallery (recordings) folder read-only, and back.
+# CX10 USB gallery (r103 candidate): switch the USB gadget from
+# NCM+ACM (USB network / SSH / live stream) to MTP+MSC composite,
+# exposing ONLY the gallery (recordings) folder read-only, and back.
+#
+# r103: iPhone support. iOS has no MTP host, but Files mounts USB
+# mass-storage volumes. The kernel has no mass-storage function
+# and exporting the SD block device would expose the whole card,
+# so a second FunctionFS daemon (cx10-gallery-msc) speaks
+# Bulk-Only Transport/SCSI serving a virtual read-only FAT32
+# volume containing only Gallery recordings. Windows sees both
+# MTP (proven r102) and the disk; iPhone ignores MTP and mounts
+# the disk. Identity PID 0x010D / CX10-GALLERY-R103 / bcdDevice
+# 0x0103 (valid BCD). MSC failure rolls back like MTP failure.
+# r102 user-confirmed working 2026-12-17 20:11 Taipei.
 #
 # r102: r101 still fell back OFF by itself (user 2026-12-17
 # 20:03 Taipei). Root cause found in the r100 test-v8 log
@@ -39,13 +50,17 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin
 g=/sys/kernel/config/usb_gadget/fpvos
 udc=/sys/class/udc/8000000.usb
 ffs_dir=/run/ffs-mtp
+ffs_msc_dir=/run/ffs-msc
 marker=/run/cx10-usb-gallery.on
 ready=/run/cx10-usb-gallery.ready
 pidfile=/run/cx10-usb-gallery.pid
+msc_pidfile=/run/cx10-usb-gallery-msc.pid
+msc_ready=/run/cx10-usb-gallery-msc.ready
 log=/run/cx10-usb-gallery.log
 plog=/persist/cx10-usb-gallery.log
 failfile=/run/cx10-usb-gallery.fail
 daemon=/usr/sbin/cx10-gallery-mtp
+msc_daemon=/usr/sbin/cx10-gallery-mtp
 saved=/run/cx10-usb-gallery.saved
 
 say() {
@@ -66,6 +81,16 @@ step() {
     name=$1; shift
     if "$@" >>"$log" 2>&1; then say "ok: $name"; return 0; fi
     say "FAIL: $name (rc=$?)"; return 1
+}
+kill_pidfile() {
+    [ -s "$1" ] || return 0
+    kill "$(cat "$1")" 2>/dev/null || true
+    i=0
+    while kill -0 "$(cat "$1")" 2>/dev/null && [ "$i" -lt 20 ]; do
+        sleep 0.1; i=$((i + 1))
+    done
+    kill -9 "$(cat "$1")" 2>/dev/null || true
+    rm -f "$1"
 }
 udc_state() {
     s=$(cat "$udc/state" 2>/dev/null || echo unknown)
@@ -124,20 +149,15 @@ restore_network() {
     # the watchdog can help, kill the daemon before unbind, wait
     # for usb0 with retries, log the verify result, and always
     # return 0 (best-effort rescue; watchdog + replug finish it).
-    rm -f "$marker" "$ready"
-    if [ -s "$pidfile" ]; then
-        kill "$(cat "$pidfile")" 2>/dev/null || true
-        i=0
-        while kill -0 "$(cat "$pidfile")" 2>/dev/null && [ "$i" -lt 20 ]; do
-            sleep 0.1; i=$((i + 1))
-        done
-        kill -9 "$(cat "$pidfile")" 2>/dev/null || true
-        rm -f "$pidfile"
-    fi
+    rm -f "$marker" "$ready" "$msc_ready"
+    kill_pidfile "$pidfile"
+    kill_pidfile "$msc_pidfile"
     unbind
-    rm -f "$g/configs/c.1/ffs.mtp"
+    rm -f "$g/configs/c.1/ffs.mtp" "$g/configs/c.1/ffs.msc"
     mountpoint -q "$ffs_dir" && umount "$ffs_dir" 2>/dev/null
+    mountpoint -q "$ffs_msc_dir" && umount "$ffs_msc_dir" 2>/dev/null
     rmdir "$g/functions/ffs.mtp" 2>/dev/null || true
+    rmdir "$g/functions/ffs.msc" 2>/dev/null || true
     echo 0x0104 > "$g/idProduct" 2>/dev/null || true
     # Restore the pre-gallery USB identity saved by start()
     # (r97 changed serial/bcdDevice so Windows would re-query
@@ -210,24 +230,27 @@ fail_at() {
 # FunctionFS mount/function/link) so a retry starts clean instead
 # of failing on EEXIST or a half-dead ep0 (r93).
 clean_stale() {
-    rm -f "$g/configs/c.1/ffs.mtp"
-    if [ -s "$pidfile" ]; then
-        kill "$(cat "$pidfile")" 2>/dev/null || true
-        sleep 1
-        kill -9 "$(cat "$pidfile")" 2>/dev/null || true
-        rm -f "$pidfile"
-    fi
+    rm -f "$g/configs/c.1/ffs.mtp" "$g/configs/c.1/ffs.msc"
+    kill_pidfile "$pidfile"
+    kill_pidfile "$msc_pidfile"
     if mountpoint -q "$ffs_dir" 2>/dev/null; then
         umount "$ffs_dir" 2>>"$log" || say "stale functionfs umount FAILED"
     fi
+    if mountpoint -q "$ffs_msc_dir" 2>/dev/null; then
+        umount "$ffs_msc_dir" 2>>"$log" || say "stale msc functionfs umount FAILED"
+    fi
     rmdir "$g/functions/ffs.mtp" 2>/dev/null || true
-    rm -f "$ready"
+    rmdir "$g/functions/ffs.msc" 2>/dev/null || true
+    rm -f "$ready" "$msc_ready"
 }
 
 start() {
     if [ -e "$marker" ] && [ -s "$pidfile" ] && \
        kill -0 "$(cat "$pidfile")" 2>/dev/null && \
-       [ -e "$g/configs/c.1/ffs.mtp" ]; then
+       [ -s "$msc_pidfile" ] && \
+       kill -0 "$(cat "$msc_pidfile")" 2>/dev/null && \
+       [ -e "$g/configs/c.1/ffs.mtp" ] && \
+       [ -e "$g/configs/c.1/ffs.msc" ]; then
         say "already on"; return 0
     fi
     # Stale marker from a failed OFF/rollback must not trap ON
@@ -235,10 +258,11 @@ start() {
     rm -f "$marker"
     rm -f "$failfile"
     [ -x "$daemon" ] || { say "daemon $daemon missing"; return 1; }
+    [ -x "$msc_daemon" ] || { say "daemon $msc_daemon missing"; return 1; }
     [ -d "$g" ] || { say "gadget $g missing"; return 1; }
     grep -q ' /mnt/sd ' /proc/mounts || { echo "no-sd" > "$failfile"; say "no SD card mounted"; return 1; }
     dir=$(gallery_dir) || { echo "no-gallery-dir" > "$failfile"; say "no gallery folder on card"; return 1; }
-    say "starting MTP gallery: $dir (read-only)"
+    say "starting MTP+MSC gallery: $dir (read-only)"
     udc_state
     # Marker first: the replug watchdog skips rebinding while it exists.
     : > "$marker"
@@ -272,6 +296,31 @@ start() {
     if ! step "link ffs.mtp into config" ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/ffs.mtp"; then
         fail_at "link-ffs.mtp"; return 1
     fi
+    # MSC function for iPhone Files (r103): second FunctionFS
+    # daemon, virtual FAT32 read-only volume, Gallery only.
+    mkdir -p "$ffs_msc_dir" || { fail_at "mkdir-ffs-msc-dir"; return 1; }
+    if ! step "mkdir ffs.msc" mkdir "$g/functions/ffs.msc"; then
+        fail_at "mkdir-ffs.msc"; return 1
+    fi
+    if ! step "mount msc functionfs" mount -t functionfs msc "$ffs_msc_dir"; then
+        fail_at "mount-msc-functionfs"; return 1
+    fi
+    say "ffs msc dir: $(ls "$ffs_msc_dir" 2>/dev/null | tr '\n' ' ')"
+    rm -f "$msc_ready"
+    "$msc_daemon" --msc --gallery "$dir" --ffs "$ffs_msc_dir" --ready "$msc_ready" \
+        --log "$dlog" >>"$log" 2>&1 &
+    echo $! > "$msc_pidfile"
+    say "msc daemon pid $(cat "$msc_pidfile")"
+    i=0
+    while [ ! -e "$msc_ready" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    if [ ! -e "$msc_ready" ] || ! kill -0 "$(cat "$msc_pidfile")" 2>/dev/null; then
+        say "FAIL: msc daemon not ready (ready=$([ -e "$msc_ready" ] && echo yes || echo no))"
+        fail_at "msc-daemon-ready"; return 1
+    fi
+    say "ok: msc daemon ready"
+    if ! step "link ffs.msc into config" ln -s "$g/functions/ffs.msc" "$g/configs/c.1/ffs.msc"; then
+        fail_at "link-ffs.msc"; return 1
+    fi
     # Fresh identity (r97, see header): save originals for OFF.
     # Never overwrite an existing backup (Dot 19:28): if a previous
     # OFF failed to restore, the current values are the gallery
@@ -282,17 +331,17 @@ start() {
         { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
           echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
     fi
-    echo 0x010c > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R102 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x010d > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R103 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
     # bcdDevice must be valid BCD (nibbles 0-9); 0x010A/0x010B
     # writes are refused by the kernel (r100/r101 auto-OFF).
-    echo 0x0102 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x0103 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
     echo "Ascent Goggles Gallery" > "$g/strings/0x409/product" || true
     ensure_os_desc
-    if ! step "bind MTP gadget" bind; then
+    if ! step "bind MTP+MSC gadget" bind; then
         fail_at "bind"; return 1
     fi
     soft_reconnect
@@ -309,25 +358,27 @@ start() {
     ok=1
     [ "$(cat "$g/UDC" 2>/dev/null)" = "8000000.usb" ] || { say "verify FAIL: UDC not bound"; ok=0; }
     [ -e "$g/configs/c.1/ffs.mtp" ] || { say "verify FAIL: ffs.mtp link missing"; ok=0; }
+    [ -e "$g/configs/c.1/ffs.msc" ] || { say "verify FAIL: ffs.msc link missing"; ok=0; }
     [ ! -e "$g/configs/c.1/ncm.usb0" ] || { say "verify FAIL: ncm still linked"; ok=0; }
     pid=$(cat "$g/idProduct" 2>/dev/null)
     say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null) serial=$(cat "$g/strings/0x409/serialnumber" 2>/dev/null) bcdDevice=$(cat "$g/bcdDevice" 2>/dev/null)"
-    # configfs readback is lowercase hex (0x010c); normalise case
+    # configfs readback is lowercase hex (0x010d); normalise case
     # before comparing (r100 matched *010A* and always rolled back).
     pid_lc=$(printf %s "$pid" | tr 'A-F' 'a-f')
-    [ "$pid_lc" = "0x010c" ] || { say "verify FAIL: idProduct not 0x010c (read $pid)"; ok=0; }
+    [ "$pid_lc" = "0x010d" ] || { say "verify FAIL: idProduct not 0x010d (read $pid)"; ok=0; }
     # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
     # write would silently reuse a cached Windows identity.
-    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R102" ] || { say "verify FAIL: serial not CX10-GALLERY-R102"; ok=0; }
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R103" ] || { say "verify FAIL: serial not CX10-GALLERY-R103"; ok=0; }
     bcd=$(cat "$g/bcdDevice" 2>/dev/null)
     bcd_lc=$(printf %s "$bcd" | tr 'A-F' 'a-f')
-    [ "$bcd_lc" = "0x0102" ] || { say "verify FAIL: bcdDevice not 0x0102 (read $bcd)"; ok=0; }
+    [ "$bcd_lc" = "0x0103" ] || { say "verify FAIL: bcdDevice not 0x0103 (read $bcd)"; ok=0; }
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
+    kill -0 "$(cat "$msc_pidfile")" 2>/dev/null || { say "verify FAIL: msc daemon died after bind"; ok=0; }
     udc_state
     if [ "$ok" != 1 ]; then
         fail_at "verify"; return 1
     fi
-    say "MTP gallery up (verified bound; USB network is down until OFF)"
+    say "MTP+MSC gallery up (verified bound; USB network is down until OFF)"
     return 0
 }
 
@@ -336,10 +387,11 @@ stop() {
     # state is present, not only when the marker survived, and
     # restore_network itself never returns failure to the menu.
     if [ ! -e "$marker" ] && [ ! -e "$g/configs/c.1/ffs.mtp" ] && \
-       [ ! -s "$pidfile" ]; then
+       [ ! -e "$g/configs/c.1/ffs.msc" ] && \
+       [ ! -s "$pidfile" ] && [ ! -s "$msc_pidfile" ]; then
         say "already off"; return 0
     fi
-    say "stopping MTP gallery"
+    say "stopping MTP+MSC gallery"
     restore_network
     return 0
 }
