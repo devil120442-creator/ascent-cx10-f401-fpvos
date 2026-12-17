@@ -1,5 +1,12 @@
 #!/bin/sh
-# CX10 USB gallery (r106 candidate): r105 log 20:46 composite
+# CX10 USB gallery (r107 candidate): r106 log 20:53 ep0 thread
+# worked (GetMaxLUN write=1, INQUIRY OK) but Windows then sent
+# MSC READ FORMAT CAPACITIES 0x23, daemon refused it, disk
+# probe stopped, no disk/Explorer device; MTP only 4 probe ops.
+# r107 implements 0x23 (Linux f_mass_storage format) + Dot
+# 20:52 ready/sync fixes. Identity PID 0x0111 /
+# CX10-GALLERY-R107 / bcdDevice 0x0107 (valid BCD).
+# r106 candidate: r105 log 20:46 composite
 # enumerated (MI_00 WPD + MI_01 USBSTOR OK, GUID registered)
 # but Explorer no device, MTP zero ops/ep0 undrained, MSC no
 # GetMaxLUN/CBW, no disk. Daemons now run ep0 on its own
@@ -350,11 +357,11 @@ start() {
         { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
           echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
     fi
-    echo 0x0110 > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R106 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x0111 > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R107 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
     # bcdDevice must be valid BCD (nibbles 0-9); 0x010A/0x010B
     # writes are refused by the kernel (r100/r101 auto-OFF).
-    echo 0x0106 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x0107 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -384,13 +391,13 @@ start() {
     # configfs readback is lowercase hex (0x010f); normalise case
     # before comparing (r100 matched *010A* and always rolled back).
     pid_lc=$(printf %s "$pid" | tr 'A-F' 'a-f')
-    [ "$pid_lc" = "0x0110" ] || { say "verify FAIL: idProduct not 0x0110 (read $pid)"; ok=0; }
+    [ "$pid_lc" = "0x0111" ] || { say "verify FAIL: idProduct not 0x0111 (read $pid)"; ok=0; }
     # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
     # write would silently reuse a cached Windows identity.
-    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R106" ] || { say "verify FAIL: serial not CX10-GALLERY-R106"; ok=0; }
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R107" ] || { say "verify FAIL: serial not CX10-GALLERY-R107"; ok=0; }
     bcd=$(cat "$g/bcdDevice" 2>/dev/null)
     bcd_lc=$(printf %s "$bcd" | tr 'A-F' 'a-f')
-    [ "$bcd_lc" = "0x0106" ] || { say "verify FAIL: bcdDevice not 0x0106 (read $bcd)"; ok=0; }
+    [ "$bcd_lc" = "0x0107" ] || { say "verify FAIL: bcdDevice not 0x0107 (read $bcd)"; ok=0; }
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     kill -0 "$(cat "$msc_pidfile")" 2>/dev/null || { say "verify FAIL: msc daemon died after bind"; ok=0; }
     udc_state

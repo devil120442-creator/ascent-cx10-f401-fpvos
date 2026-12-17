@@ -1,4 +1,15 @@
-/* CX10 USB gallery mass-storage responder (r106 candidate:
+/* CX10 USB gallery mass-storage responder (r107 candidate:
+ * r106 log 2026-12-17 20:53: ep0 thread worked -- GetMaxLUN
+ * write=1, INQUIRY x2 OK -- then Windows sent READ FORMAT
+ * CAPACITIES (0x23, xfer=252), we answered unsupported/invalid
+ * opcode status=1, host never sent REQUEST SENSE / READ
+ * CAPACITY / READ, no disk/volume, Explorer no device; MTP got
+ * only the 4 driver-probe ops (1002/1001/9801/1014), shell
+ * never opened storage. r107 implements 0x23 exactly like
+ * Linux f_mass_storage do_read_format_capacities. Dot 20:52:
+ * pthread_create failure must not still write ready, and the
+ * sense triple needs real synchronisation (mutex), not
+ * volatile. r106 candidate:
  * r105 log 2026-12-17 20:46: Windows enumerated MI_01 USBSTOR
  * status=OK, this daemon drained BIND/ENABLE promptly, yet no
  * GetMaxLUN SETUP and no CBW ever arrived and no disk/volume
@@ -117,7 +128,11 @@ static uint8_t *g_gallery_dir = NULL;    /* g_dir_clusters clusters */
 static uint32_t g_free_clusters;
 
 static int g_in = -1, g_out = -1, g_ep0 = -1;
-static volatile uint8_t g_sense_key = 0, g_sense_asc = 0, g_sense_ascq = 0;
+/* Dot 20:52: sense is written by the bulk loop and cleared by
+ * the ep0 thread (BOT reset / DISABLE); guard the triple with
+ * a mutex so REQUEST SENSE never reads a torn combination. */
+static pthread_mutex_t g_sense_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_sense_key = 0, g_sense_asc = 0, g_sense_ascq = 0;
 
 static bool write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = buf;
@@ -463,7 +478,9 @@ static bool read_sector(uint32_t lba, uint8_t *out) {
 
 /* ---------- SCSI / BOT ---------- */
 static void set_sense(uint8_t key, uint8_t asc, uint8_t ascq) {
+    pthread_mutex_lock(&g_sense_lock);
     g_sense_key = key; g_sense_asc = asc; g_sense_ascq = ascq;
+    pthread_mutex_unlock(&g_sense_lock);
 }
 static bool send_data(const uint8_t *buf, uint32_t n) {
     while (n) {
@@ -511,7 +528,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
                 *residue = xfer - n;
                 return 0;
             } else if (cb[2] == 0x80) {
-                const char *serial = "CX10-GALLERY-R106";
+                const char *serial = "CX10-GALLERY-R107";
                 size_t sl = strlen(serial);
                 buf[3] = (uint8_t)sl;
                 memcpy(buf + 4, serial, sl);
@@ -524,7 +541,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             } else if (cb[2] == 0x83) {
                 buf[3] = 20;
                 buf[4] = 0x02; buf[5] = 0x01; buf[7] = 16;
-                memcpy(buf + 8, "CX10-GALLERY-R106", 16);
+                memcpy(buf + 8, "CX10-GALLERY-R107", 16);
                 uint32_t n = 24;
                 if (n > alloc) n = alloc;
                 if (n > xfer) n = xfer;
@@ -571,16 +588,39 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
         uint8_t alloc = cb[4];
         memset(buf, 0, 18);
         buf[0] = 0x70;
+        pthread_mutex_lock(&g_sense_lock);
         buf[2] = g_sense_key;
-        buf[7] = 10;
         buf[12] = g_sense_asc;
         buf[13] = g_sense_ascq;
+        pthread_mutex_unlock(&g_sense_lock);
+        buf[7] = 10;
         uint32_t n = 18;
         if (n > alloc) n = alloc;
         if (n > xfer) n = xfer;
         if (!send_data(buf, n)) return 1;
         *residue = xfer - n;
         set_sense(0, 0, 0);
+        return 0;
+    }
+    case 0x23: { /* READ FORMAT CAPACITIES */
+        /* r106 log: Windows asks this right after INQUIRY
+         * (xfer=252); answering invalid-opcode ended the disk
+         * probe -- no REQUEST SENSE, no READ CAPACITY, no disk.
+         * Reply exactly like Linux f_mass_storage
+         * do_read_format_capacities: header list length 8, one
+         * Current/Maximum descriptor (number of blocks,
+         * descriptor code 0x02 formatted media, block length). */
+        uint16_t alloc = be16(cb + 7);
+        memset(buf, 0, 12);
+        buf[3] = 8;             /* capacity list length */
+        put_be32(buf + 4, g_total_sectors);
+        put_be32(buf + 8, SECTOR);
+        buf[8] = 0x02;          /* formatted media */
+        uint32_t n = 12;
+        if (n > alloc) n = alloc;
+        if (n > xfer) n = xfer;
+        if (!send_data(buf, n)) return 1;
+        *residue = xfer - n;
         return 0;
     }
     case 0x25: { /* READ CAPACITY(10) */
@@ -910,7 +950,7 @@ int main(int argc, char **argv) {
         int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
     }
-    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r106)\n", g_gallery, ffs_dir);
+    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r107)\n", g_gallery, ffs_dir);
     if (!scan_gallery() || !build_volume()) {
         fprintf(stderr, "cx10-gallery-msc: gallery scan/volume build failed\n");
         return 1;
@@ -933,10 +973,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cx10-gallery-msc: WARN O_NONBLOCK bulk OUT failed (%s)\n",
                 strerror(errno));
     pthread_t ep0_tid;
-    if (pthread_create(&ep0_tid, NULL, ep0_thread, NULL) == 0)
-        pthread_detach(ep0_tid);
-    else
-        fprintf(stderr, "cx10-gallery-msc: WARN ep0 thread create failed\n");
+    if (pthread_create(&ep0_tid, NULL, ep0_thread, NULL) != 0) {
+        /* Dot 20:52: without the ep0 thread GetMaxLUN is never
+         * answered; do not write ready and fake ON. */
+        fprintf(stderr, "cx10-gallery-msc: ep0 thread create failed, exiting before ready\n");
+        return 1;
+    }
+    pthread_detach(ep0_tid);
     fprintf(stderr, "cx10-gallery-msc: endpoints open, serving %d files read-only\n", g_nfiles);
     int rfd = open(ready, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (rfd >= 0) { dprintf(rfd, "%d\n", (int)getpid()); close(rfd); }
@@ -1028,6 +1071,30 @@ int main(void) {
           "INQUIRY removable CX10");
     uint8_t cb_tur[6] = {0x00,0,0,0,0,0};
     CHECK(bot(cb_tur, 6, 0, true, NULL, NULL) == 0, "TEST UNIT READY");
+    /* Windows probes READ FORMAT CAPACITIES (0x23, alloc 252)
+     * right after INQUIRY; r106 answered invalid opcode and the
+     * disk probe stopped there. */
+    uint8_t cb_rfc[10] = {0x23,0,0,0,0,0,0,0,252,0};
+    memset(buf, 0xAA, 252);
+    /* Server sends 12 of the 252 requested; CSW residue must be
+     * 240 (bot() reads a full xfer, so do this one by hand). */
+    {
+        uint8_t cbw[31]; memset(cbw, 0, sizeof cbw);
+        put32(cbw, 0x43425355u); put32(cbw + 4, g_tag);
+        put32(cbw + 8, 252); cbw[12] = 0x80; cbw[14] = 10;
+        memcpy(cbw + 15, cb_rfc, 10);
+        CHECK(write_all(g_test_fd, cbw, sizeof cbw), "RFC CBW sent");
+        CHECK(read_all(g_test_fd, buf, 12), "RFC 12-byte data phase");
+        uint8_t csw[13];
+        CHECK(read_all(g_test_fd, csw, sizeof csw) &&
+              get32(csw) == 0x53425355u && get32(csw + 4) == g_tag &&
+              get32(csw + 8) == 240 && csw[12] == 0,
+              "RFC CSW ok residue 240");
+        g_tag++;
+    }
+    CHECK(buf[3] == 8 && be32(buf + 4) == g_total_sectors &&
+          buf[8] == 0x02 && ((buf[9] << 16) | (buf[10] << 8) | buf[11]) == 512,
+          "READ FORMAT CAPACITIES formatted media");
     uint8_t cb_cap[10] = {0x25,0,0,0,0,0,0,0,0,0};
     CHECK(bot(cb_cap, 10, 8, true, NULL, buf) == 0 &&
           be32(buf) == g_total_sectors - 1 && be32(buf + 4) == 512,

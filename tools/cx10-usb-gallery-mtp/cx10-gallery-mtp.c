@@ -1,4 +1,13 @@
-/* CX10 USB gallery MTP responder (r106 candidate: r105 log
+/* CX10 USB gallery MTP responder (r107 candidate: r106 log
+ * 2026-12-17 20:53 showed the ep0 thread working (MSC
+ * GetMaxLUN write=1, INQUIRY OK) but Windows then sent MSC
+ * READ FORMAT CAPACITIES 0x23, we refused it, and the disk
+ * probe stopped -- no disk/volume, Explorer no device; this
+ * daemon got only the 4 WPD driver-probe ops and the shell
+ * never opened storage. r107 implements 0x23 in the MSC
+ * daemon; here: Dot 20:52 pthread_create failure exits before
+ * ready (no fake ON) and session/cancel become C11 atomics
+ * instead of volatile. r106 candidate: r105 log
  * 2026-12-17 20:46 showed Windows enumerating the composite
  * (MI_00 WPD + MI_01 USBSTOR, DeviceInterfaceGUID registered)
  * yet Explorer showed no device and this daemon logged ZERO
@@ -50,6 +59,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -108,12 +118,14 @@ static char g_gallery[PATH_MAX];
 static Object g_objects[MAX_OBJECTS];
 static int g_nobjects = 0;
 static uint32_t g_next_handle = 2;
-static volatile bool g_session_open = false;
+/* Dot 20:52: ep0 thread touches session/cancel; use atomics,
+ * not volatile, so the bulk loop sees defined values. */
+static _Atomic bool g_session_open = false;
 static uint32_t g_session_id = 0;
 static char g_sync_partner[128] = "";
 static char g_friendly_name[128] = "Ascent Goggles Gallery";
 static volatile sig_atomic_t g_stop = 0;
-static volatile bool g_cancel = false;
+static _Atomic bool g_cancel = false;
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
@@ -496,8 +508,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r106");
-    buf_str(b, "CX10-GALLERY-R106"); /* DeviceInfo serial only (not the USB descriptor serial) */
+    buf_str(b, "fpvOS r107");
+    buf_str(b, "CX10-GALLERY-R107"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
@@ -1173,10 +1185,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cx10-gallery-mtp: WARN O_NONBLOCK bulk OUT failed (%s)\n",
                 strerror(errno));
     pthread_t ep0_tid;
-    if (pthread_create(&ep0_tid, NULL, ep0_thread, NULL) == 0)
-        pthread_detach(ep0_tid);
-    else
-        fprintf(stderr, "cx10-gallery-mtp: WARN ep0 thread create failed\n");
+    if (pthread_create(&ep0_tid, NULL, ep0_thread, NULL) != 0) {
+        /* Dot 20:52: without the ep0 thread GetDeviceStatus is
+         * never answered; do not write ready and fake ON. */
+        fprintf(stderr, "cx10-gallery-mtp: ep0 thread create failed, exiting before ready\n");
+        return 1;
+    }
+    pthread_detach(ep0_tid);
     fprintf(stderr, "cx10-gallery-mtp: endpoints open in=%d out=%d int=%d\n",
             g_in, g_out, ep_int);
     scan_gallery();
