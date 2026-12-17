@@ -1,4 +1,16 @@
-/* CX10 USB gallery MTP responder (r104 candidate; r103 auto-OFF (MSC descriptors split writes, see MSC header); r102 user-confirmed working, r103 added MSC composite for iPhone; r101 still auto-OFF: bcdDevice 0x010B is not valid BCD, kernel refused the write (see script header). r100 was Dot 19:47 review of r99:
+/* CX10 USB gallery MTP responder (r106 candidate: r105 log
+ * 2026-12-17 20:46 showed Windows enumerating the composite
+ * (MI_00 WPD + MI_01 USBSTOR, DeviceInterfaceGUID registered)
+ * yet Explorer showed no device and this daemon logged ZERO
+ * ops and no ep0 BIND/ENABLE during ON -- ENABLE only drained
+ * at switch OFF. The MSC daemon logged bulk OUT revents=1
+ * have=0 before bind: FunctionFS bulk OUT polls readable
+ * before enable, so this daemon's blocking bulk read() after
+ * a spurious POLLIN hung for the whole ON period and ep0
+ * (GetDeviceStatus) was never serviced. Dot 20:45: O_NONBLOCK
+ * alone does not guarantee FunctionFS reads never wait; ep0
+ * needs independent handling. r106: dedicated ep0 thread +
+ * bulk OUT O_NONBLOCK container assembly. r104 candidate; r103 auto-OFF (MSC descriptors split writes, see MSC header); r102 user-confirmed working, r103 added MSC composite for iPhone; r101 still auto-OFF: bcdDevice 0x010B is not valid BCD, kernel refused the write (see script header). r100 was Dot 19:47 review of r99:
  * first write was 8192+12, small files also stuck at 0%, and
  * early EOF could still answer OK with fewer bytes than declared).
  *
@@ -36,6 +48,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -95,12 +108,12 @@ static char g_gallery[PATH_MAX];
 static Object g_objects[MAX_OBJECTS];
 static int g_nobjects = 0;
 static uint32_t g_next_handle = 2;
-static bool g_session_open = false;
+static volatile bool g_session_open = false;
 static uint32_t g_session_id = 0;
 static char g_sync_partner[128] = "";
 static char g_friendly_name[128] = "Ascent Goggles Gallery";
 static volatile sig_atomic_t g_stop = 0;
-static bool g_cancel = false;
+static volatile bool g_cancel = false;
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
@@ -244,7 +257,18 @@ static bool read_all(int fd, void *buf, size_t n) {
     uint8_t *p = buf;
     while (n) {
         ssize_t r = read(fd, p, n);
-        if (r < 0) { if (errno == EINTR && !g_stop) continue; return false; }
+        if (r < 0) {
+            if (errno == EINTR && !g_stop) continue;
+            /* r106: bulk OUT is O_NONBLOCK (spurious POLLIN before
+             * enable must not hang the daemon; ep0 has its own
+             * thread, so waiting here cannot starve control). */
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop) {
+                struct pollfd pfd = { .fd = fd, .events = POLLIN };
+                poll(&pfd, 1, 500);
+                continue;
+            }
+            return false;
+        }
         if (r == 0) return false;
         p += r; n -= (size_t)r;
     }
@@ -314,6 +338,15 @@ static void poll_ep0(int timeout_ms) {
                     ? names[ev.type] : "?", ev.type);
     }
 }
+/* r106: ep0 runs on its own thread (Dot 20:45). FunctionFS
+ * synchronous bulk reads can wait in the kernel regardless of
+ * O_NONBLOCK, and bulk OUT polls readable before enable; the
+ * main thread must never be the only ep0 reader. */
+static void *ep0_thread(void *arg) {
+    (void)arg;
+    while (!g_stop) poll_ep0(500);
+    return NULL;
+}
 #else
 static void poll_ep0(int timeout_ms) { (void)timeout_ms; }
 #endif
@@ -376,8 +409,23 @@ static ssize_t read_container(uint8_t *buf, size_t cap) {
         have = take;
     }
     if (have < 12) {
-        ssize_t n = read(g_in, buf + have, cap - have);
-        if (n < 0) { if (errno == EINTR && !g_stop) return read_container(buf, cap); return -1; }
+        ssize_t n;
+        for (;;) {
+            n = read(g_in, buf + have, cap - have);
+            if (n >= 0) break;
+            if (errno == EINTR && !g_stop) continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop) {
+                /* Spurious readable before enable (r105): wait for
+                 * real data; ep0 thread keeps control alive. */
+                struct pollfd pfd = { .fd = g_in, .events = POLLIN };
+                int pr = poll(&pfd, 1, 500);
+                if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR)) &&
+                    !(pfd.revents & POLLIN))
+                    return -1;
+                continue;
+            }
+            return -1;
+        }
         if (n == 0 && have == 0) return -1;
         have += (size_t)n;
         if (have < 12) {
@@ -448,8 +496,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r104");
-    buf_str(b, "CX10-GALLERY-R104"); /* DeviceInfo serial only (not the USB descriptor serial) */
+    buf_str(b, "fpvOS r106");
+    buf_str(b, "CX10-GALLERY-R106"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
@@ -580,8 +628,7 @@ static int64_t send_file_data(uint16_t code, uint32_t txn, const Object *o,
             (unsigned long long)avail);
     bool first = true;
     while (left || first) {
-        poll_ep0(0);
-        if (g_cancel || g_stop) break;
+        if (g_cancel || g_stop) break; /* ep0 thread sets g_cancel */
         /* Dot 19:47: if 8 KiB is a total-write cap, the first write
          * must include the 12-byte header in the budget: first data
          * chunk is at most BULK_CHUNK-12, total write <= 8192. */
@@ -875,7 +922,6 @@ static bool serve(void) {
         int nfds = g_ep0 >= 0 ? 2 : 1;
         int r = g_pend_len >= 12 ? 1 : poll(pfds, nfds, 1000);
         if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (nfds == 2 && (pfds[1].revents & POLLIN)) poll_ep0(0);
         if (g_pend_len < 12 && !(pfds[0].revents & POLLIN)) {
             if (pfds[0].revents & (POLLHUP | POLLERR)) {
 #ifdef HOST_TEST
@@ -885,7 +931,6 @@ static bool serve(void) {
                     fprintf(stderr, "cx10-gallery-mtp: host gone, session reset\n");
                 g_session_open = false;
                 clear_pushback();
-                poll_ep0(200);
                 continue;
 #endif
             }
@@ -901,7 +946,6 @@ static bool serve(void) {
                     strerror(errno));
             g_session_open = false;
             clear_pushback();
-            poll_ep0(200);
             continue;
 #endif
         }
@@ -916,7 +960,6 @@ static bool serve(void) {
 #else
             g_session_open = false;
             clear_pushback();
-            poll_ep0(200);
             continue;
 #endif
         }
@@ -934,7 +977,6 @@ static bool serve(void) {
             fprintf(stderr, "cx10-gallery-mtp: transport failed on op %04x, session reset\n", code);
             g_session_open = false;
             clear_pushback();
-            poll_ep0(200);
             continue;
 #endif
         }
@@ -1125,6 +1167,16 @@ int main(int argc, char **argv) {
     int ep_int = open(path, O_RDWR | O_CLOEXEC);
     if (ep_int < 0) perror("open ep3 (interrupt IN)");
     if (g_in < 0 || g_out < 0 || ep_int < 0) return 1;
+    /* r106: bulk OUT non-blocking + independent ep0 thread. */
+    int fl = fcntl(g_in, F_GETFL, 0);
+    if (fl < 0 || fcntl(g_in, F_SETFL, fl | O_NONBLOCK) < 0)
+        fprintf(stderr, "cx10-gallery-mtp: WARN O_NONBLOCK bulk OUT failed (%s)\n",
+                strerror(errno));
+    pthread_t ep0_tid;
+    if (pthread_create(&ep0_tid, NULL, ep0_thread, NULL) == 0)
+        pthread_detach(ep0_tid);
+    else
+        fprintf(stderr, "cx10-gallery-mtp: WARN ep0 thread create failed\n");
     fprintf(stderr, "cx10-gallery-mtp: endpoints open in=%d out=%d int=%d\n",
             g_in, g_out, ep_int);
     scan_gallery();

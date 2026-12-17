@@ -1,4 +1,12 @@
-/* CX10 USB gallery mass-storage responder (r105 candidate).
+/* CX10 USB gallery mass-storage responder (r106 candidate:
+ * r105 log 2026-12-17 20:46: Windows enumerated MI_01 USBSTOR
+ * status=OK, this daemon drained BIND/ENABLE promptly, yet no
+ * GetMaxLUN SETUP and no CBW ever arrived and no disk/volume
+ * appeared; the MTP side logged zero ops with ep0 undrained
+ * (see MTP header). Dot 20:45: O_NONBLOCK does not guarantee
+ * FunctionFS synchronous reads never wait in-kernel; ep0 needs
+ * independent handling. r106: dedicated ep0 thread in both
+ * daemons, bulk loops never touch ep0. r105 candidate.
  * r105: r104 enumerated on Windows (MI_00 WPD + MI_01 USBSTOR
  * both status=OK) yet Explorer showed no device (user 20:39,
  * test log 20:37). Daemon evidence: MTP got only 4 driver-probe
@@ -58,6 +66,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -108,7 +117,7 @@ static uint8_t *g_gallery_dir = NULL;    /* g_dir_clusters clusters */
 static uint32_t g_free_clusters;
 
 static int g_in = -1, g_out = -1, g_ep0 = -1;
-static uint8_t g_sense_key = 0, g_sense_asc = 0, g_sense_ascq = 0;
+static volatile uint8_t g_sense_key = 0, g_sense_asc = 0, g_sense_ascq = 0;
 
 static bool write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = buf;
@@ -130,12 +139,9 @@ static bool read_all(int fd, void *buf, size_t n) {
              * starve ep0; data-out drain waits here instead,
              * still servicing ep0 while it waits. */
             if ((errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop) {
-                struct pollfd pfds[2] = {
-                    { .fd = fd, .events = POLLIN },
-                    { .fd = g_ep0, .events = POLLIN },
-                };
-                poll(pfds, g_ep0 >= 0 ? 2 : 1, 500);
-                if (g_ep0 >= 0) while (poll_ep0(0)) { }
+                /* ep0 has its own thread (r106); wait for bulk. */
+                struct pollfd pfd = { .fd = fd, .events = POLLIN };
+                poll(&pfd, 1, 500);
                 continue;
             }
             return false;
@@ -505,7 +511,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
                 *residue = xfer - n;
                 return 0;
             } else if (cb[2] == 0x80) {
-                const char *serial = "CX10-GALLERY-R104";
+                const char *serial = "CX10-GALLERY-R106";
                 size_t sl = strlen(serial);
                 buf[3] = (uint8_t)sl;
                 memcpy(buf + 4, serial, sl);
@@ -518,7 +524,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             } else if (cb[2] == 0x83) {
                 buf[3] = 20;
                 buf[4] = 0x02; buf[5] = 0x01; buf[7] = 16;
-                memcpy(buf + 8, "CX10-GALLERY-R104", 16);
+                memcpy(buf + 8, "CX10-GALLERY-R106", 16);
                 uint32_t n = 24;
                 if (n > alloc) n = alloc;
                 if (n > xfer) n = xfer;
@@ -775,6 +781,12 @@ static bool poll_ep0(int timeout_ms) {
         return true;
     }
 }
+/* r106: independent ep0 thread (Dot 20:45). */
+static void *ep0_thread(void *arg) {
+    (void)arg;
+    while (!g_stop) poll_ep0(500);
+    return NULL;
+}
 #else
 static bool poll_ep0(int timeout_ms) { (void)timeout_ms; return false; }
 #endif
@@ -790,15 +802,12 @@ static void serve(void) {
     size_t have = 0;
     int last_revents = 0;
     while (!g_stop) {
-        struct pollfd pfds[2] = {
+        struct pollfd pfds[1] = {
             { .fd = g_in, .events = POLLIN },
-            { .fd = g_ep0, .events = POLLIN },
         };
-        int nfds = g_ep0 >= 0 ? 2 : 1;
+        int nfds = 1; /* ep0 thread owns control (r106) */
         int r = poll(pfds, nfds, 500);
         if (r < 0) { if (errno == EINTR) continue; break; }
-        if (nfds == 2)
-            while (poll_ep0(0)) { }
         if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR)))
             continue;
         if (pfds[0].revents != last_revents) {
@@ -811,9 +820,7 @@ static void serve(void) {
             /* Poll said readable but no CBW bytes (endpoint not
              * yet enabled / host gone): do not spin, ep0 above
              * still gets serviced every 500 ms iteration. */
-            struct pollfd waitfd = { .fd = g_ep0, .events = POLLIN };
-            if (nfds == 2) poll(&waitfd, 1, 100);
-            else poll(NULL, 0, 100);
+            poll(NULL, 0, 100);
             continue;
         }
         if (n <= 0) {
@@ -825,7 +832,6 @@ static void serve(void) {
                         n, n < 0 ? errno : 0, have);
             have = 0;
             set_sense(0, 0, 0);
-            while (poll_ep0(0)) { }
             poll(NULL, 0, 100);
             continue;
 #endif
@@ -839,7 +845,6 @@ static void serve(void) {
 #else
             fprintf(stderr, "cx10-gallery-msc: host gone, session reset\n");
             set_sense(0, 0, 0);
-            while (poll_ep0(0)) { }
 #endif
         }
     }
@@ -905,7 +910,7 @@ int main(int argc, char **argv) {
         int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
     }
-    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r105)\n", g_gallery, ffs_dir);
+    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r106)\n", g_gallery, ffs_dir);
     if (!scan_gallery() || !build_volume()) {
         fprintf(stderr, "cx10-gallery-msc: gallery scan/volume build failed\n");
         return 1;
@@ -923,7 +928,15 @@ int main(int argc, char **argv) {
     if (g_in < 0) perror("open ep2 (bulk OUT)");
     if (g_in < 0 || g_out < 0) return 1;
     /* r105: CBW assembly must not block ep0 (see serve()). */
-    fcntl(g_in, F_SETFL, fcntl(g_in, F_GETFL, 0) | O_NONBLOCK);
+    int fl = fcntl(g_in, F_GETFL, 0);
+    if (fl < 0 || fcntl(g_in, F_SETFL, fl | O_NONBLOCK) < 0)
+        fprintf(stderr, "cx10-gallery-msc: WARN O_NONBLOCK bulk OUT failed (%s)\n",
+                strerror(errno));
+    pthread_t ep0_tid;
+    if (pthread_create(&ep0_tid, NULL, ep0_thread, NULL) == 0)
+        pthread_detach(ep0_tid);
+    else
+        fprintf(stderr, "cx10-gallery-msc: WARN ep0 thread create failed\n");
     fprintf(stderr, "cx10-gallery-msc: endpoints open, serving %d files read-only\n", g_nfiles);
     int rfd = open(ready, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (rfd >= 0) { dprintf(rfd, "%d\n", (int)getpid()); close(rfd); }
