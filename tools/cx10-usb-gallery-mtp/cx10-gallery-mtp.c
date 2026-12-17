@@ -1,4 +1,5 @@
-/* CX10 USB gallery MTP responder (r91 candidate).
+/* CX10 USB gallery MTP responder (r92 candidate; r91 did not
+ * enumerate on Windows, see UPDATE-2026-12-17-lou-base-r92).
  *
  * Exposes ONLY the gallery (recordings) folder, read-only, as an MTP
  * device over FunctionFS (the lou-base kernel has
@@ -159,7 +160,9 @@ static int cmp_name(const void *a, const void *b) {
 /* Refresh the object list. Handles are stable per name for the life of
  * the daemon, so a rescan never renumbers what the host already saw. */
 static void scan_gallery(void) {
-    Object found[MAX_OBJECTS];
+    /* Static, not stack: two MAX_OBJECTS arrays are ~2.4 MB, too
+     * much to risk on a small musl main-thread stack (r92). */
+    static Object found[MAX_OBJECTS];
     int nf = 0;
     DIR *d = opendir(g_gallery);
     if (d) {
@@ -181,7 +184,7 @@ static void scan_gallery(void) {
     }
     qsort(found, nf, sizeof(Object), cmp_name);
     /* Folder first, then files; reuse handles by name. */
-    Object next[MAX_OBJECTS];
+    static Object next[MAX_OBJECTS];
     int nn = 0;
     memset(&next[nn], 0, sizeof(Object));
     next[nn].handle = FOLDER_HANDLE;
@@ -247,8 +250,22 @@ static void poll_ep0(int timeout_ms) {
     struct usb_functionfs_event ev;
     ssize_t r = read(g_ep0, &ev, sizeof ev);
     if (r != (ssize_t)sizeof ev) return;
-    if (ev.type == FUNCTIONFS_SETUP) handle_setup(&ev.u.setup);
-    else fprintf(stderr, "cx10-gallery-mtp: ep0 event %d\n", ev.type);
+    if (ev.type == FUNCTIONFS_SETUP) {
+        fprintf(stderr, "cx10-gallery-mtp: ep0 SETUP type=%02x req=%02x "
+                "value=%04x index=%04x len=%u\n",
+                ev.u.setup.bRequestType, ev.u.setup.bRequest,
+                le16toh(ev.u.setup.wValue), le16toh(ev.u.setup.wIndex),
+                le16toh(ev.u.setup.wLength));
+        handle_setup(&ev.u.setup);
+    } else {
+        static const char *names[] = {
+            "BIND", "UNBIND", "ENABLE", "DISABLE", "SETUP",
+            "SUSPEND", "RESUME",
+        };
+        fprintf(stderr, "cx10-gallery-mtp: ep0 event %s (%d)\n",
+                ev.type < (int)(sizeof names / sizeof names[0])
+                    ? names[ev.type] : "?", ev.type);
+    }
 }
 #else
 static void poll_ep0(int timeout_ms) { (void)timeout_ms; }
@@ -674,17 +691,20 @@ static bool write_descriptors(int ep0) {
     /* Interface + bulk IN + bulk OUT + interrupt IN, FS and HS, plus
      * the MS OS extended-compatibility descriptor that makes Windows
      * bind its MTP driver (CompatibleID "MTP"). */
+    /* Endpoint layout matches Android's MTP FunctionFS descriptors
+     * (bulk IN 0x81, bulk OUT 0x01, interrupt IN 0x82/28/6); r91
+     * used 0x02/0x83/64/1 and never enumerated on Windows (r92). */
     static const uint8_t fs_desc[] = {
         9, 4, 0, 0, 3, 6, 1, 1, 1,          /* interface: still-image/MTP */
         7, 5, 0x81, 2, 64, 0, 0,              /* bulk IN */
-        7, 5, 0x02, 2, 64, 0, 0,              /* bulk OUT */
-        7, 5, 0x83, 3, 64, 0, 1,              /* interrupt IN */
+        7, 5, 0x01, 2, 64, 0, 0,              /* bulk OUT */
+        7, 5, 0x82, 3, 28, 0, 6,              /* interrupt IN */
     };
     static const uint8_t hs_desc[] = {
         9, 4, 0, 0, 3, 6, 1, 1, 1,
         7, 5, 0x81, 2, 0, 2, 0,               /* bulk IN 512 */
-        7, 5, 0x02, 2, 0, 2, 0,               /* bulk OUT 512 */
-        7, 5, 0x83, 3, 64, 0, 1,              /* interrupt IN */
+        7, 5, 0x01, 2, 0, 2, 0,               /* bulk OUT 512 */
+        7, 5, 0x82, 3, 28, 0, 6,              /* interrupt IN */
     };
     /* usb_os_desc_header + usb_ext_compat_desc, interface 0. */
     uint8_t os_desc[11 + 24] = {0};
@@ -743,12 +763,16 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    fprintf(stderr, "cx10-gallery-mtp: start gallery=%s ffs=%s\n",
+            g_gallery, ffs_dir);
 
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/ep0", ffs_dir);
     g_ep0 = open(path, O_RDWR | O_CLOEXEC);
     if (g_ep0 < 0) { perror("open ep0"); return 1; }
     if (!write_descriptors(g_ep0)) { perror("write descriptors"); return 1; }
+    fprintf(stderr, "cx10-gallery-mtp: descriptors written\n");
     snprintf(path, sizeof path, "%s/ep1", ffs_dir);
     g_out = open(path, O_WRONLY | O_CLOEXEC);
     snprintf(path, sizeof path, "%s/ep2", ffs_dir);
@@ -756,6 +780,8 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s/ep3", ffs_dir);
     int ep_int = open(path, O_WRONLY | O_CLOEXEC);
     if (g_in < 0 || g_out < 0 || ep_int < 0) { perror("open endpoints"); return 1; }
+    fprintf(stderr, "cx10-gallery-mtp: endpoints open in=%d out=%d int=%d\n",
+            g_in, g_out, ep_int);
     scan_gallery();
     fprintf(stderr, "cx10-gallery-mtp: serving %s (%d objects) read-only\n",
             g_gallery, g_nobjects);

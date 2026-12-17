@@ -1,0 +1,231 @@
+// cx10-usb-gallery-test: one-click auto test for the r91/r92 USB
+// gallery (MTP) switch. r91 was flashed and switched ON but no
+// device appeared in Windows Explorer (2026-12-17). This tool
+// splits the failure without manual Device Manager digging:
+//   1. Windows PnP snapshot of VID_1D6B devices (0104 = USB
+//      network NCM+ACM, 0105 = MTP gallery).
+//   2. SSH (gallery OFF) fetch of /run/cx10-usb-gallery.log plus
+//      gadget state, with sentinel + re-read on truncation.
+//   3. 90 s PnP watch while the user toggles USB gallery ON,
+//      detecting whether PID_0105 ever enumerates.
+// Read-only on the goggles; one log beside the exe to send back.
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type pnpDevice struct {
+	InstanceID string
+	Name       string
+	Status     string
+	Class      string
+	PID        string
+}
+
+var pidRe = regexp.MustCompile(`(?i)VID_1D6B&PID_([0-9A-F]{4})`)
+
+// parsePnP parses tab-separated Get-PnpDevice output lines:
+// InstanceId \t FriendlyName \t Status \t Class
+func parsePnP(out string) []pnpDevice {
+	var devs []pnpDevice
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		f := strings.Split(line, "\t")
+		if len(f) < 1 {
+			continue
+		}
+		d := pnpDevice{InstanceID: f[0]}
+		if len(f) > 1 {
+			d.Name = f[1]
+		}
+		if len(f) > 2 {
+			d.Status = f[2]
+		}
+		if len(f) > 3 {
+			d.Class = f[3]
+		}
+		if m := pidRe.FindStringSubmatch(d.InstanceID); m != nil {
+			d.PID = strings.ToUpper(m[1])
+		}
+		devs = append(devs, d)
+	}
+	return devs
+}
+
+func queryPnP() ([]pnpDevice, string, error) {
+	script := `Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_1D6B' } | ForEach-Object { "$($_.InstanceId)` + "`t" + `$($_.FriendlyName)` + "`t" + `$($_.Status)` + "`t" + `$($_.Class)" }`
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	out, err := cmd.CombinedOutput()
+	return parsePnP(string(out)), string(out), err
+}
+
+func hasPID(devs []pnpDevice, pid string) bool {
+	for _, d := range devs {
+		if d.PID == pid {
+			return true
+		}
+	}
+	return false
+}
+
+// verdict classifies the final PnP state.
+func verdict(devs []pnpDevice, sawMTP bool) string {
+	if sawMTP || hasPID(devs, "0105") {
+		return msgVerdictOK
+	}
+	if len(devs) == 0 {
+		return msgVerdictNone
+	}
+	if hasPID(devs, "0104") {
+		return msgVerdictOnlyNet
+	}
+	return msgVerdictUnknown
+}
+
+const sshCmd = `echo MODEL=$(cat /sys/firmware/devicetree/base/model 2>/dev/null); ` +
+	`echo MARKER=$([ -e /run/cx10-usb-gallery.on ] && echo on || echo off); ` +
+	`echo UDC=$(cat /sys/kernel/config/usb_gadget/fpvos/UDC 2>/dev/null); ` +
+	`echo IDPRODUCT=$(cat /sys/kernel/config/usb_gadget/fpvos/idProduct 2>/dev/null); ` +
+	`echo CLASS=$(cat /sys/kernel/config/usb_gadget/fpvos/bDeviceClass 2>/dev/null); ` +
+	`echo PRODUCT=$(cat /sys/kernel/config/usb_gadget/fpvos/strings/0x409/product 2>/dev/null); ` +
+	`echo CONFIG_LINKS=$(ls /sys/kernel/config/usb_gadget/fpvos/configs/c.1/ 2>/dev/null | tr '\n' ' '); ` +
+	`echo OS_DESC_USE=$(cat /sys/kernel/config/usb_gadget/fpvos/os_desc/use 2>/dev/null) QW=$(cat /sys/kernel/config/usb_gadget/fpvos/os_desc/qw_sign 2>/dev/null) VENDOR=$(cat /sys/kernel/config/usb_gadget/fpvos/os_desc/b_vendor_code 2>/dev/null); ` +
+	`echo UDC_STATE=$(cat /sys/class/udc/8000000.usb/state 2>/dev/null) SPEED=$(cat /sys/class/udc/8000000.usb/current_speed 2>/dev/null); ` +
+	`echo DAEMON_PID=$(cat /run/cx10-usb-gallery.pid 2>/dev/null); ` +
+	`ps w 2>/dev/null | grep -i gallery | grep -v grep; ` +
+	`echo ---GALLERY-LOG---; cat /run/cx10-usb-gallery.log 2>/dev/null; ` +
+	`echo ---DMESG-USB---; dmesg 2>/dev/null | grep -iE 'dwc2|gadget|functionfs|ffs|mtp' | tail -30; ` +
+	`echo CX10-GALLERY-TEST-END`
+
+func fetchSSH(host string) (string, error) {
+	cfg := &ssh.ClientConfig{
+		User:            "root",
+		Auth:            []ssh.AuthMethod{ssh.Password("root")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	}
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		client, err := ssh.Dial("tcp", net.JoinHostPort(host, "22"), cfg)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		sess, err := client.NewSession()
+		if err != nil {
+			lastErr = err
+			client.Close()
+			continue
+		}
+		out, err := sess.CombinedOutput(sshCmd)
+		sess.Close()
+		client.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if !strings.Contains(string(out), "CX10-GALLERY-TEST-END") {
+			// SSH output over CX10 USB truncates; re-read.
+			lastErr = fmt.Errorf("truncated output, retrying")
+			continue
+		}
+		return string(out), nil
+	}
+	return "", lastErr
+}
+
+func main() {
+	host := flag.String("host", "192.168.3.1", "goggles address")
+	watchSec := flag.Int("watch", 90, "seconds to watch for MTP enumeration")
+	flag.Parse()
+
+	exe, _ := os.Executable()
+	logPath := filepath.Join(filepath.Dir(exe),
+		"cx10-usb-gallery-test-"+time.Now().Format("20060102-150405")+".log")
+	lf, err := os.Create(logPath)
+	if err != nil {
+		lf = os.Stdout
+		logPath = "(stdout)"
+	}
+	out := io.MultiWriter(os.Stdout, lf)
+	say := func(format string, args ...any) {
+		fmt.Fprintf(out, format+"\n", args...)
+	}
+
+	say("%s", msgTitle)
+	say("%s", msgIntro)
+	say("")
+
+	say("%s", msgPhasePnP)
+	devs, raw, err := queryPnP()
+	if err != nil {
+		say("Get-PnpDevice error: %v\n%s", err, raw)
+	}
+	if len(devs) == 0 {
+		say("(none)")
+	}
+	for _, d := range devs {
+		say("  %s  name=%q status=%s class=%s", d.InstanceID, d.Name, d.Status, d.Class)
+	}
+	say("")
+
+	say("%s", msgPhaseSSH)
+	if sshOut, err := fetchSSH(*host); err != nil {
+		say(msgSSHFail, err)
+	} else {
+		say("%s", strings.TrimRight(sshOut, "\n"))
+	}
+	say("")
+
+	say("%s", msgWatch)
+	start := time.Now()
+	sawMTP := hasPID(devs, "0105")
+	deadline := start.Add(time.Duration(*watchSec) * time.Second)
+	for !sawMTP && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Second)
+		devs, _, err = queryPnP()
+		if err == nil && hasPID(devs, "0105") {
+			sawMTP = true
+			say(msgWatchFound, time.Since(start).Round(time.Second))
+			for _, d := range devs {
+				say("  %s  name=%q status=%s class=%s", d.InstanceID, d.Name, d.Status, d.Class)
+			}
+		}
+	}
+	if !sawMTP {
+		devs, _, _ = queryPnP()
+		say("%s", msgWatchNone)
+		if len(devs) == 0 {
+			say("(no 1d6b device present)")
+		}
+		for _, d := range devs {
+			say("  %s  name=%q status=%s class=%s", d.InstanceID, d.Name, d.Status, d.Class)
+		}
+	}
+	say("")
+	say("== %s", msgVerdict)
+	say("%s", verdict(devs, sawMTP))
+	say("")
+	say("%s %s", msgDone, logPath)
+	if lf != os.Stdout {
+		lf.Close()
+	}
+	fmt.Print(msgPressEnter)
+	bufio.NewReader(os.Stdin).ReadString('\n')
+}

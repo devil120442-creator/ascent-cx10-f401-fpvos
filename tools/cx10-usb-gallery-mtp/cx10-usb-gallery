@@ -1,7 +1,20 @@
 #!/bin/sh
-# CX10 USB gallery (r91 candidate): switch the USB gadget from
+# CX10 USB gallery (r92 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
+#
+# r91 was flashed and switched ON but no device appeared in
+# Windows Explorer. Its start() ran every step in one { } group
+# and only the final bind decided success (Dot flagged this
+# before the hardware test), so a failed FunctionFS mount /
+# descriptor write / daemon start could still report ON with an
+# empty or dead gadget bound. r92 checks every step, verifies
+# the resulting gadget state by reading it back, logs each step
+# to /run/cx10-usb-gallery.log, and toggles the UDC soft-connect
+# after binding so a host that stayed plugged in during the
+# switch re-enumerates (the known CX10 replug weakness). Any
+# failure rolls back to NCM+ACM and returns nonzero; restore
+# likewise verifies usb0/DHCP/links before claiming success.
 #
 # Why MTP-only instead of adding MTP beside NCM+ACM: Windows binds
 # its MTP driver by the MS OS extended-compatibility descriptor;
@@ -9,8 +22,7 @@
 # cleanly and cannot be confused with the cached NCM composite.
 # The cost is explicit in the menu help: while USB gallery is ON
 # there is no USB network. OFF (or a reboot; the setting is
-# session-only) restores NCM+ACM. Any failure mid-switch rolls
-# back to NCM+ACM before returning nonzero.
+# session-only) restores NCM+ACM.
 #
 # The S41 replug watchdog must not rebind the gadget while MTP is
 # up (usb0 carrier is gone by design), so start() drops a marker
@@ -19,6 +31,7 @@ set -u
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
 
 g=/sys/kernel/config/usb_gadget/fpvos
+udc=/sys/class/udc/8000000.usb
 ffs_dir=/run/ffs-mtp
 marker=/run/cx10-usb-gallery.on
 ready=/run/cx10-usb-gallery.ready
@@ -27,6 +40,17 @@ log=/run/cx10-usb-gallery.log
 daemon=/usr/sbin/cx10-gallery-mtp
 
 say() { echo "cx10-usb-gallery: $*" >> "$log"; echo "cx10-usb-gallery: $*"; }
+# step NAME CMD...: run, log result, return CMD status.
+step() {
+    name=$1; shift
+    if "$@" >>"$log" 2>&1; then say "ok: $name"; return 0; fi
+    say "FAIL: $name (rc=$?)"; return 1
+}
+udc_state() {
+    s=$(cat "$udc/state" 2>/dev/null || echo unknown)
+    sp=$(cat "$udc/current_speed" 2>/dev/null || echo unknown)
+    say "udc state=$s speed=$sp bound=$(cat "$g/UDC" 2>/dev/null)"
+}
 
 gallery_dir() {
     # Same choice kestrel-gnd-run makes for --recordings.
@@ -38,10 +62,32 @@ gallery_dir() {
 unbind() { printf '\n' > "$g/UDC" 2>/dev/null || true; sleep 1; }
 bind() { echo 8000000.usb > "$g/UDC"; }
 
+# Force a plugged-in host to re-enumerate: DWC2 soft disconnect
+# for a second, then reconnect. No-op where soft_connect absent.
+soft_reconnect() {
+    [ -w "$udc/soft_connect" ] || { say "no soft_connect, skip"; return 0; }
+    echo disconnect > "$udc/soft_connect" 2>>"$log" || true
+    sleep 1
+    echo connect > "$udc/soft_connect" 2>>"$log" || true
+    say "soft_connect cycled"
+}
+
+ensure_os_desc() {
+    # S40 sets these at boot for WINNCM; re-assert so the MTP
+    # CompatibleID the daemon advertises is actually served.
+    [ -d "$g/os_desc" ] || return 0
+    echo 1 > "$g/os_desc/use" 2>/dev/null || true
+    echo 0xcd > "$g/os_desc/b_vendor_code" 2>/dev/null || true
+    echo MSFT100 > "$g/os_desc/qw_sign" 2>/dev/null || true
+    [ -e "$g/os_desc/c.1" ] || ln -s "$g/configs/c.1" "$g/os_desc/c.1" 2>/dev/null || true
+    say "os_desc use=$(cat "$g/os_desc/use" 2>/dev/null) qw_sign=$(cat "$g/os_desc/qw_sign" 2>/dev/null) vendor=$(cat "$g/os_desc/b_vendor_code" 2>/dev/null)"
+}
+
 restore_network() {
     # Back to the S40 state: NCM+ACM, composite class, product id
-    # 0x0104, usb0 addressed, DHCP alive. Idempotent-ish: every step
-    # tolerates already being in the target state.
+    # 0x0104, usb0 addressed, DHCP alive. Verifies the result and
+    # returns nonzero if the network did not actually come back;
+    # the marker is only cleared on verified success.
     unbind
     rm -f "$g/configs/c.1/ffs.mtp"
     if [ -s "$pidfile" ]; then
@@ -60,7 +106,9 @@ restore_network() {
     echo "$USB_PRODUCT" > "$g/strings/0x409/product" 2>/dev/null || true
     [ -e "$g/configs/c.1/ncm.usb0" ] || ln -s "$g/functions/ncm.usb0" "$g/configs/c.1/ncm.usb0"
     [ -e "$g/configs/c.1/acm.usb0" ] || ln -s "$g/functions/acm.usb0" "$g/configs/c.1/acm.usb0"
-    bind || return 1
+    ensure_os_desc
+    step "bind NCM+ACM" bind || return 1
+    soft_reconnect
     ip address replace 192.168.3.1/24 dev usb0 2>/dev/null || true
     ip link set usb0 up 2>/dev/null || true
     if [ ! -s /run/ar9311-usb-udhcpd/pid ] || \
@@ -68,8 +116,21 @@ restore_network() {
         [ -f /run/ar9311-usb-udhcpd/conf ] && \
             udhcpd /run/ar9311-usb-udhcpd/conf 2>>"$log" || true
     fi
+    # Verify by device state, not by commands having run.
+    ok=1
+    [ "$(cat "$g/UDC" 2>/dev/null)" = "8000000.usb" ] || { say "verify FAIL: UDC not bound"; ok=0; }
+    [ -e "$g/configs/c.1/ncm.usb0" ] && [ -e "$g/configs/c.1/acm.usb0" ] || { say "verify FAIL: ncm/acm link missing"; ok=0; }
+    ip address show dev usb0 2>/dev/null | grep -q "192.168.3.1/24" || { say "verify FAIL: usb0 address missing"; ok=0; }
+    ip link show dev usb0 2>/dev/null | grep -q "state UP\|LOWER_UP\|,UP" || say "note: usb0 not UP yet (host may be unplugged)"
+    if [ -s /run/ar9311-usb-udhcpd/pid ] && kill -0 "$(cat /run/ar9311-usb-udhcpd/pid)" 2>/dev/null; then
+        say "verify ok: udhcpd alive"
+    else
+        say "verify FAIL: udhcpd not alive"; ok=0
+    fi
+    udc_state
+    [ "$ok" = 1 ] || return 1
     rm -f "$marker" "$ready"
-    say "USB network restored (NCM+ACM)"
+    say "USB network restored (NCM+ACM, verified)"
 }
 
 start() {
@@ -79,32 +140,70 @@ start() {
     mountpoint -q /mnt/sd || { say "no SD card mounted"; return 1; }
     dir=$(gallery_dir) || { say "no gallery folder on card"; return 1; }
     say "starting MTP gallery: $dir (read-only)"
+    udc_state
     # Marker first: the replug watchdog skips rebinding while it exists.
     : > "$marker"
     rm -f "$ready"
-    if ! {
-        unbind
-        rm -f "$g/configs/c.1/ncm.usb0" "$g/configs/c.1/acm.usb0"
-        mkdir -p "$g/functions/ffs.mtp" "$ffs_dir"
-        mountpoint -q "$ffs_dir" || mount -t functionfs mtp "$ffs_dir"
-        "$daemon" --gallery "$dir" --ffs "$ffs_dir" --ready "$ready" >>"$log" 2>&1 &
-        echo $! > "$pidfile"
-        i=0
-        while [ ! -e "$ready" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-        [ -e "$ready" ]
-        ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/ffs.mtp"
-        echo 0x0105 > "$g/idProduct"
-        echo 0x00 > "$g/bDeviceClass"
-        echo 0x00 > "$g/bDeviceSubClass"
-        echo 0x00 > "$g/bDeviceProtocol"
-        echo "Ascent Goggles Gallery" > "$g/strings/0x409/product"
-        bind
-    }; then
-        say "start failed, rolling back to USB network"
+    # Every step checked; any failure rolls back (r92, Dot).
+    if ! step "unbind" unbind; then :; fi
+    rm -f "$g/configs/c.1/ncm.usb0" "$g/configs/c.1/acm.usb0"
+    if ! step "mkdir ffs.mtp" mkdir -p "$g/functions/ffs.mtp" "$ffs_dir"; then
+        say "start failed at mkdir ffs.mtp, rolling back"
         restore_network || say "rollback also failed; reboot restores USB network"
         return 1
     fi
-    say "MTP gallery up (USB network is down until OFF)"
+    if ! mountpoint -q "$ffs_dir"; then
+        if ! step "mount functionfs" mount -t functionfs mtp "$ffs_dir"; then
+            say "start failed at functionfs mount, rolling back"
+            restore_network || say "rollback also failed; reboot restores USB network"
+            return 1
+        fi
+    fi
+    "$daemon" --gallery "$dir" --ffs "$ffs_dir" --ready "$ready" >>"$log" 2>&1 &
+    echo $! > "$pidfile"
+    say "daemon pid $(cat "$pidfile")"
+    i=0
+    while [ ! -e "$ready" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    if [ ! -e "$ready" ] || ! kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+        say "FAIL: daemon not ready (ready=$([ -e "$ready" ] && echo yes || echo no), see daemon log above), rolling back"
+        restore_network || say "rollback also failed; reboot restores USB network"
+        return 1
+    fi
+    say "ok: daemon ready"
+    if ! step "link ffs.mtp into config" ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/ffs.mtp"; then
+        say "start failed at link, rolling back"
+        restore_network || say "rollback also failed; reboot restores USB network"
+        return 1
+    fi
+    echo 0x0105 > "$g/idProduct" || say "FAIL: idProduct write"
+    echo 0x00 > "$g/bDeviceClass" || true
+    echo 0x00 > "$g/bDeviceSubClass" || true
+    echo 0x00 > "$g/bDeviceProtocol" || true
+    echo "Ascent Goggles Gallery" > "$g/strings/0x409/product" || true
+    ensure_os_desc
+    if ! step "bind MTP gadget" bind; then
+        say "start failed at bind, rolling back"
+        restore_network || say "rollback also failed; reboot restores USB network"
+        return 1
+    fi
+    soft_reconnect
+    sleep 2
+    # Verify by reading the gadget state back.
+    ok=1
+    [ "$(cat "$g/UDC" 2>/dev/null)" = "8000000.usb" ] || { say "verify FAIL: UDC not bound"; ok=0; }
+    [ -e "$g/configs/c.1/ffs.mtp" ] || { say "verify FAIL: ffs.mtp link missing"; ok=0; }
+    [ ! -e "$g/configs/c.1/ncm.usb0" ] || { say "verify FAIL: ncm still linked"; ok=0; }
+    pid=$(cat "$g/idProduct" 2>/dev/null)
+    say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null)"
+    case "$pid" in *0105*) ;; *) say "verify FAIL: idProduct not 0x0105"; ok=0 ;; esac
+    kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
+    udc_state
+    if [ "$ok" != 1 ]; then
+        say "start verification failed, rolling back"
+        restore_network || say "rollback also failed; reboot restores USB network"
+        return 1
+    fi
+    say "MTP gallery up (verified bound; USB network is down until OFF)"
     return 0
 }
 
@@ -117,6 +216,9 @@ stop() {
 case "${1:-}" in
     start) start ;;
     stop) stop ;;
-    status) [ -e "$marker" ] && echo on || echo off ;;
+    status)
+        [ -e "$marker" ] && echo on || echo off
+        udc_state
+        ;;
     *) echo "Usage: $0 {start|stop|status}" >&2; exit 1 ;;
 esac
