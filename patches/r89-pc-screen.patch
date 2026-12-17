@@ -1,0 +1,546 @@
+# r89 PC screen receiver: new dvr/pc_screen.hpp/.cpp, dvr/pc_screen_parse.hpp, tools/test/pc_screen_parse_test.cpp; edits in app/ascent_main.cpp (receiver wiring, pc_screen menu handler/control, gallery guard), ui/menu_rows.cpp (SYSTEM > PC screen row), web/settings.hpp (pc_screen setting, default OFF), cmake/ascent.cmake (kg_dvr sources), CMakeLists.txt (pc_screen_parse_test)
+diff --git a/dvr/pc_screen.cpp b/dvr/pc_screen.cpp
+new file mode 100644
+index 0000000..e46bcf9
+--- /dev/null
++++ b/dvr/pc_screen.cpp
+@@ -0,0 +1,249 @@
++#include "dvr/pc_screen.hpp"
++#include "dvr/pc_screen_parse.hpp"
++
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <poll.h>
++#include <pthread.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <fcntl.h>
++
++namespace pc_screen {
++namespace {
++constexpr int kPort = 8081;
++constexpr const char* kBindAddr = "192.168.3.1";  // the USB CDC-NCM address
++constexpr uint64_t kIdleTimeoutMs = 10000;
++constexpr size_t kMaxOutstanding = 6;  // as the gallery player bounds
++
++uint64_t now_us() {
++    timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
++}
++
++// As in dvr/live_stream.cpp: 1 = carrier, 0 = no carrier (cable
++// pulled, no FIN will come), -1 = unknown (never kill on -1).
++int usb_carrier() {
++    const int fd = ::open("/sys/class/net/usb0/carrier", O_RDONLY);
++    if (fd < 0) return -1;
++    char c = 0;
++    const ssize_t r = ::read(fd, &c, 1);
++    ::close(fd);
++    if (r != 1) return -1;
++    if (c == '1') return 1;
++    if (c == '0') return 0;
++    return -1;
++}
++}  // namespace
++
++Receiver::Receiver(bool enabled, Output output)
++    : output_(std::move(output)), enabled_(enabled),
++      thread_(&Receiver::run, this) {}
++
++Receiver::~Receiver() {
++    stop_.store(true);
++    thread_.join();
++}
++
++void Receiver::serve(int client) {
++    AuSplitter splitter;
++    std::vector<uint8_t> ps[3];
++    bool ps_dirty = false;
++    bool started = false;   // decoder switched to the PC picture
++    bool resync = false;    // dropped: wait for the next keyframe
++    bool dead = false;      // decoder failed / refused: end session
++    uint64_t epoch_us = 0, last_pts = 0;
++    std::deque<uint64_t> outstanding;
++    uint64_t aus = 0, bytes = 0, dropped = 0, last_log_us = now_us();
++
++    auto end_session = [&] {
++        if (started) {
++            output_.select(false);
++            started = false;
++            active_.store(false);
++            printf("pc-screen: session ended, FPV picture back\n");
++            fflush(stdout);
++        }
++    };
++
++    splitter.on_parameter_set = [&](const std::vector<uint8_t>& set, uint8_t type) {
++        if (ps[type - 32] != set) {
++            ps[type - 32] = set;
++            ps_dirty = true;
++        }
++    };
++    splitter.on_au = [&](Au&& au) {
++        if (dead) return;
++        if (!started) {
++            if (!au.keyframe || ps[0].empty() || ps[1].empty() || ps[2].empty())
++                return;  // wait for a decodable start
++            if (output_.can_start && !output_.can_start()) {
++                printf("pc-screen: refused, gallery playback is running\n");
++                fflush(stdout);
++                dead = true;
++                return;
++            }
++            output_.select(true);
++            const uint64_t t0 = now_us();
++            while (!output_.ready()) {
++                if (output_.failed() || now_us() - t0 > 5000000) {
++                    printf("pc-screen: playback decoder did not start\n");
++                    fflush(stdout);
++                    output_.select(false);
++                    dead = true;
++                    return;
++                }
++                std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            }
++            started = true;
++            active_.store(true);
++            epoch_us = now_us();
++            last_pts = 0;
++            printf("pc-screen: PC picture on panel\n");
++            fflush(stdout);
++        }
++        if (output_.failed()) {
++            printf("pc-screen: decoder failed\n");
++            fflush(stdout);
++            dead = true;
++            return;
++        }
++        if (resync && !au.keyframe) {
++            dropped++;
++            return;
++        }
++        // Bound outstanding pictures as the gallery player does; a
++        // decoder that cannot keep up drops to the next keyframe
++        // (1 s GOP) instead of accumulating latency.
++        const uint64_t completed = output_.decoded ? output_.decoded() : ~0ULL;
++        while (!outstanding.empty() && outstanding.front() < completed)
++            outstanding.pop_front();
++        if (outstanding.size() >= kMaxOutstanding) {
++            const uint64_t t0 = now_us();
++            while (outstanding.size() >= kMaxOutstanding &&
++                   now_us() - t0 < 250000) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(2));
++                const uint64_t c = output_.decoded();
++                while (!outstanding.empty() && outstanding.front() < c)
++                    outstanding.pop_front();
++            }
++            if (outstanding.size() >= kMaxOutstanding) {
++                resync = true;
++                dropped++;
++                return;
++            }
++        }
++        resync = false;
++        if (ps_dirty) {
++            for (int i = 0; i < 3; i++)
++                if (!ps[i].empty())
++                    output_.feed(ps[i], 0, uint8_t(32 + i), false);
++            ps_dirty = false;
++        }
++        uint64_t pts = now_us() - epoch_us;
++        if (pts <= last_pts) pts = last_pts + 1;
++        last_pts = pts;
++        bytes += au.annexb.size();
++        aus++;
++        output_.feed(au.annexb, pts, au.nal, au.keyframe);
++        outstanding.push_back(pts);
++        const uint64_t t = now_us();
++        if (t - last_log_us >= 5000000) {
++            printf("pc-screen: %llu pictures, %.2f MB, %llu dropped (5 s)\n",
++                   (unsigned long long)aus, bytes / 1e6,
++                   (unsigned long long)dropped);
++            fflush(stdout);
++            last_log_us = t;
++            aus = bytes = dropped = 0;
++        }
++    };
++
++    uint64_t last_data_us = now_us();
++    std::vector<uint8_t> buf(65536);
++    while (!stop_.load() && enabled_.load() && !dead) {
++        pollfd pfd{client, POLLIN, 0};
++        const int pr = poll(&pfd, 1, 250);
++        if (pr < 0) {
++            if (errno == EINTR) continue;
++            break;
++        }
++        if (pr == 0) {
++            if (usb_carrier() == 0) break;  // cable pulled
++            if (now_us() - last_data_us > kIdleTimeoutMs * 1000) {
++                printf("pc-screen: sender idle, closing\n");
++                fflush(stdout);
++                break;
++            }
++            continue;
++        }
++        const ssize_t n = ::recv(client, buf.data(), buf.size(), 0);
++        if (n <= 0) break;
++        last_data_us = now_us();
++        splitter.feed(buf.data(), (size_t)n);
++    }
++    end_session();
++}
++
++void Receiver::run() {
++    pthread_setname_np(pthread_self(), "pc_screen");
++    int listen_fd = -1;
++    while (!stop_.load()) {
++        if (!enabled_.load()) {
++            if (listen_fd >= 0) {
++                ::close(listen_fd);
++                listen_fd = -1;
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(500));
++            continue;
++        }
++        if (listen_fd < 0) {
++            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
++            if (listen_fd < 0) {
++                std::this_thread::sleep_for(std::chrono::seconds(1));
++                continue;
++            }
++            int one = 1;
++            setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++            sockaddr_in addr{};
++            addr.sin_family = AF_INET;
++            addr.sin_port = htons(kPort);
++            const char* bind_addr = getenv("CX10_PC_SCREEN_ADDR");
++            addr.sin_addr.s_addr = inet_addr(bind_addr ? bind_addr : kBindAddr);
++            // The USB address may not exist yet (no cable): retry, quietly.
++            if (::bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) != 0 ||
++                ::listen(listen_fd, 1) != 0) {
++                ::close(listen_fd);
++                listen_fd = -1;
++                std::this_thread::sleep_for(std::chrono::seconds(2));
++                continue;
++            }
++            printf("pc-screen: listening on %s:%d\n",
++                   bind_addr ? bind_addr : kBindAddr, kPort);
++            fflush(stdout);
++        }
++        pollfd pfd{listen_fd, POLLIN, 0};
++        if (poll(&pfd, 1, 500) <= 0) continue;
++        sockaddr_in peer{};
++        socklen_t plen = sizeof(peer);
++        int client = ::accept(listen_fd, (sockaddr*)&peer, &plen);
++        if (client < 0) continue;
++        int one = 1;
++        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++        printf("pc-screen: sender connected\n");
++        fflush(stdout);
++        serve(client);
++        ::close(client);
++    }
++    if (listen_fd >= 0) ::close(listen_fd);
++}
++
++}  // namespace pc_screen
+diff --git a/dvr/pc_screen.hpp b/dvr/pc_screen.hpp
+new file mode 100644
+index 0000000..e7d658c
+--- /dev/null
++++ b/dvr/pc_screen.hpp
+@@ -0,0 +1,47 @@
++#pragma once
++// CX10 r89: PC screen on the goggles. The PC tool (cx10-pc-screen)
++// captures its desktop, encodes H.265 and pushes Annex-B over the USB
++// network (CDC-NCM) to 192.168.3.1:8081. This receiver splits access
++// units and feeds them through the gallery player's decoder path
++// (SourceDecoder playback), so the PC picture replaces the FPV
++// picture on the panel while it runs; the radio keeps receiving and
++// recording. Disconnect, cable pull, idle timeout or SYSTEM > PC
++// screen OFF hands the panel back to FPV. Default OFF: while OFF it
++// holds no socket. One sender at a time.
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <thread>
++#include <vector>
++
++namespace pc_screen {
++
++class Receiver {
++public:
++    struct Output {
++        std::function<bool()> can_start;  // gallery playback not running
++        std::function<void(bool)> select; // hold video + decoder playback
++        std::function<bool()> ready, failed;
++        std::function<void(const std::vector<uint8_t>&, uint64_t, uint8_t, bool)> feed;
++        std::function<uint64_t()> decoded;  // last completed PTS + 1
++    };
++    Receiver(bool enabled, Output output);
++    ~Receiver();
++    Receiver(const Receiver&) = delete;
++    Receiver& operator=(const Receiver&) = delete;
++
++    void set_enabled(bool on) { enabled_.store(on); }
++    bool enabled() const { return enabled_.load(); }
++    bool active() const { return active_.load(); }  // PC picture on panel
++
++private:
++    void run();
++    void serve(int client);  // one sender session
++    Output output_;
++    std::atomic<bool> enabled_{false};
++    std::atomic<bool> active_{false};
++    std::atomic<bool> stop_{false};
++    std::thread thread_;
++};
++
++}  // namespace pc_screen
+diff --git a/dvr/pc_screen_parse.hpp b/dvr/pc_screen_parse.hpp
+new file mode 100644
+index 0000000..1f8de85
+--- /dev/null
++++ b/dvr/pc_screen_parse.hpp
+@@ -0,0 +1,136 @@
++#pragma once
++// CX10 r89: Annex-B H.265 access-unit splitter for the PC screen
++// receiver (dvr/pc_screen.hpp). Header-only so a host test covers it.
++//
++// Feed arbitrary TCP chunks; complete access units come back through
++// the callback as Annex-B bytes (start codes kept, parameter sets and
++// AUD removed: parameter sets are reported separately, as the gallery
++// player feeds them). An AU ends where the next begins: an AUD, or a
++// slice NAL whose first_slice_segment_in_pic_flag is set while the
++// current AU already holds a slice. That covers encoders with and
++// without AUD (libx265 aud=1, hevc_qsv without).
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <vector>
++
++namespace pc_screen {
++
++struct Au {
++    std::vector<uint8_t> annexb;  // slice/SEI NALs with start codes
++    uint8_t nal = 0;              // first slice NAL type
++    bool keyframe = false;        // IRAP slice present
++};
++
++class AuSplitter {
++public:
++    // A parameter set (VPS/SPS/PPS) with its start code, as received.
++    std::function<void(const std::vector<uint8_t>&, uint8_t)> on_parameter_set;
++    std::function<void(Au&&)> on_au;
++
++    void feed(const uint8_t* data, size_t len) {
++        buf_.insert(buf_.end(), data, data + len);
++        // Bound the backlog: a stream that never completes an AU (not
++        // H.265 at all) must not grow without limit.
++        if (buf_.size() > kMaxBacklog) {
++            buf_.erase(buf_.begin(), buf_.end() - kMaxBacklog / 2);
++            nal_start_ = SIZE_MAX;
++        }
++        scan();
++    }
++
++    // End of stream: emit whatever AU is pending.
++    void flush() {
++        if (nal_start_ != SIZE_MAX && nal_start_ < buf_.size())
++            emit_nal(nal_start_, buf_.size());
++        buf_.clear();
++        nal_start_ = SIZE_MAX;
++        emit_au();
++    }
++
++private:
++    static constexpr size_t kMaxBacklog = 4 * 1024 * 1024;
++
++    // Find start codes; a NAL is complete once the next start code is
++    // seen. The last (possibly partial) NAL stays buffered.
++    void scan() {
++        size_t i = scan_from_;
++        while (i + 3 <= buf_.size()) {
++            if (buf_[i] == 0 && buf_[i + 1] == 0 && buf_[i + 2] == 1) {
++                if (nal_start_ != SIZE_MAX && i > nal_start_)
++                    emit_nal(nal_start_, i);
++                nal_start_ = i + 3;
++                i += 3;
++                scan_from_ = i;
++                continue;
++            }
++            i++;
++        }
++        scan_from_ = buf_.size() >= 2 ? buf_.size() - 2 : 0;
++        if (nal_start_ == SIZE_MAX) {
++            // No start code yet: keep only a possible partial one.
++            if (buf_.size() > 2) {
++                buf_.erase(buf_.begin(), buf_.end() - 2);
++                scan_from_ = 0;
++            }
++            return;
++        }
++        // Drop bytes before the pending NAL (already emitted).
++        if (nal_start_ > 3) {
++            const size_t drop = nal_start_ - 3;  // keep its start code
++            buf_.erase(buf_.begin(), buf_.begin() + (long)drop);
++            nal_start_ -= drop;
++            scan_from_ = scan_from_ >= drop ? scan_from_ - drop : nal_start_;
++        }
++    }
++
++    void emit_nal(size_t a, size_t b) {
++        while (b > a && buf_[b - 1] == 0) b--;  // trailing_zero / next prefix
++        if (b - a < 2) return;
++        const uint8_t type = (buf_[a] >> 1) & 0x3F;
++        if (type >= 32 && type <= 34) {
++            if (on_parameter_set) {
++                std::vector<uint8_t> set{0, 0, 0, 1};
++                set.insert(set.end(), buf_.begin() + (long)a,
++                           buf_.begin() + (long)b);
++                on_parameter_set(set, type);
++            }
++            return;
++        }
++        if (type == 35) {  // AUD: a new AU begins
++            emit_au();
++            return;
++        }
++        const bool slice = type <= 31;
++        // first_slice_segment_in_pic_flag: first bit after the
++        // 2-byte NAL header.
++        const bool first_slice = slice && b - a >= 3 && (buf_[a + 2] & 0x80);
++        if (first_slice && au_has_slice_) emit_au();
++        au_.annexb.insert(au_.annexb.end(), {0, 0, 0, 1});
++        au_.annexb.insert(au_.annexb.end(), buf_.begin() + (long)a,
++                          buf_.begin() + (long)b);
++        if (slice) {
++            if (!au_has_slice_) au_.nal = type;
++            au_has_slice_ = true;
++            if (type >= 16 && type <= 21) au_.keyframe = true;
++        }
++    }
++
++    void emit_au() {
++        if (!au_has_slice_) {
++            au_ = Au();
++            return;
++        }
++        if (on_au) on_au(std::move(au_));
++        au_ = Au();
++        au_has_slice_ = false;
++    }
++
++    std::vector<uint8_t> buf_;
++    size_t nal_start_ = SIZE_MAX;  // payload offset of the pending NAL
++    size_t scan_from_ = 0;
++    Au au_;
++    bool au_has_slice_ = false;
++};
++
++}  // namespace pc_screen
+diff --git a/tools/test/pc_screen_parse_test.cpp b/tools/test/pc_screen_parse_test.cpp
+new file mode 100644
+index 0000000..ed07ab1
+--- /dev/null
++++ b/tools/test/pc_screen_parse_test.cpp
+@@ -0,0 +1,89 @@
++// Host test for dvr/pc_screen_parse.hpp (CX10 r89 PC screen receiver).
++#include "dvr/pc_screen_parse.hpp"
++
++#include <cassert>
++#include <cstdio>
++#include <vector>
++
++namespace {
++std::vector<uint8_t> nal(uint8_t type, std::vector<uint8_t> body) {
++    std::vector<uint8_t> out{0, 0, 0, 1, uint8_t(type << 1), 1};
++    out.insert(out.end(), body.begin(), body.end());
++    return out;
++}
++// Slice NAL: first body byte carries first_slice_segment_in_pic_flag.
++std::vector<uint8_t> slice(uint8_t type, bool first, uint8_t fill) {
++    return nal(type, {uint8_t(first ? 0x80 : 0x00), fill, fill, fill});
++}
++void append(std::vector<uint8_t>& v, const std::vector<uint8_t>& n) {
++    v.insert(v.end(), n.begin(), n.end());
++}
++}  // namespace
++
++int main() {
++    using namespace pc_screen;
++    // No AUD (hevc_qsv style): PS, IDR, P, P with two slices.
++    {
++        std::vector<uint8_t> stream;
++        append(stream, nal(32, {1, 2}));
++        append(stream, nal(33, {3, 4}));
++        append(stream, nal(34, {5, 6}));
++        append(stream, slice(19, true, 0xAA));   // IDR
++        append(stream, slice(1, true, 0xBB));    // P
++        append(stream, slice(1, true, 0xCC));    // P, slice 1
++        append(stream, slice(1, false, 0xDD));   // P, slice 2
++        AuSplitter sp;
++        std::vector<Au> aus;
++        std::vector<uint8_t> ps_types;
++        sp.on_au = [&](Au&& au) { aus.push_back(std::move(au)); };
++        sp.on_parameter_set = [&](const std::vector<uint8_t>&, uint8_t t) {
++            ps_types.push_back(t);
++        };
++        // Byte-at-a-time: TCP chunking must not matter.
++        for (uint8_t b : stream) sp.feed(&b, 1);
++        sp.flush();
++        assert(ps_types == std::vector<uint8_t>({32, 33, 34}));
++        assert(aus.size() == 3);
++        assert(aus[0].keyframe && aus[0].nal == 19);
++        assert(!aus[1].keyframe && aus[1].nal == 1);
++        assert(!aus[2].keyframe);
++        // Third AU holds both slices.
++        assert(aus[2].annexb.size() > aus[1].annexb.size());
++    }
++    // With AUD (libx265 aud=1) and SEI before the slice.
++    {
++        std::vector<uint8_t> stream;
++        append(stream, nal(35, {0x10}));
++        append(stream, nal(32, {1}));
++        append(stream, nal(33, {2}));
++        append(stream, nal(34, {3}));
++        append(stream, nal(39, {4, 5}));        // SEI prefix
++        append(stream, slice(20, true, 0xAA));  // IDR
++        append(stream, nal(35, {0x10}));
++        append(stream, slice(0, true, 0xBB));   // trailing picture
++        AuSplitter sp;
++        std::vector<Au> aus;
++        int ps = 0;
++        sp.on_au = [&](Au&& au) { aus.push_back(std::move(au)); };
++        sp.on_parameter_set = [&](const std::vector<uint8_t>&, uint8_t) { ps++; };
++        sp.feed(stream.data(), stream.size());
++        sp.flush();
++        assert(ps == 3);
++        assert(aus.size() == 2);
++        assert(aus[0].keyframe && aus[0].nal == 20);
++        assert(!aus[1].keyframe && aus[1].nal == 0);
++    }
++    // Garbage before the first start code is skipped.
++    {
++        std::vector<uint8_t> stream{9, 9, 9, 9};
++        append(stream, slice(19, true, 0xAA));
++        AuSplitter sp;
++        std::vector<Au> aus;
++        sp.on_au = [&](Au&& au) { aus.push_back(std::move(au)); };
++        sp.feed(stream.data(), stream.size());
++        sp.flush();
++        assert(aus.size() == 1 && aus[0].keyframe);
++    }
++    printf("pc_screen_parse_test OK\n");
++    return 0;
++}
