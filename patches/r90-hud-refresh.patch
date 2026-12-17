@@ -1,0 +1,98 @@
+--- a/hud/settings.hpp
++++ b/hud/settings.hpp
+@@ -20,6 +20,9 @@
+ inline constexpr Setting<int> enable_osd{"enable_osd", 1};
+ inline constexpr Setting<int> osd_zpos{"osd_zpos", 2};
+ inline constexpr Setting<int> osd_refresh{"osd_refresh", 1000};
++// CX10 r90: DISPLAY > HUD refresh rate while flying (Hz). The r79
++// throttle was fixed 10 Hz; the menu now picks 2/5/10/20/60.
++inline constexpr Setting<int> hud_refresh_hz{"hud_refresh_hz", 10};
+ inline constexpr Setting<bool> stats{"stats", false};
+ 
+ }  // namespace hud::setting
+--- a/ui/model.hpp
++++ b/ui/model.hpp
+@@ -107,6 +107,9 @@
+     MenuCaps menu;
+     SceneMode scene = SceneMode::Live;
+     bool menu_open = false, quit = false;
++    // CX10 r90: DISPLAY > HUD refresh (Hz, flying only; menu/replay
++    // immediate). Set from hud::setting::hud_refresh_hz at start.
++    int hud_refresh_hz = 10;
+     bool channel_open = false;
+     // HUD > Trick Library: open, the trick chosen, and when its animation began.
+     // A frame asked for over the control socket ("screenshot"): the app dumps its next one.
+--- a/ui/menu_rows.cpp
++++ b/ui/menu_rows.cpp
+@@ -264,6 +264,8 @@
+     rows.push_back(external("picture_size", "畫面大小", "光學邊緣被裁切時縮小整個畫面。"));
+     rows.push_back(choice("ui_scale", "介面縮放", display_choice(p, "ui_scale"), std::move(scales),
+         "HUD 字體與選單內容大小，面板位置不變。"));
++    rows.push_back(external("hud_refresh", "HUD 重繪",
++        "飛行中 HUD 與 OSD 數值每秒更新次數。越低畫面越不卡、數值越慢；越高數值越即時。選單與相簿即時。"));
+     if (caps.no_signal) rows.push_back(external("no_signal", "無訊號", "影像停止時螢幕顯示什麼。"));
+     MenuRow advanced; advanced.id = advanced.name = "進階"; advanced.heading = true;
+     rows.push_back(advanced);
+--- a/ui_lvgl/view.cpp
++++ b/ui_lvgl/view.cpp
+@@ -953,12 +953,14 @@
+     // renderer, LVGL redraw and overlay copy ran at up to 60 Hz and
+     // competed with decode/display on the A53s -- closing the HUD made
+     // 120 fps stutter almost vanish. Refresh HUD + Betaflight OSD at
+-    // 10 Hz while flying (menu closed); menu, HUD toggle and replay
+-    // stay immediate. Values are readouts, 100 ms is not visible lag.
++    // at DISPLAY > HUD refresh (r90, default 10 Hz) while flying
++    // (menu closed); menu, HUD toggle and replay stay immediate.
++    const uint64_t hud_interval_us =
++        1000000ULL / uint64_t(std::clamp(model_.hud_refresh_hz, 1, 60));
+     const bool hud_due = !initialized_ || model_.menu_open || replay ||
+         !model_.hud_visible() || old_hud_visible_ != model_.hud_visible() ||
+         now >= hud_next_update_;
+-    if (hud_due) hud_next_update_ = now + 100000;
++    if (hud_due) hud_next_update_ = now + hud_interval_us;
+     const auto& grid=replay?model_.backend.playback_grid:model_.backend.bf_grid;
+     const bool bf=model_.bf_osd && model_.hud_visible() && (replay?model_.backend.playback_osd_fresh:model_.backend.serial.fresh(now));
+     if(bf && bf_visible_ && old_theme_!=model_.theme) lv_obj_invalidate(bf_object_);   // its colour
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -561,6 +561,11 @@
+         model.version = std::string(kestrel_gnd_version) + " (" + kestrel_gnd_git_hash + ")";
+         model.decoder = "V4L2 / Wave5";
+         model.screen_mode = mode.current.label();
++        // CX10 r90: DISPLAY > HUD refresh, validated to the menu list.
++        {
++            const int hz = settings.get(hud::setting::hud_refresh_hz);
++            model.hud_refresh_hz = (hz==2||hz==5||hz==10||hz==20||hz==60) ? hz : 10;
++        }
+         model.backend.media.video_monitored = o.radio;
+         model.backend.service.adapter = std::string("fpvOS native ") + bsp::board().name;
+         model.backend.service.hardware_delegated = false;
+@@ -718,6 +723,15 @@
+                 printf("menu: audio record %s (next recording)\n",value?"ON":"OFF");
+                 return std::string(value?"錄音 ON（下次錄影生效）":"錄音 OFF");
+             }
++            if(id=="hud_refresh") {
++                if(value!=2 && value!=5 && value!=10 && value!=20 && value!=60)
++                    throw std::runtime_error("HUD refresh is 2/5/10/20/60 Hz");
++                settings.set(hud::setting::hud_refresh_hz,value);
++                settings.flush();
++                model.hud_refresh_hz=value;
++                printf("menu: hud refresh %d Hz\n",value);
++                return "HUD 重繪 " + std::to_string(value) + " Hz";
++            }
+             if(id=="usb_stream") {
+                 settings.set(web::setting::usb_stream,value!=0);
+                 settings.flush();
+@@ -1187,6 +1201,12 @@
+                 }
+             }
+             {
++                auto& hudrefresh=model.backend.controls["hud_refresh"]; hudrefresh={};
++                hudrefresh.known=hudrefresh.enabled=true;
++                hudrefresh.value=model.hud_refresh_hz;
++                hudrefresh.choices={{2,"2 Hz"},{5,"5 Hz"},{10,"10 Hz"},{20,"20 Hz"},{60,"60 Hz"}};
++            }
++            {
+                 auto& usbstream=model.backend.controls["usb_stream"]; usbstream={};
+                 usbstream.known=usbstream.enabled=true;
+                 usbstream.value=settings.get(web::setting::usb_stream)?1:0;
