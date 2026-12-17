@@ -27,6 +27,19 @@ package main
 // DIB section + StretchBlt (StretchDIBits only as logged
 // fallback), draws the status line with GDI text while there is
 // no frame, and logs the first paint/blit result.
+// v5 fixes "HUD but no picture" (user guessed 864p unsupported):
+// it is not resolution-specific. Both ffmpeg decoders were fed
+// TS over a pipe with -fflags nobuffer, and ffmpeg then never
+// finishes probing the pipe stream -- zero video frames and
+// zero audio at 720p, 864p and 1080p alike (reproduced on host
+// with a synthetic 1536x864@120 HEVC TS; the same args on a
+// file input work, which is why earlier host tests passed).
+// The HUD still drew because the Go TS scanner parses PID
+// 0x102 independently of ffmpeg, and the HW->SW->720 escalation
+// kept nobuffer in every attempt so it could never recover.
+// v5 drops nobuffer and bounds probing explicitly instead
+// (probesize/analyzeduration 1M), keeping discardcorrupt and
+// low_delay; first frame ~0.6-1.1 s in the host drip test.
 
 import (
 	"archive/zip"
@@ -472,6 +485,37 @@ func watchdogMessage(reason string) string {
 	return reason
 }
 
+// ffmpeg input args shared by both decoders. NEVER add
+// -fflags nobuffer here: with TS arriving over a pipe, ffmpeg
+// then never finishes probing and produces zero frames/audio
+// at any resolution (v1-v4 "HUD but no picture"; the same args
+// on a file input work, so file-based host tests miss it).
+// Bound probing explicitly instead so startup stays ~1 s.
+// Pure for tests.
+func ffmpegInputArgs() []string {
+	return []string{"-hide_banner", "-loglevel", "warning",
+		"-fflags", "discardcorrupt", "-flags", "low_delay",
+		"-probesize", "1000000", "-analyzeduration", "1000000"}
+}
+
+func videoFFmpegArgs(w, h int, hwaccel bool) []string {
+	args := ffmpegInputArgs()
+	if hwaccel {
+		args = append(args, "-hwaccel", "auto")
+	}
+	return append(args, "-i", "pipe:0",
+		"-map", "0:v:0",
+		"-vf", fmt.Sprintf("fps=60,scale=%d:%d:flags=bilinear,format=bgra", w, h),
+		"-f", "rawvideo", "pipe:1")
+}
+
+func audioFFmpegArgs() []string {
+	return append(ffmpegInputArgs(), "-i", "pipe:0",
+		"-map", "0:a:0?",
+		"-af", "aresample=async=1:first_pts=0",
+		"-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1")
+}
+
 // session runs one connection: HTTP TS in, ffmpeg video+audio out.
 func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.setStatus(msgConnecting)
@@ -554,21 +598,8 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.setStatus(msgLive)
 	w, h := a.resolution()
 
-	videoArgs := []string{"-hide_banner", "-loglevel", "warning",
-		"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay"}
-	if hwaccel {
-		videoArgs = append(videoArgs, "-hwaccel", "auto")
-	}
-	videoArgs = append(videoArgs, "-i", "pipe:0",
-		"-map", "0:v:0",
-		"-vf", fmt.Sprintf("fps=60,scale=%d:%d:flags=bilinear,format=bgra", w, h),
-		"-f", "rawvideo", "pipe:1")
-	audioArgs := []string{"-hide_banner", "-loglevel", "warning",
-		"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
-		"-i", "pipe:0",
-		"-map", "0:a:0?",
-		"-af", "aresample=async=1:first_pts=0",
-		"-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"}
+	videoArgs := videoFFmpegArgs(w, h, hwaccel)
+	audioArgs := audioFFmpegArgs()
 
 	vcmd := exec.Command(ffmpeg, videoArgs...)
 	acmd := exec.Command(ffmpeg, audioArgs...)

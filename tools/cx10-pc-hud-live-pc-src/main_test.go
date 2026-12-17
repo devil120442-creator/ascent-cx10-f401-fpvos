@@ -408,6 +408,34 @@ func TestSessionWatchdog(t *testing.T) {
 	}
 }
 
+// v5 regression: -fflags nobuffer on a pipe TS input makes
+// ffmpeg produce zero video frames and zero audio at every
+// resolution (864p included), while the Go HUD scanner still
+// draws -- the user's "HUD but no picture". File-input tests
+// do not catch it, so pin the args here.
+func TestFFmpegArgsNoNobuffer(t *testing.T) {
+	for _, args := range [][]string{
+		videoFFmpegArgs(1920, 1080, true),
+		videoFFmpegArgs(1280, 720, false),
+		audioFFmpegArgs(),
+	} {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "nobuffer") {
+			t.Fatalf("nobuffer in ffmpeg args: %s", joined)
+		}
+		if !strings.Contains(joined, "-probesize 1000000") ||
+			!strings.Contains(joined, "pipe:0") {
+			t.Fatalf("probe bound / pipe input missing: %s", joined)
+		}
+	}
+	if got := strings.Join(videoFFmpegArgs(1920, 1080, false), " "); !strings.Contains(got, "scale=1920:1080") {
+		t.Fatalf("1080 scale missing: %s", got)
+	}
+	if got := strings.Join(videoFFmpegArgs(1280, 720, true), " "); !strings.Contains(got, "-hwaccel auto") {
+		t.Fatalf("hwaccel missing: %s", got)
+	}
+}
+
 func TestLetterboxRect(t *testing.T) {
 	// 1920x1080 frame in the N3450-sized window: full width,
 	// centred vertically, never larger than the client area.
