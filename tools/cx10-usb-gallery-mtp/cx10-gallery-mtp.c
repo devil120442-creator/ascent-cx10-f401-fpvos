@@ -1,4 +1,19 @@
-/* CX10 USB gallery MTP responder (r107 candidate: r106 log
+/* CX10 USB gallery MTP responder (r108 candidate: r107
+ * confirmed by user 2026-12-17 21:21 on iPhone + Windows,
+ * but Xiaomi Pad 5 (Android 13) showed no disk; the MSC
+ * volume was a superfloppy (no partition table), which
+ * Android vold may not mount. r108 adds an MBR partition
+ * (type 0x0C at sector 2048) in the MSC daemon; here only
+ * version strings change. Also r108 replug fix (user
+ * 2026-12-17 21:25: r107 replug to Windows/iPhone no longer
+ * recognised): ep0 DISABLE/UNBIND/DeviceReset now queue a
+ * full session reset (session/pushback/cancel) for the bulk
+ * loop, serve() no longer polls ep0 (its thread owns it) and
+ * no longer busy-spins on bulk HUP while unplugged. The
+ * gadget-level re-enumeration watcher lives in the switch
+ * script (S41 skips gallery ON). Identity PID 0x0112 /
+ * CX10-GALLERY-R108 / bcdDevice 0x0108 (valid BCD).
+ * r107 candidate: r106 log
  * 2026-12-17 20:53 showed the ep0 thread working (MSC
  * GetMaxLUN write=1, INQUIRY OK) but Windows then sent MSC
  * READ FORMAT CAPACITIES 0x23, we refused it, and the disk
@@ -126,6 +141,9 @@ static char g_sync_partner[128] = "";
 static char g_friendly_name[128] = "Ascent Goggles Gallery";
 static volatile sig_atomic_t g_stop = 0;
 static _Atomic bool g_cancel = false;
+/* r108: ep0 thread queues a host reset on DISABLE/UNBIND/
+ * DeviceReset; the bulk loop applies it (it owns pushback). */
+static _Atomic bool g_host_reset = false;
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
@@ -348,6 +366,9 @@ static void poll_ep0(int timeout_ms) {
         fprintf(stderr, "cx10-gallery-mtp: ep0 event %s (%d)\n",
                 ev.type < (int)(sizeof names / sizeof names[0])
                     ? names[ev.type] : "?", ev.type);
+        if (ev.type == FUNCTIONFS_DISABLE ||
+            ev.type == FUNCTIONFS_UNBIND)
+            g_host_reset = true;   /* replug: drop stale session */
     }
 }
 /* r106: ep0 runs on its own thread (Dot 20:45). FunctionFS
@@ -427,6 +448,7 @@ static ssize_t read_container(uint8_t *buf, size_t cap) {
             if (n >= 0) break;
             if (errno == EINTR && !g_stop) continue;
             if ((errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop) {
+                if (g_host_reset) return -1;  /* host replugged */
                 /* Spurious readable before enable (r105): wait for
                  * real data; ep0 thread keeps control alive. */
                 struct pollfd pfd = { .fd = g_in, .events = POLLIN };
@@ -508,8 +530,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r107");
-    buf_str(b, "CX10-GALLERY-R107"); /* DeviceInfo serial only (not the USB descriptor serial) */
+    buf_str(b, "fpvOS r108");
+    buf_str(b, "CX10-GALLERY-R108"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
@@ -927,11 +949,19 @@ static bool serve(void) {
          * daemon, rolled back, and the menu fell back to OFF.
          * Stay alive until SIGTERM; a lost host only resets the
          * session. (HOST_TEST keeps EOF = exit for the test child.) */
-        struct pollfd pfds[2] = {
+        if (g_host_reset) {
+            g_host_reset = false;
+            fprintf(stderr, "cx10-gallery-mtp: host reset, session cleared\n");
+            g_session_open = false;
+            g_cancel = false;
+            clear_pushback();
+        }
+        /* r108: poll bulk only; ep0 has its own thread (polling
+         * it here without reading caused busy wakeups). */
+        struct pollfd pfds[1] = {
             { .fd = g_in, .events = POLLIN, .revents = 0 },
-            { .fd = g_ep0, .events = POLLIN, .revents = 0 },
         };
-        int nfds = g_ep0 >= 0 ? 2 : 1;
+        int nfds = 1;
         int r = g_pend_len >= 12 ? 1 : poll(pfds, nfds, 1000);
         if (r < 0) { if (errno == EINTR) continue; return false; }
         if (g_pend_len < 12 && !(pfds[0].revents & POLLIN)) {
@@ -942,7 +972,9 @@ static bool serve(void) {
                 if (g_session_open)
                     fprintf(stderr, "cx10-gallery-mtp: host gone, session reset\n");
                 g_session_open = false;
+                g_cancel = false;
                 clear_pushback();
+                poll(NULL, 0, 100);  /* r108: no HUP busy-spin */
                 continue;
 #endif
             }
@@ -957,7 +989,9 @@ static bool serve(void) {
             fprintf(stderr, "cx10-gallery-mtp: bulk read failed (%s), session reset\n",
                     strerror(errno));
             g_session_open = false;
+            g_cancel = false;
             clear_pushback();
+            poll(NULL, 0, 100);
             continue;
 #endif
         }
@@ -1028,6 +1062,7 @@ static void handle_setup(const struct usb_ctrlrequest *s) {
         if (s->bRequest == 0x66) { /* DeviceReset: ack */
             ssize_t r = write(g_ep0, "", 0); (void)r;
             g_session_open = false;
+            g_host_reset = true;
             return;
         }
         if (s->bRequest == 0x67) { /* GetDeviceStatus */

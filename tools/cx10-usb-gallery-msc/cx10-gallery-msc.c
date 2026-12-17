@@ -1,4 +1,30 @@
-/* CX10 USB gallery mass-storage responder (r107 candidate:
+/* CX10 USB gallery mass-storage responder (r108 candidate:
+ * r107 hardware (user 2026-12-17 21:21 Taipei): iPhone and
+ * Windows both normal, Xiaomi Pad 5 (21051182G, Android 13)
+ * showed no disk. r107's virtual volume was a superfloppy --
+ * FAT32 boot sector at LBA 0, hidden sectors 0, no partition
+ * table. Windows/iOS mount that; Android vold builds public
+ * volumes from the partition table (sgdisk scan, MBR types
+ * 0x06/0x0B/0x0C/0x0E), and an unpartitioned disk only gets a
+ * blkid whole-disk fallback that vendor vold may not take.
+ * r108 presents a standard USB-stick layout instead: MBR at
+ * LBA 0, partition 1 type 0x0C (W95 FAT32 LBA) starting at
+ * sector 2048 (1 MiB aligned, like vold partitionPublic),
+ * FAT32 volume shifted by that offset, BPB hidden sectors
+ * 2048, READ CAPACITY / FORMAT CAPACITIES report the whole
+ * disk. Windows/iOS accept MBR equally. READ CBW log now
+ * carries LBA for the first 60 READs so an Android log shows
+ * whether it read the MBR / partition boot sector / FAT.
+ * Identity PID 0x0112 / CX10-GALLERY-R108 / bcdDevice 0x0108
+ * (valid BCD). Also r108 replug fix (user 21:25: r107 replug
+ * to Windows/iPhone no longer recognised): DISABLE/UNBIND
+ * queue UNIT ATTENTION (06/28/00 medium may have changed)
+ * for the next non-INQUIRY command after re-enable, so the
+ * host re-probes capacity/medium instead of trusting the
+ * stale session; gadget re-enumeration watcher is in the
+ * switch script. Candidate, not hardware-confirmed; fall back
+ * r107 (iPhone/Windows confirmed) / r102 / r90 / r67.
+ * r107 candidate:
  * r106 log 2026-12-17 20:53: ep0 thread worked -- GetMaxLUN
  * write=1, INQUIRY x2 OK -- then Windows sent READ FORMAT
  * CAPACITIES (0x23, xfer=252), we answered unsupported/invalid
@@ -79,6 +105,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -100,6 +127,7 @@
 #define SPC 128u                 /* 64 KiB clusters */
 #define CLUSTER_BYTES (SECTOR * SPC)
 #define RESERVED 32u
+#define PART_START 2048u         /* MBR partition 1 LBA (1 MiB) */
 #define NFATS 2u
 #define BULK_CHUNK 8192          /* proven FunctionFS write size */
 
@@ -120,7 +148,7 @@ static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
 /* Virtual volume layout */
-static uint32_t g_fat_sectors, g_total_sectors, g_total_clusters;
+static uint32_t g_fat_sectors, g_vol_sectors, g_total_sectors, g_total_clusters;
 static uint32_t g_root_cluster = 2, g_dir_cluster, g_dir_clusters;
 static uint32_t *g_fat = NULL;           /* g_total_clusters+2 entries */
 static uint8_t *g_root_dir = NULL;       /* one cluster */
@@ -132,6 +160,7 @@ static int g_in = -1, g_out = -1, g_ep0 = -1;
  * the ep0 thread (BOT reset / DISABLE); guard the triple with
  * a mutex so REQUEST SENSE never reads a torn combination. */
 static pthread_mutex_t g_sense_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic bool g_ua_pending = false;  /* r108 replug UA */
 static uint8_t g_sense_key = 0, g_sense_asc = 0, g_sense_ascq = 0;
 
 static bool write_all(int fd, const void *buf, size_t n) {
@@ -322,7 +351,8 @@ static bool build_volume(void) {
     if (g_total_clusters < 65525) g_total_clusters = 65525;
     g_free_clusters = g_total_clusters - used;
     g_fat_sectors = (uint32_t)(((uint64_t)(g_total_clusters + 2) * 4 + SECTOR - 1) / SECTOR);
-    g_total_sectors = RESERVED + NFATS * g_fat_sectors + g_total_clusters * SPC;
+    g_vol_sectors = RESERVED + NFATS * g_fat_sectors + g_total_clusters * SPC;
+    g_total_sectors = PART_START + g_vol_sectors;   /* whole disk */
 
     g_fat = calloc((size_t)g_total_clusters + 2, 4);
     g_root_dir = calloc(1, CLUSTER_BYTES);
@@ -375,8 +405,9 @@ static bool build_volume(void) {
         off += dir_entry(g_gallery_dir + off, f->name, f->alias, 0x21,
                          f->first_cluster, (uint32_t)f->size, f->mtime);
     }
-    fprintf(stderr, "cx10-gallery-msc: volume %u sectors (%llu MiB), %d files, %u clusters used, %u free\n",
-            g_total_sectors, (unsigned long long)g_total_sectors / 2048,
+    fprintf(stderr, "cx10-gallery-msc: disk %u sectors, MBR partition1 type 0x0c start %u volume %u sectors (%llu MiB), %d files, %u clusters used, %u free\n",
+            g_total_sectors, PART_START, g_vol_sectors,
+            (unsigned long long)g_vol_sectors / 2048,
             g_nfiles, used, g_free_clusters);
     return true;
 }
@@ -394,8 +425,8 @@ static void boot_sector(uint8_t *s) {
     s[21] = 0xF8;
     put16(s + 22, 0);              /* fatsz16 */
     put16(s + 24, 63); put16(s + 26, 255);
-    put32(s + 28, 0);              /* hidden */
-    put32(s + 32, g_total_sectors);
+    put32(s + 28, PART_START);     /* hidden sectors before partition */
+    put32(s + 32, g_vol_sectors);
     put32(s + 36, g_fat_sectors);
     put16(s + 40, 0); put16(s + 42, 0);
     put32(s + 44, g_root_cluster);
@@ -416,11 +447,30 @@ static void fsinfo_sector(uint8_t *s) {
     put32(s + 508, 0xAA550000u);
 }
 
-/* Fill one 512-byte sector of the virtual volume. */
+/* MBR: one partition, type 0x0C (W95 FAT32 LBA) -- the type
+ * Android vold recognises for a public FAT volume -- starting
+ * at PART_START, covering the whole FAT32 volume. */
+static void mbr_sector(uint8_t *s) {
+    memset(s, 0, SECTOR);
+    put32(s + 440, 0xC1082026u);   /* disk signature */
+    uint8_t *e = s + 446;
+    e[0] = 0x00;                   /* not bootable */
+    e[1] = 0x20; e[2] = 0x21; e[3] = 0x00;   /* first CHS (LBA used) */
+    e[4] = 0x0C;                   /* W95 FAT32 (LBA) */
+    e[5] = 0xFE; e[6] = 0xFF; e[7] = 0xFF;   /* last CHS */
+    put32(e + 8, PART_START);
+    put32(e + 12, g_vol_sectors);
+    s[510] = 0x55; s[511] = 0xAA;
+}
+
+/* Fill one 512-byte sector of the virtual disk. */
 /* Returns false on real-file short read / error (Dot 20:18:
  * never silently zero-fill file data; caller fails the READ). */
 static bool read_sector(uint32_t lba, uint8_t *out) {
     memset(out, 0, SECTOR);
+    if (lba == 0) { mbr_sector(out); return true; }
+    if (lba < PART_START) return true;    /* alignment gap: zeros */
+    lba -= PART_START;                    /* partition-relative */
     if (lba == 0 || lba == 6) { boot_sector(out); return true; }
     if (lba == 1 || lba == 7) { fsinfo_sector(out); return true; }
     if (lba < RESERVED) return true;
@@ -504,6 +554,16 @@ static bool drain_data(uint32_t n) {
 static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *residue) {
     uint8_t op = cb[0];
     *residue = xfer;
+    /* r108: after a replug (DISABLE/UNBIND), answer the first
+     * non-INQUIRY/REQUEST-SENSE command with UNIT ATTENTION
+     * so the host re-probes instead of reusing stale state. */
+    if (g_ua_pending && op != 0x12 && op != 0x03) {
+        g_ua_pending = false;
+        if (!dir_in && xfer && !drain_data(xfer)) return 1;
+        set_sense(0x06, 0x28, 0x00);
+        fprintf(stderr, "cx10-gallery-msc: UNIT ATTENTION on op %02x (replug)\n", op);
+        return 1;
+    }
     uint8_t buf[256];
     switch (op) {
     case 0x00: /* TEST UNIT READY */
@@ -528,7 +588,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
                 *residue = xfer - n;
                 return 0;
             } else if (cb[2] == 0x80) {
-                const char *serial = "CX10-GALLERY-R107";
+                const char *serial = "CX10-GALLERY-R108";
                 size_t sl = strlen(serial);
                 buf[3] = (uint8_t)sl;
                 memcpy(buf + 4, serial, sl);
@@ -541,7 +601,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             } else if (cb[2] == 0x83) {
                 buf[3] = 20;
                 buf[4] = 0x02; buf[5] = 0x01; buf[7] = 16;
-                memcpy(buf + 8, "CX10-GALLERY-R107", 16);
+                memcpy(buf + 8, "CX10-GALLERY-R108", 16);
                 uint32_t n = 24;
                 if (n > alloc) n = alloc;
                 if (n > xfer) n = xfer;
@@ -763,11 +823,23 @@ static bool serve_one(const uint8_t *cbw) {
     if (cb_len > 16) cb_len = 16;
     uint32_t residue = xfer;
     g_cbw_count++;
-    if (cbw[15] != 0x28 || g_cbw_count <= 20 || (g_cbw_count % 1000) == 0)
-        fprintf(stderr, "cx10-gallery-msc: CBW #%u op=%02x xfer=%u dir=%s tag=%u\n",
-                g_cbw_count, cbw[15], xfer, dir_in ? "in" : "out", tag);
+    /* r108: log READ LBA for the first 60 READs so an Android
+     * log shows MBR (0) -> partition boot (2048) -> FAT/root
+     * progression, or where it stopped. */
+    static unsigned read_count = 0;
+    bool log_cbw = cbw[15] != 0x28 || ++read_count <= 60 ||
+                   (read_count % 1000) == 0;
+    if (log_cbw) {
+        if (cbw[15] == 0x28 || cbw[15] == 0x2A)
+            fprintf(stderr, "cx10-gallery-msc: CBW #%u op=%02x lba=%u blocks=%u xfer=%u dir=%s tag=%u\n",
+                    g_cbw_count, cbw[15], be32(cbw + 17), be16(cbw + 22),
+                    xfer, dir_in ? "in" : "out", tag);
+        else
+            fprintf(stderr, "cx10-gallery-msc: CBW #%u op=%02x xfer=%u dir=%s tag=%u\n",
+                    g_cbw_count, cbw[15], xfer, dir_in ? "in" : "out", tag);
+    }
     int status = handle_scsi(cbw + 15, xfer, dir_in, &residue);
-    if (cbw[15] != 0x28 || g_cbw_count <= 20 || (g_cbw_count % 1000) == 0)
+    if (log_cbw)
         fprintf(stderr, "cx10-gallery-msc: CSW #%u status=%d residue=%u\n",
                 g_cbw_count, status, residue);
     uint8_t csw[13];
@@ -816,8 +888,10 @@ static bool poll_ep0(int timeout_ms) {
         static const char *names[] = {"BIND","UNBIND","ENABLE","DISABLE","SETUP","SUSPEND","RESUME"};
         fprintf(stderr, "cx10-gallery-msc: ep0 event %s (%d)\n",
                 ev.type < 7 ? names[ev.type] : "?", ev.type);
-        if (ev.type == FUNCTIONFS_DISABLE || ev.type == FUNCTIONFS_UNBIND)
+        if (ev.type == FUNCTIONFS_DISABLE || ev.type == FUNCTIONFS_UNBIND) {
             set_sense(0, 0, 0);
+            g_ua_pending = true;   /* r108: replug re-probe */
+        }
         return true;
     }
 }
@@ -950,7 +1024,7 @@ int main(int argc, char **argv) {
         int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
     }
-    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r107)\n", g_gallery, ffs_dir);
+    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r108)\n", g_gallery, ffs_dir);
     if (!scan_gallery() || !build_volume()) {
         fprintf(stderr, "cx10-gallery-msc: gallery scan/volume build failed\n");
         return 1;
@@ -1052,6 +1126,7 @@ int main(void) {
         printf("dumped %u sectors to %s\n", g_total_sectors, dump);
     }
 
+    g_ua_pending = true;  /* simulate replug DISABLE/UNBIND */
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 1; }
     pid_t pid = fork();
@@ -1070,6 +1145,12 @@ int main(void) {
           memcmp(buf + 8, "CX10", 4) == 0 && (buf[1] & 0x80),
           "INQUIRY removable CX10");
     uint8_t cb_tur[6] = {0x00,0,0,0,0,0};
+    CHECK(bot(cb_tur, 6, 0, true, NULL, NULL) == 1,
+          "replug UNIT ATTENTION on first TUR");
+    uint8_t cb_sense_ua[6] = {0x03,0,0,0,18,0};
+    CHECK(bot(cb_sense_ua, 6, 18, true, NULL, buf) == 0 &&
+          buf[2] == 0x06 && buf[12] == 0x28,
+          "sense UNIT ATTENTION/medium changed");
     CHECK(bot(cb_tur, 6, 0, true, NULL, NULL) == 0, "TEST UNIT READY");
     /* Windows probes READ FORMAT CAPACITIES (0x23, alloc 252)
      * right after INQUIRY; r106 answered invalid opcode and the
@@ -1102,14 +1183,26 @@ int main(void) {
     uint8_t cb_ms[6] = {0x1A, 0, 0x3F, 0, 24, 0};
     CHECK(bot(cb_ms, 6, 24, true, NULL, buf) == 0 && (buf[2] & 0x80),
           "MODE SENSE WP bit set");
-    /* boot sector */
+    /* MBR at LBA 0: partition 1 type 0x0C at PART_START (r108;
+     * r107 superfloppy showed no disk on Android Pad 5) */
     uint8_t cb_rd[10] = {0x28,0,0,0,0,0,0,0,1,0};
     CHECK(bot(cb_rd, 10, 512, true, NULL, buf) == 0 &&
           buf[510] == 0x55 && buf[511] == 0xAA &&
-          memcmp(buf + 82, "FAT32", 5) == 0 && buf[13] == SPC,
-          "boot sector FAT32");
+          buf[446] == 0x00 && buf[450] == 0x0C &&
+          get32(buf + 454) == PART_START &&
+          get32(buf + 458) == g_vol_sectors &&
+          buf[462] == 0 && buf[466] == 0,
+          "MBR partition1 type 0x0C start 2048");
+    /* partition boot sector at PART_START, hidden=PART_START */
+    put_be32(cb_rd + 2, PART_START); put_be16(cb_rd + 7, 1);
+    CHECK(bot(cb_rd, 10, 512, true, NULL, buf) == 0 &&
+          buf[510] == 0x55 && buf[511] == 0xAA &&
+          memcmp(buf + 82, "FAT32", 5) == 0 && buf[13] == SPC &&
+          get32(buf + 28) == PART_START &&
+          get32(buf + 32) == g_vol_sectors,
+          "partition boot sector FAT32 hidden=2048");
     /* root dir cluster */
-    uint32_t data_start = RESERVED + NFATS * g_fat_sectors;
+    uint32_t data_start = PART_START + RESERVED + NFATS * g_fat_sectors;
     uint32_t root_lba = data_start;
     put_be32(cb_rd + 2, root_lba); put_be16(cb_rd + 7, 1);
     CHECK(bot(cb_rd, 10, 512, true, NULL, buf) == 0 &&

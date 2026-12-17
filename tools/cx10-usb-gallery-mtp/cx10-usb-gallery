@@ -1,5 +1,19 @@
 #!/bin/sh
-# CX10 USB gallery (r107 candidate): r106 log 20:53 ep0 thread
+# CX10 USB gallery (r108 candidate): r107 user-confirmed
+# 2026-12-17 21:21 iPhone + Windows normal, Xiaomi Pad 5
+# (21051182G, Android 13) showed no disk. MSC volume was a
+# superfloppy (FAT32 at LBA 0, no partition table); Android
+# vold builds public volumes from the partition table, so
+# r108 MSC presents MBR + partition 1 type 0x0C at sector
+# 2048 (Windows/iOS accept MBR too). Also replug fix (user
+# 21:25: r107 replug to Windows/iPhone no longer recognised):
+# the DWC2 gadget does not re-enumerate on its own after a
+# disconnect (r81-r84) and the S41 watchdog skips gallery ON,
+# so start() now launches a gallery watcher that soft-
+# reconnects / rebinds the UDC while ON and not configured.
+# Identity PID 0x0112 /
+# CX10-GALLERY-R108 / bcdDevice 0x0108 (valid BCD).
+# r107 candidate: r106 log 20:53 ep0 thread
 # worked (GetMaxLUN write=1, INQUIRY OK) but Windows then sent
 # MSC READ FORMAT CAPACITIES 0x23, daemon refused it, disk
 # probe stopped, no disk/Explorer device; MTP only 4 probe ops.
@@ -82,6 +96,7 @@ ready=/run/cx10-usb-gallery.ready
 pidfile=/run/cx10-usb-gallery.pid
 msc_pidfile=/run/cx10-usb-gallery-msc.pid
 msc_ready=/run/cx10-usb-gallery-msc.ready
+watch_pidfile=/run/cx10-usb-gallery-watch.pid
 log=/run/cx10-usb-gallery.log
 plog=/persist/cx10-usb-gallery.log
 failfile=/run/cx10-usb-gallery.fail
@@ -151,6 +166,45 @@ soft_reconnect() {
     fi
 }
 
+# r108 gallery replug watcher: while ON (marker exists), if the
+# UDC is not configured for >=4 s (host unplugged / replug not
+# enumerating -- known DWC2 behaviour, r81-r84; S41 skips
+# gallery ON), force re-enumeration, alternating soft_connect
+# disconnect/connect and a full UDC rebind, at most every 8 s
+# so a plugged host gets time to enumerate. Daemons stay alive
+# across both (FunctionFS descriptors are retained; ep0
+# DISABLE/UNBIND queue their session resets). Exits when the
+# marker disappears; stop() also kills it first.
+gallery_watch() {
+    seen=0; lost=0; since=99; action=0
+    say "gallery watcher started (replug re-enumeration)"
+    while [ -e "$marker" ]; do
+        sleep 1
+        [ -e "$marker" ] || break
+        state=$(cat "$udc/state" 2>/dev/null || echo x)
+        if [ "$state" = "configured" ]; then
+            [ "$seen" = 0 ] && say "gallery watcher: host configured"
+            seen=1; lost=0; since=99
+            continue
+        fi
+        lost=$((lost + 1)); since=$((since + 1))
+        if [ "$lost" -ge 4 ] && [ "$since" -ge 8 ]; then
+            action=$((action + 1))
+            if [ "$seen" = 1 ] && [ $((action % 2)) = 0 ]; then
+                say "gallery watcher: not configured ${lost}s (state=$state), UDC rebind #$action"
+                printf '\n' > "$g/UDC" 2>>"$log" || true
+                sleep 1
+                echo 8000000.usb > "$g/UDC" 2>>"$log" || say "gallery watcher: rebind FAILED"
+            else
+                say "gallery watcher: not configured ${lost}s (state=$state seen=$seen), soft reconnect #$action"
+                soft_reconnect
+            fi
+            since=0
+        fi
+    done
+    say "gallery watcher exiting (marker gone)"
+}
+
 ensure_os_desc() {
     # S40 sets these at boot for WINNCM; re-assert so the MTP
     # CompatibleID the daemon advertises is actually served.
@@ -175,6 +229,7 @@ restore_network() {
     # the watchdog can help, kill the daemon before unbind, wait
     # for usb0 with retries, log the verify result, and always
     # return 0 (best-effort rescue; watchdog + replug finish it).
+    kill_pidfile "$watch_pidfile"
     rm -f "$marker" "$ready" "$msc_ready"
     kill_pidfile "$pidfile"
     kill_pidfile "$msc_pidfile"
@@ -256,6 +311,7 @@ fail_at() {
 # FunctionFS mount/function/link) so a retry starts clean instead
 # of failing on EEXIST or a half-dead ep0 (r93).
 clean_stale() {
+    kill_pidfile "$watch_pidfile"
     rm -f "$g/configs/c.1/ffs.mtp" "$g/configs/c.1/ffs.msc"
     kill_pidfile "$pidfile"
     kill_pidfile "$msc_pidfile"
@@ -357,11 +413,11 @@ start() {
         { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
           echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
     fi
-    echo 0x0111 > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R107 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x0112 > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R108 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
     # bcdDevice must be valid BCD (nibbles 0-9); 0x010A/0x010B
     # writes are refused by the kernel (r100/r101 auto-OFF).
-    echo 0x0107 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x0108 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -391,13 +447,13 @@ start() {
     # configfs readback is lowercase hex (0x010f); normalise case
     # before comparing (r100 matched *010A* and always rolled back).
     pid_lc=$(printf %s "$pid" | tr 'A-F' 'a-f')
-    [ "$pid_lc" = "0x0111" ] || { say "verify FAIL: idProduct not 0x0111 (read $pid)"; ok=0; }
+    [ "$pid_lc" = "0x0112" ] || { say "verify FAIL: idProduct not 0x0112 (read $pid)"; ok=0; }
     # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
     # write would silently reuse a cached Windows identity.
-    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R107" ] || { say "verify FAIL: serial not CX10-GALLERY-R107"; ok=0; }
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R108" ] || { say "verify FAIL: serial not CX10-GALLERY-R108"; ok=0; }
     bcd=$(cat "$g/bcdDevice" 2>/dev/null)
     bcd_lc=$(printf %s "$bcd" | tr 'A-F' 'a-f')
-    [ "$bcd_lc" = "0x0107" ] || { say "verify FAIL: bcdDevice not 0x0107 (read $bcd)"; ok=0; }
+    [ "$bcd_lc" = "0x0108" ] || { say "verify FAIL: bcdDevice not 0x0108 (read $bcd)"; ok=0; }
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     kill -0 "$(cat "$msc_pidfile")" 2>/dev/null || { say "verify FAIL: msc daemon died after bind"; ok=0; }
     udc_state
@@ -405,6 +461,9 @@ start() {
         fail_at "verify"; return 1
     fi
     say "MTP+MSC gallery up (verified bound; USB network is down until OFF)"
+    gallery_watch >>"$log" 2>&1 &
+    echo $! > "$watch_pidfile"
+    say "gallery watcher pid $(cat "$watch_pidfile")"
     return 0
 }
 
