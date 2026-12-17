@@ -1,4 +1,18 @@
-/* CX10 USB gallery mass-storage responder (r104 candidate).
+/* CX10 USB gallery mass-storage responder (r105 candidate).
+ * r105: r104 enumerated on Windows (MI_00 WPD + MI_01 USBSTOR
+ * both status=OK) yet Explorer showed no device (user 20:39,
+ * test log 20:37). Daemon evidence: MTP got only 4 driver-probe
+ * ops (no storage enumeration) and the MSC daemon logged NO ep0
+ * event during ON -- ENABLE and the GetMaxLUN SETUP were only
+ * drained after switch OFF, and the GetMaxLUN reply write=-1
+ * (host already gone). So the MSC serve loop was stuck in the
+ * blocking 31-byte CBW read_all (bulk OUT poll reporting
+ * readable before/without a CBW) and never serviced ep0:
+ * GetMaxLUN went unanswered, USBSTOR never started SCSI, no
+ * disk. r105 assembles the CBW non-blocking across poll
+ * iterations, drains ALL queued ep0 events before bulk, logs
+ * every non-READ CBW (READ sampled) and ep0 reply errno.
+ *
  * r104: r103 auto-OFF, FAIL_STEP=msc-daemon-ready (user photo +
  * test log 2026-12-17 20:32 Taipei). Root cause: write_descriptors
  * wrote header/FS/HS in three write() calls; FunctionFS parses
@@ -105,11 +119,27 @@ static bool write_all(int fd, const void *buf, size_t n) {
     }
     return true;
 }
+static bool poll_ep0(int timeout_ms);
 static bool read_all(int fd, void *buf, size_t n) {
     uint8_t *p = buf;
     while (n) {
         ssize_t r = read(fd, p, n);
-        if (r < 0) { if (errno == EINTR && !g_stop) continue; return false; }
+        if (r < 0) {
+            if (errno == EINTR && !g_stop) continue;
+            /* r105: bulk OUT is O_NONBLOCK so CBW assembly cannot
+             * starve ep0; data-out drain waits here instead,
+             * still servicing ep0 while it waits. */
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop) {
+                struct pollfd pfds[2] = {
+                    { .fd = fd, .events = POLLIN },
+                    { .fd = g_ep0, .events = POLLIN },
+                };
+                poll(pfds, g_ep0 >= 0 ? 2 : 1, 500);
+                if (g_ep0 >= 0) while (poll_ep0(0)) { }
+                continue;
+            }
+            return false;
+        }
         if (r == 0) return false;
         p += r; n -= (size_t)r;
     }
@@ -674,9 +704,8 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
     }
 }
 
-static bool serve_one(void) {
-    uint8_t cbw[31];
-    if (!read_all(g_in, cbw, sizeof cbw)) return false;
+static unsigned g_cbw_count = 0;
+static bool serve_one(const uint8_t *cbw) {
     if (get32(cbw) != 0x43425355u) { /* "USBC" */
         fprintf(stderr, "cx10-gallery-msc: bad CBW signature %08x\n", get32(cbw));
         return false;
@@ -687,7 +716,14 @@ static bool serve_one(void) {
     uint8_t cb_len = cbw[14] & 0x1F;
     if (cb_len > 16) cb_len = 16;
     uint32_t residue = xfer;
+    g_cbw_count++;
+    if (cbw[15] != 0x28 || g_cbw_count <= 20 || (g_cbw_count % 1000) == 0)
+        fprintf(stderr, "cx10-gallery-msc: CBW #%u op=%02x xfer=%u dir=%s tag=%u\n",
+                g_cbw_count, cbw[15], xfer, dir_in ? "in" : "out", tag);
     int status = handle_scsi(cbw + 15, xfer, dir_in, &residue);
+    if (cbw[15] != 0x28 || g_cbw_count <= 20 || (g_cbw_count % 1000) == 0)
+        fprintf(stderr, "cx10-gallery-msc: CSW #%u status=%d residue=%u\n",
+                g_cbw_count, status, residue);
     uint8_t csw[13];
     memset(csw, 0, sizeof csw);
     put32(csw, 0x53425355u); /* "USBS" */
@@ -699,13 +735,13 @@ static bool serve_one(void) {
 }
 
 #ifndef HOST_TEST
-static void poll_ep0(int timeout_ms) {
-    if (g_ep0 < 0) return;
+static bool poll_ep0(int timeout_ms) {
+    if (g_ep0 < 0) return false;
     struct pollfd pfd = { .fd = g_ep0, .events = POLLIN };
-    if (poll(&pfd, 1, timeout_ms) <= 0) return;
+    if (poll(&pfd, 1, timeout_ms) <= 0) return false;
     struct usb_functionfs_event ev;
     ssize_t r = read(g_ep0, &ev, sizeof ev);
-    if (r < (ssize_t)sizeof ev) return;
+    if (r < (ssize_t)sizeof ev) return false;
     if (ev.type == FUNCTIONFS_SETUP) {
         const struct usb_ctrlrequest *s = &ev.u.setup;
         fprintf(stderr, "cx10-gallery-msc: ep0 SETUP type=%02x req=%02x val=%04x idx=%04x len=%04x\n",
@@ -715,31 +751,44 @@ static void poll_ep0(int timeout_ms) {
             /* Get Max LUN: one LUN */
             uint8_t lun = 0;
             ssize_t w = write(g_ep0, &lun, 1);
-            fprintf(stderr, "cx10-gallery-msc: GetMaxLUN reply write=%zd\n", w);
-            return;
+            fprintf(stderr, "cx10-gallery-msc: GetMaxLUN reply write=%zd errno=%d\n",
+                    w, w < 0 ? errno : 0);
+            return true;
         }
         if ((s->bRequestType & 0x60) == 0x20 && s->bRequest == 0xFF) {
             /* Bulk-Only Mass Storage Reset: ack, clear sense */
             set_sense(0, 0, 0);
             ssize_t w = write(g_ep0, "", 0);
-            fprintf(stderr, "cx10-gallery-msc: BOT reset ack write=%zd\n", w);
-            return;
+            fprintf(stderr, "cx10-gallery-msc: BOT reset ack write=%zd errno=%d\n",
+                    w, w < 0 ? errno : 0);
+            return true;
         }
         if (s->bRequestType & 0x80) { ssize_t x = read(g_ep0, NULL, 0); (void)x; }
         else { ssize_t x = write(g_ep0, NULL, 0); (void)x; }
+        return true;
     } else {
         static const char *names[] = {"BIND","UNBIND","ENABLE","DISABLE","SETUP","SUSPEND","RESUME"};
         fprintf(stderr, "cx10-gallery-msc: ep0 event %s (%d)\n",
                 ev.type < 7 ? names[ev.type] : "?", ev.type);
         if (ev.type == FUNCTIONFS_DISABLE || ev.type == FUNCTIONFS_UNBIND)
             set_sense(0, 0, 0);
+        return true;
     }
 }
 #else
-static void poll_ep0(int timeout_ms) { (void)timeout_ms; }
+static bool poll_ep0(int timeout_ms) { (void)timeout_ms; return false; }
 #endif
 
 static void serve(void) {
+    /* r105: never block in a CBW read while ep0 waits. r104's
+     * blocking read_all(31) starved ep0 for the whole ON period
+     * (GetMaxLUN only drained at switch OFF, reply write=-1), so
+     * USBSTOR never issued SCSI and no disk appeared. Assemble
+     * the CBW across poll iterations; drain every queued ep0
+     * event first, every iteration. */
+    uint8_t cbw[31];
+    size_t have = 0;
+    int last_revents = 0;
     while (!g_stop) {
         struct pollfd pfds[2] = {
             { .fd = g_in, .events = POLLIN },
@@ -748,17 +797,50 @@ static void serve(void) {
         int nfds = g_ep0 >= 0 ? 2 : 1;
         int r = poll(pfds, nfds, 500);
         if (r < 0) { if (errno == EINTR) continue; break; }
-        if (nfds == 2 && (pfds[1].revents & POLLIN)) poll_ep0(0);
-        if (pfds[0].revents & POLLIN) {
-            if (!serve_one()) {
+        if (nfds == 2)
+            while (poll_ep0(0)) { }
+        if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR)))
+            continue;
+        if (pfds[0].revents != last_revents) {
+            fprintf(stderr, "cx10-gallery-msc: bulk OUT revents=%x have=%zu\n",
+                    pfds[0].revents, have);
+            last_revents = pfds[0].revents;
+        }
+        ssize_t n = read(g_in, cbw + have, sizeof cbw - have);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* Poll said readable but no CBW bytes (endpoint not
+             * yet enabled / host gone): do not spin, ep0 above
+             * still gets serviced every 500 ms iteration. */
+            struct pollfd waitfd = { .fd = g_ep0, .events = POLLIN };
+            if (nfds == 2) poll(&waitfd, 1, 100);
+            else poll(NULL, 0, 100);
+            continue;
+        }
+        if (n <= 0) {
 #ifdef HOST_TEST
-                return;
+            return;
 #else
-                fprintf(stderr, "cx10-gallery-msc: host gone, session reset\n");
-                set_sense(0, 0, 0);
-                poll_ep0(200);
+            if (have || n < 0)
+                fprintf(stderr, "cx10-gallery-msc: host gone (read=%zd errno=%d have=%zu), session reset\n",
+                        n, n < 0 ? errno : 0, have);
+            have = 0;
+            set_sense(0, 0, 0);
+            while (poll_ep0(0)) { }
+            poll(NULL, 0, 100);
+            continue;
 #endif
-            }
+        }
+        have += (size_t)n;
+        if (have < sizeof cbw) continue;
+        have = 0;
+        if (!serve_one(cbw)) {
+#ifdef HOST_TEST
+            return;
+#else
+            fprintf(stderr, "cx10-gallery-msc: host gone, session reset\n");
+            set_sense(0, 0, 0);
+            while (poll_ep0(0)) { }
+#endif
         }
     }
 }
@@ -823,7 +905,7 @@ int main(int argc, char **argv) {
         int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
     }
-    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r104)\n", g_gallery, ffs_dir);
+    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r105)\n", g_gallery, ffs_dir);
     if (!scan_gallery() || !build_volume()) {
         fprintf(stderr, "cx10-gallery-msc: gallery scan/volume build failed\n");
         return 1;
@@ -840,6 +922,8 @@ int main(int argc, char **argv) {
     g_in = open(path, O_RDWR | O_CLOEXEC);
     if (g_in < 0) perror("open ep2 (bulk OUT)");
     if (g_in < 0 || g_out < 0) return 1;
+    /* r105: CBW assembly must not block ep0 (see serve()). */
+    fcntl(g_in, F_SETFL, fcntl(g_in, F_GETFL, 0) | O_NONBLOCK);
     fprintf(stderr, "cx10-gallery-msc: endpoints open, serving %d files read-only\n", g_nfiles);
     int rfd = open(ready, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (rfd >= 0) { dprintf(rfd, "%d\n", (int)getpid()); close(rfd); }
