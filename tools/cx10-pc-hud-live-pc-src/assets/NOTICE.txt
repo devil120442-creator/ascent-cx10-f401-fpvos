@@ -11,7 +11,6 @@ SHA-256:
 ff34abc356bbae08dd1e6bd235c0c042a48f905732002c26bc4fee05df30c1f3  betaflight.kui
 2dbbaa3b7189964810a950ab3a3bbba5364113258aa304b2fb4fd9a5c25955ad  canopy-font.kuf
 
-ffmpeg.exe (embedded, assets/ffmpeg.exe.zip): gyan.dev ffmpeg 9.1
-essentials build (https://www.gyan.dev/ffmpeg/builds/), GPLv3.
-ffmpeg.exe SHA-256 ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07
-Source: https://ffmpeg.org/download.html / https://www.gyan.dev/ffmpeg/builds/
+v14 no longer embeds ffmpeg: installed VLC (mpv/ffplay
+fallback) does HW decode + GPU render + audio, this program
+relays the TS locally and draws the HUD overlay.

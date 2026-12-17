@@ -200,9 +200,28 @@ package main
 // overlay and nearest-neighbour downscaled with the picture
 // (the blurry bottom text). Status shows decoder/show fps
 // and the actual decode path (QSV/D3D11VA/DXVA2/SW).
+// v14 is a VLC-style architecture change (user: "use VLC-like
+// streaming plus HUD drawing"; v13 still stuttered and kept
+// disconnect/reconnecting on the N3450). The raw-BGRA pipe into
+// Go + GDI software scaling is gone. The embedded ffmpeg has
+// no SDL2 output device (checked its strings; --enable-sdl2
+// there is ffplay-only), so v14 uses the proven player itself:
+// installed VLC (mpv/ffplay fallback) does HW decode + GPU
+// render + audio sync -- the exact PC-stream-v5 path confirmed
+// smooth on this N3450. Go connects once (single viewer),
+// relays the TS over a local HTTP socket to the player, parses
+// the HUD PID, and draws the HUD in a transparent click-through
+// layered window tracked over the player's video rect.
+// Decoder lag NEVER tears the session down any more: the relay
+// queue is byte-bounded and drops the oldest TS chunks to jump
+// back to the live edge (HEVC intra-refresh recovers the
+// picture, AAC resyncs) -- VLC's late-frame drop instead of
+// v6-v13's stall -> reconnect loop. Reconnect only on no bytes
+// (goggles off / viewer slot taken), player exit, or no player
+// window. Closing the player window quits, like VLC. The
+// embedded ffmpeg is gone too: exe is now a few MB.
 
 import (
-	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -221,182 +240,85 @@ import (
 	"time"
 )
 
-// Display resolutions (both 16:9, matching every air-unit mode).
-// frameW/frameH are the 1080p default; the 720p fallback keeps the
-// raw BGRA pipe at ~221 MB/s instead of ~498 MB/s at 1080p60.
+// Placeholder/overlay fallback size before the player window
+// and source SPS are known (16:9 like every air-unit mode).
 const (
-	frameW  = 1920
-	frameH  = 1080
 	frameW2 = 1280
 	frameH2 = 720
 )
 
-type videoFrame struct {
-	pix        []byte
-	w          int
-	h          int
-	composited bool // HUD already blended (paint does it once)
-}
-
-//go:embed assets/ffmpeg.exe.zip
-var embeddedFFmpegZip []byte
-
 var (
 	flagURL = flag.String("url", "http://192.168.3.1:8080/stream.ts", "live stream URL")
 	flagHud = flag.Bool("hud", true, "draw HUD overlay")
-	flagRes = flag.Int("res", 0, "start resolution: 0=native source size, 720 or 1080 manual scale (R cycles)")
-	flagFps = flag.Int("fps", 30, "ignored: frame rate is native source rate (v12)")
+	flagRes = flag.Int("res", 0, "ignored: native source resolution (v14, player renders)")
+	flagFps = flag.Int("fps", 30, "ignored: native source frame rate (v14, player renders)")
 )
 
 type app struct {
 	renderer *renderer
 
-	mu       sync.Mutex
-	overlay  []sparsePixel
-	overlayW int
-	overlayH int
-	// Rotating sparse buffers: refreshOverlay writes the next
-	// one while videoReader may still composite the published
-	// one; three slots keep reuse from tearing the HUD.
-	sparseBufs [3][]sparsePixel
-	sparseIdx  int
-	resMode    resMode // NATIVE / manual 720 / manual 1080
-	screenW    int     // primary screen, 0 = unknown (log only in v9)
-	screenH    int
-	srcW       int // source size from HEVC SPS, 0 = not seen yet
-	srcH       int
-	sessionW   int // decode size of the running session
-	sessionH   int
-	decoding   bool               // decoders started (past the native pre-roll)
-	fps60      bool               // true: 60 fps cap, false: 30 fps cap
-	cancel     context.CancelFunc // cancels current session (R key / quit)
-	status     string
-	lastErr    string
-	decodeMode string // qsv | d3d11va | dxva2 | "" (software)
-	presentHz  int    // panel refresh; conversion cap (v13)
-	hudOn      bool
-	bfMode     int // 0 follow goggles, 1 off, 2 on
-	muted      bool
-	pkt        *hudPacket // packet currently drawn
-	pending    []*hudPacket
-	hudCount   int
-	hudErrs    int
-	dirty      bool
-	alarms     *hudAlarms // selectable low-value alarms (v6)
-	alarmSel   int
-	alarmUI    bool // A-key settings panel open
-	flashPh    bool
+	mu sync.Mutex
+	// HUD overlay RGBA rendered at the overlay window size
+	// (v14 layered window over the player video window).
+	overlayRGBA []byte
+	overlayW    int // render size requested by the window thread
+	overlayH    int
+	overlayGen  int64 // bumped per render; window thread polls it
+	screenW     int   // primary screen, 0 = unknown
+	screenH     int
+	srcW        int // source size from HEVC SPS, 0 = not seen yet
+	srcH        int
+	cancel      context.CancelFunc // cancels current session (quit)
+	status      string
+	lastErr     string
+	decodeMode  string // qsv | d3d11va | dxva2 | "" (software)
+	presentHz   int    // panel refresh; conversion cap (v13)
+	hudOn       bool
+	bfMode      int // 0 follow goggles, 1 off, 2 on
+	muted       bool
+	pkt         *hudPacket // packet currently drawn
+	pending     []*hudPacket
+	hudCount    int
+	hudErrs     int
+	dirty       bool
+	alarms      *hudAlarms // selectable low-value alarms (v6)
+	alarmSel    int
+	alarmUI     bool // A-key settings panel open
+	flashPh     bool
 
-	frames    atomic.Int64
-	fps       atomic.Int64 // decoded (post-conversion) fps
-	presented atomic.Int64 // frames pulled for display
-	showFps   atomic.Int64
-	audioB    atomic.Int64 // PCM bytes this session (0 = no sound path)
-	// restartGen increments when onSourceSize decides the
-	// running session must restart at a new native size; the
-	// session loop checks it after scanner.feed so the chunk
-	// carrying the new SPS is never fed to the old decoder.
-	restartGen atomic.Int64
-	rxBytes    atomic.Int64 // bytes this session (0 = goggles not sending)
-	lastRx     atomic.Int64 // unixnano of last byte this session
-	lastFrm    atomic.Int64 // unixnano of last decoded frame
-	frameCh    chan *videoFrame
-	freeCh     chan []byte // recycled frame buffers (8.3 MB at 1080p)
-	restart    chan struct{}
-	intended   atomic.Bool // session ended by R key, not a failure
-	quit       chan struct{}
-	once       sync.Once
+	dropBytes atomic.Int64 // TS bytes dropped to live edge this session
+	rxBytes   atomic.Int64 // bytes this session (0 = goggles not sending)
+	lastRx    atomic.Int64 // unixnano of last byte this session
+	// Player window tracked by the window thread (by pid);
+	// the session watchdog uses it as the "picture is up"
+	// signal instead of decoded-frame counting (v14).
+	playerPid   atomic.Int64
+	playerSeen  atomic.Bool
+	lastDropLog atomic.Int64
+	// startPlayerFunc is a test hook (fake player, no process).
+	startPlayerFunc func() (*playerSet, error)
+	quit            chan struct{}
+	once            sync.Once
 }
 
 func (a *app) close() { a.once.Do(func() { close(a.quit) }) }
 
-// resMode selects how the decode size is chosen.
-type resMode int
-
-const (
-	resNative resMode = iota // decode at the source size (v9 default)
-	res720                   // manual scale to 1280x720
-	res1080                  // manual scale to 1920x1080
-)
-
-func (m resMode) String() string {
-	switch m {
-	case res720:
-		return "720"
-	case res1080:
-		return "1080"
-	}
-	return "NATIVE"
-}
-
-// decodeSizeLocked is the effective decode size. NATIVE uses
-// the SPS source size; before any SPS is seen it reports the
-// 1280x720 fallback with known=false (the session pre-roll
-// waits for the SPS instead of starting scaled).
-func (a *app) decodeSizeLocked() (w, h int, known bool) {
-	switch a.resMode {
-	case res720:
-		return frameW2, frameH2, true
-	case res1080:
-		return frameW, frameH, true
-	}
-	if a.srcW > 0 && a.srcH > 0 {
-		return a.srcW, a.srcH, true
-	}
-	return frameW2, frameH2, false
-}
-
-// heavyLocked reports whether the effective decode size is
-// above 720p (the stall-degrade ladder sheds it first).
-func (a *app) heavyLocked() bool {
-	w, h, _ := a.decodeSizeLocked()
-	return w*h > frameW2*frameH2
-}
-
-// resolution returns the current decode size.
+// resolution returns the source size (native decode size in
+// v14: player handles any size, no pre-roll, no restart on
+// mode change); 1280x720 fallback before any SPS is seen, for
+// status/aspect only.
 func (a *app) resolution() (int, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	w, h, _ := a.decodeSizeLocked()
-	return w, h
-}
-
-// cycleResolution steps NATIVE -> 720 -> 1080 -> NATIVE and
-// restarts the session only when the effective decode size
-// changes while decoders are running (ffmpeg must rescale;
-// the overlay is dropped until re-rendered at the new size,
-// sparse indices are size-specific). Before decoders start
-// (native pre-roll / between sessions) the next decoder
-// start simply picks the new mode, no reconnect flicker.
-func (a *app) cycleResolution() {
-	a.mu.Lock()
-	bw, bh, _ := a.decodeSizeLocked()
-	a.resMode = (a.resMode + 1) % 3
-	aw, ah, _ := a.decodeSizeLocked()
-	mode := a.resMode
-	changed := bw != aw || bh != ah
-	restart := changed && a.decoding
-	if changed {
-		a.overlay = nil
-		a.pkt = nil
-		a.pending = nil
+	if a.srcW > 0 && a.srcH > 0 {
+		return a.srcW, a.srcH
 	}
-	a.dirty = true
-	a.mu.Unlock()
-	logf("resolution mode -> %s (decode %dx%d)", mode, aw, ah)
-	if restart {
-		a.restartSession()
-	}
+	return frameW2, frameH2
 }
 
 // onSourceSize records the HEVC SPS source size from the TS
-// scanner. In NATIVE mode with decoders already running at a
-// different size (air-unit mode change, or the pre-roll fell
-// back to 720p before any SPS arrived), the session restarts
-// once so ffmpeg decodes at the new native size. During the
-// pre-roll nothing restarts: the buffered TS is flushed into
-// decoders started at this size. Manual modes never restart
-// (ffmpeg scales); the size is still shown in the status.
+// scanner. v14 never restarts for it: the player window letterboxes
+// whatever size arrives and the HUD overlay re-aspects.
 func (a *app) onSourceSize(w, h int) {
 	a.mu.Lock()
 	if a.srcW == w && a.srcH == h {
@@ -405,80 +327,33 @@ func (a *app) onSourceSize(w, h int) {
 	}
 	a.srcW, a.srcH = w, h
 	a.dirty = true
-	restart := a.resMode == resNative && a.decoding &&
-		(a.sessionW != w || a.sessionH != h)
-	if restart {
-		a.restartGen.Add(1)
-	}
-	if restart {
-		a.overlay = nil
-		a.pkt = nil
-		a.pending = nil
-	}
 	a.mu.Unlock()
 	logf("source resolution detected: %dx%d", w, h)
-	if restart {
-		logf("NATIVE decode -> %dx%d, restarting session", w, h)
-		a.restartSession()
+}
+
+// setOverlaySize is called by the window thread when the
+// letterboxed video rect changes; refreshOverlay renders the
+// HUD at exactly that size so it stays crisp (no scaling).
+func (a *app) setOverlaySize(w, h int) {
+	if w < 160 || h < 90 {
+		return
 	}
-}
-
-// toggleFps is kept for the T key but no longer caps
-// anything: v12 passes the source frame rate through
-// unchanged (user rule), so there is nothing to toggle.
-func (a *app) toggleFps() {
-	logf("frame rate is native (source rate, no cap)")
-}
-
-func (a *app) fpsCapLocked() int {
-	if a.fps60 {
-		return 60
-	}
-	return 30
-}
-
-func (a *app) fpsCap() int {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.fpsCapLocked()
+	if a.overlayW != w || a.overlayH != h {
+		a.overlayW, a.overlayH = w, h
+		a.dirty = true
+	}
+	a.mu.Unlock()
 }
 
-// restartSession ends the current session as an intended restart
-// (fast reconnect, no escalation).
+// restartSession cancels the current session (quit path).
 func (a *app) restartSession() {
 	a.mu.Lock()
 	cancel := a.cancel
 	a.mu.Unlock()
-	a.intended.Store(true)
-	select {
-	case a.restart <- struct{}{}:
-	default:
-	}
 	if cancel != nil {
 		cancel()
 	}
-}
-
-// recycle returns a frame buffer for reuse; non-blocking.
-func (a *app) recycle(pix []byte) {
-	if pix == nil {
-		return
-	}
-	select {
-	case a.freeCh <- pix:
-	default:
-	}
-}
-
-func (a *app) frameBuffer(size int) []byte {
-	select {
-	case pix := <-a.freeCh:
-		if len(pix) == size {
-			return pix
-		}
-	default:
-	}
-	return make([]byte, size)
 }
 
 func (a *app) setStatus(s string) {
@@ -560,20 +435,23 @@ func (a *app) refreshOverlay() {
 	if a.alarmUI {
 		settings = a.alarms.settingsLines(a.alarmSel)
 	}
+	ow, oh := a.overlayW, a.overlayH
 	a.mu.Unlock()
-	w, h := a.resolution()
-
-	// v13: status line is NOT baked into the overlay; paint
-	// draws it with GDI at window resolution so it stays
-	// crisp instead of downscaling with the picture.
-	rgba := a.renderer.renderLiveAlarm(w, h, pkt, showBF, "",
-		banner, settings, flash)
+	if ow < 160 || oh < 90 {
+		ow, oh = 1280, 720
+	}
+	// v14: render at the overlay window's exact size (the
+	// letterboxed video rect), status line included, so the
+	// layered window blits 1:1 with no scaling blur. The
+	// renderer canvas is reused, so copy before publishing.
+	rgba := a.renderer.renderLiveAlarm(ow, oh, pkt, showBF,
+		a.statusLine(), banner, settings, flash)
+	cp := make([]byte, len(rgba))
+	copy(cp, rgba)
 	a.mu.Lock()
-	a.sparseIdx = (a.sparseIdx + 1) % len(a.sparseBufs)
-	sparse := sparsePixelsInto(rgba, a.sparseBufs[a.sparseIdx])
-	a.sparseBufs[a.sparseIdx] = sparse
-	a.overlay = sparse
-	a.overlayW, a.overlayH = w, h
+	a.overlayRGBA = cp
+	a.overlayW, a.overlayH = ow, oh
+	a.overlayGen++
 	a.mu.Unlock()
 }
 
@@ -593,22 +471,22 @@ func (a *app) statusLine() string {
 	if a.muted {
 		mute = " " + msgMuted
 	}
-	dw, dh, _ := a.decodeSizeLocked()
-	res := fmt.Sprintf("%dx%d", dw, dh)
-	if a.resMode == resNative {
-		res = "NATIVE " + res
-	}
+	res := "NATIVE"
 	if a.srcW > 0 {
 		res += fmt.Sprintf(" src%dx%d", a.srcW, a.srcH)
 	}
 	dec := strings.ToUpper(a.decodeMode)
 	if dec == "" {
-		dec = "SW"
+		dec = "PLAYER"
 	}
-	line := fmt.Sprintf("%s | %s | %s %d/%d fps RX %.1fMB AUD %.1fMB %s | %s%s | %s",
-		a.status, hud, res, a.fps.Load(), a.showFps.Load(),
+	// No fps figure in v14: the player presents the picture and
+	// Go no longer counts decoded frames (v13's X/Y fps were
+	// conversion/timer counts, not panel presentation -- Dot).
+	// RX/AUD/drop bytes are the honest liveness signals.
+	line := fmt.Sprintf("%s | %s | %s %s RX %.1fMB drop %.1fMB | %s%s | %s",
+		a.status, hud, res, dec,
 		float64(a.rxBytes.Load())/1048576,
-		float64(a.audioB.Load())/1048576, dec, bf, mute, msgKeys)
+		float64(a.dropBytes.Load())/1048576, bf, mute, msgKeys)
 	if a.lastErr != "" {
 		line += " | " + a.lastErr
 	}
@@ -640,49 +518,25 @@ func main() {
 		logf("renderer: %v", err)
 		os.Exit(1)
 	}
-	ffmpeg, err := findFFmpeg()
-	if err != nil {
-		logf("ffmpeg: %v", err)
-		os.Exit(1)
-	}
-	logf("ffmpeg: %s", ffmpeg)
-	if out, err := exec.Command(ffmpeg, "-version").Output(); err == nil {
-		logf("%s", bytes.SplitN(out, []byte("\n"), 2)[0])
-	} else {
-		logf("ffmpeg -version failed: %v (stale/corrupt ffmpeg?)", err)
-	}
-	if *flagRes != 0 && *flagRes != 1080 && *flagRes != 720 {
-		logf("-res must be 0 (native), 720 or 1080, got %d", *flagRes)
-		os.Exit(2)
-	}
-	if *flagFps != 30 && *flagFps != 60 {
-		logf("-fps must be 30 or 60, got %d", *flagFps)
-		os.Exit(2)
-	}
 	alarms := newHudAlarms()
 	alarms.load()
 	screenW, screenH := screenSize()
 	presentHz := screenRefreshHz()
-	logf("primary screen detected: %dx%d @%dHz (decode native; conversion capped at panel rate)",
+	logf("primary screen detected: %dx%d @%dHz (VLC-style: player HW decode + GPU render, HUD layered overlay)",
 		screenW, screenH, presentHz)
 	a := &app{
 		renderer:  r,
 		alarms:    alarms,
 		hudOn:     *flagHud,
-		resMode:   map[int]resMode{0: resNative, 720: res720, 1080: res1080}[*flagRes],
-		fps60:     *flagFps == 60,
 		screenW:   screenW,
 		screenH:   screenH,
 		presentHz: presentHz,
 		status:    msgConnecting,
-		frameCh:   make(chan *videoFrame, 1),
-		freeCh:    make(chan []byte, 4),
-		restart:   make(chan struct{}, 1),
 		quit:      make(chan struct{}),
 	}
-	go a.fpsLoop()
+	go a.statusLoop()
 	go a.overlayLoop()
-	go a.sessionLoop(ffmpeg)
+	go a.sessionLoop()
 	if err := runWindow(a); err != nil {
 		logf("window: %v", err)
 		os.Exit(1)
@@ -690,8 +544,9 @@ func main() {
 	a.close()
 }
 
-func (a *app) fpsLoop() {
-	var last, lastShown int64
+// statusLoop marks the overlay dirty once a second so the
+// status line age/RX/drop figures stay current.
+func (a *app) statusLoop() {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -699,14 +554,8 @@ func (a *app) fpsLoop() {
 		case <-a.quit:
 			return
 		case <-t.C:
-			n := a.frames.Load()
-			a.fps.Store(n - last)
-			last = n
-			shown := a.presented.Load()
-			a.showFps.Store(shown - lastShown)
-			lastShown = shown
 			a.mu.Lock()
-			a.dirty = true // status line fps/age
+			a.dirty = true
 			a.mu.Unlock()
 		}
 	}
@@ -725,96 +574,58 @@ func (a *app) overlayLoop() {
 	}
 }
 
-func (a *app) sessionLoop(ffmpeg string) {
-	activeLadder = detectDecodeLadder(ffmpeg)
-	mode := activeLadder[0]
-	var lastStall time.Time // last heavy-size stall (v11 resync)
+func (a *app) sessionLoop() {
 	for {
 		select {
 		case <-a.quit:
 			return
 		default:
 		}
-		framesBefore := a.frames.Load()
-		a.mu.Lock()
-		a.decodeMode = mode
-		a.mu.Unlock()
-		err := a.session(ffmpeg, mode)
+		start := time.Now()
+		err := a.session()
 		select {
 		case <-a.quit:
 			return
 		default:
 		}
-		gotFrames := a.frames.Load() > framesBefore
-		degraded := false
-		if !a.intended.Load() {
-			// A session that stalls must not reconnect with the
-			// settings that just failed (v6: 1080p60 on the
-			// N3450 stuttered, the tee queue filled, the session
-			// was torn down and reconnected identically because
-			// escalation only ran with zero frames -- the
-			// user's "disconnect/reconnect" loop). Degrade the
-			// ladder instead. No bytes at all = goggles not
-			// sending; changing decode settings cannot help.
-			reason := sessionReason(err)
-			var action, statusMsg string
-			// v11: a first stall at a heavy native size
-			// resyncs at the same size instead of shedding
-			// to 720 (the user's 864p-shows-720 report);
-			// only a repeat stall within 20 s degrades.
-			allowResync := time.Since(lastStall) > 20*time.Second
-			a.mu.Lock()
-			mode, a.resMode, a.fps60, action, statusMsg = escalate(
-				mode, a.resMode, a.fps60, reason,
-				a.rxBytes.Load(), gotFrames, a.heavyLocked(),
-				allowResync)
-			if action != "" {
-				a.overlay = nil
-				a.dirty = true
-				degraded = true
-				if statusMsg != "" {
-					a.lastErr = statusMsg
-				}
-			}
-			a.mu.Unlock()
-			if reason == "stalled" || reason == "decoder-stalled" {
-				lastStall = time.Now()
-			}
-			if action != "" {
-				logf("session %s (RX %d bytes, frames +%d); %s",
-					reason, a.rxBytes.Load(),
-					a.frames.Load()-framesBefore, action)
-			}
+		reason := sessionReason(err)
+		// v14: decoder lag never ends a session (relay queue
+		// drops to the live edge; VLC drops late frames), so
+		// endings are nodata (goggles off / viewer taken),
+		// noframe (player window never appeared), and
+		// player-exit. Exit after a healthy window = user
+		// closed the player: quit, like VLC.
+		if reason == "player-exit" && a.playerSeen.Load() &&
+			time.Since(start) > 10*time.Second {
+			logf("player window closed after %v; quitting", time.Since(start).Round(time.Second))
+			a.close()
+			return
 		}
-		if err != nil && !degraded {
+		if err != nil {
 			a.mu.Lock()
 			a.lastErr = err.Error()
 			a.dirty = true
 			a.mu.Unlock()
 		}
 		a.setStatus(msgReconnecting)
-		logf("session ended: %v (RX %d bytes, frames +%d); reconnecting",
-			err, a.rxBytes.Load(), a.frames.Load()-framesBefore)
+		logf("session ended: %v (RX %d bytes, drop %d bytes); reconnecting",
+			err, a.rxBytes.Load(), a.dropBytes.Load())
 		delay := 2 * time.Second
-		if a.intended.Swap(false) || degraded {
-			// R/T key or auto-degrade: reconnect at once so the
-			// lighter settings take over without a 2 s hole.
+		if reason == "noframe" || reason == "player-exit" {
 			delay = 300 * time.Millisecond
 		}
 		select {
 		case <-a.quit:
 			return
-		case <-a.restart:
 		case <-time.After(delay):
 		}
 	}
 }
 
-// sessionError carries a machine-readable failure reason so the
-// session loop can degrade the right knob; Error() stays the
-// human status text.
+// sessionError carries a machine-readable failure reason;
+// Error() stays the human status text.
 type sessionError struct {
-	reason string // nodata | noframe | stalled | decoder-stalled
+	reason string // nodata | noframe | player-exit
 	msg    string
 }
 
@@ -827,153 +638,38 @@ func sessionReason(err error) string {
 	return ""
 }
 
-// escalate decides the next decode attempt after a failed
-// session. Pure for tests.
-//
-// noframe (bytes, zero frames): the decoder chain itself is
-// stuck, so HW -> software first, then resolution, then fps.
-// stalled / decoder-stalled (frames arrived, then the pipeline
-// could not keep up -- the N3450 heavy-size case): shed load in
-// order above-720p -> 720p -> 30 fps -> software decode, so the
-// reconnect is always lighter than the session that failed.
-// nodata / clean ends never degrade: the goggles not sending
-// is not a PC load problem.
-// hwLadder is the decode-path order (v13). v12 used
-// -hwaccel auto and escalated straight to software when the
-// session stalled; on the N3450 software HEVC 864p is ~41 fps
-// (the user's stutter video, status SW). One HW path failing
-// must not lose hardware decode entirely: try each explicit
-// path before software. "" = software decode.
-var hwLadder = []string{"qsv", "d3d11va", "dxva2", ""}
-
-// detectDecodeLadder auto-detects which GPU hardware decode
-// paths this machine's ffmpeg actually offers (-hwaccels),
-// keeping the preference order above and always ending in
-// software. Blindly trying qsv on a non-Intel GPU (or
-// d3d11va where the driver lacks HEVC) wastes a stall cycle
-// per dead path before reaching one that works; detection
-// is logged so the status/log show what was found. Parse
-// failure falls back to the full ladder (previous behaviour).
-func detectDecodeLadder(ffmpeg string) []string {
-	out, err := exec.Command(ffmpeg, "-hide_banner", "-hwaccels").Output()
-	if err != nil {
-		logf("hwaccel detect failed (%v); trying full ladder %v", err, hwLadder)
-		return hwLadder
-	}
-	avail := map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		avail[strings.TrimSpace(line)] = true
-	}
-	var ladder []string
-	for _, m := range hwLadder {
-		if m == "" || avail[m] {
-			ladder = append(ladder, m)
-		}
-	}
-	if len(ladder) == 0 {
-		ladder = []string{""}
-	}
-	logf("GPU hw decode detected: %v (ffmpeg -hwaccels)", ladder)
-	return ladder
-}
-
-// activeLadder is set once at startup from detection; tests
-// use the full hwLadder default.
-var activeLadder = hwLadder
-
-func nextDecodeMode(cur string) string {
-	for i, m := range activeLadder {
-		if m == cur && i+1 < len(activeLadder) {
-			return activeLadder[i+1]
-		}
-	}
-	return ""
-}
-
-func decodeModeName(m string) string {
-	if m == "" {
-		return "software"
-	}
-	return strings.ToUpper(m)
-}
-
-func escalate(dec string, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, effHeavy, allowResync bool) (string, resMode, bool, string, string) {
-	// v12 user rule: whatever resolution and frame rate
-	// come in, use exactly that. Escalation NEVER changes
-	// mode or fps60; v13 walks the HW ladder
-	// (qsv -> d3d11va -> dxva2 -> software) at the same
-	// native size/rate, plus resyncing to dump a backlog.
-	switch reason {
-	case "noframe":
-		if rxBytes < 256*1024 {
-			return dec, mode, fps60, "", ""
-		}
-		if dec != "" {
-			next := nextDecodeMode(dec)
-			return next, mode, fps60, "retrying " + decodeModeName(next) + " decode (same native size/rate)", ""
-		}
-	case "stalled", "decoder-stalled":
-		if allowResync {
-			return dec, mode, fps60, "resyncing at same native size/rate (dumping backlog)", msgResyncNative
-		}
-		if dec != "" {
-			next := nextDecodeMode(dec)
-			return next, mode, fps60, "retrying " + decodeModeName(next) + " decode at same native size/rate", msgResyncNative
-		}
-		return dec, mode, fps60, "resyncing at same native size/rate (dumping backlog)", msgResyncNative
-	}
-	return dec, mode, fps60, "", ""
-}
-
-// teeQueueLimit bounds the video tee queue by bytes. The
-// bound IS the steady-state delay whenever the decoder runs
-// at or below realtime: the queue stays full and the picture
-// sits that many bytes behind the live edge (v7 8 MiB ~2.7 s
-// at 25 Mbps, v10 2 MiB ~0.7 s; the user still measured
-// ~1 s total on v10 at the degraded 720p). v11 drops it to
-// 768 KiB (~0.25 s at 25 Mbps) so a marginal decoder
-// resyncs/degrades sooner instead of lagging further, with
-// a startup grace: during the first teeGrace after the
-// decoders start, the pre-roll flush and ffmpeg probing
-// burst may exceed the bound up to teeHardLimit without
-// tripping a stall -- otherwise the flush itself fills the
-// queue and the next chunk degrades the native size before
-// decoding even begins.
+// Relay queue bounds (v14). The queue absorbs player hiccups;
+// when it fills (decoder slower than realtime, e.g. 864p120
+// on the N3450), enqueue DROPS the oldest TS chunks down to
+// the low-water mark instead of tearing the session down --
+// VLC drops late frames and keeps playing; v6-v13 reconnected,
+// which the user saw as disconnect loops. Dropping whole
+// 188-byte-aligned chunks keeps TS sync; HEVC intra-refresh
+// repairs the picture within its refresh period and AAC
+// resyncs on the next PES. 3 MiB is ~1 s at 25 Mbps.
 const (
-	teeQueueLimit = 768 << 10
-	teeHardLimit  = 4 << 20
-	teeGrace      = 3 * time.Second
+	playerQueueLimit = 3 << 20
+	playerQueueLow   = 768 << 10
 )
 
-func teeStalled(queued int64, chunkLen int, age time.Duration) bool {
-	if queued <= 0 {
-		return false
-	}
-	if queued+int64(chunkLen) > teeHardLimit {
-		return true
-	}
-	if age < teeGrace {
-		return false
-	}
-	return queued+int64(chunkLen) > teeQueueLimit
-}
-
 // watchdogReason classifies a stuck session. Pure for tests.
-// nodata: goggles accepted but sent nothing (USB Live OFF or the
-// single viewer slot is taken). noframe: bytes flow, decoder
-// produces nothing. stalled: frames stopped mid-stream.
-func watchdogReason(now, start, lastRx, lastFrame time.Time, frames int64) string {
+// nodata: goggles accepted but sent nothing (USB Live OFF or
+// the single viewer slot is taken). noframe: bytes flow but
+// the player window never appeared. There is deliberately no
+// "stalled" reason in v14: lag is handled by queue drops and
+// VLC late-frame drop, never by reconnecting.
+func watchdogReason(now, start, lastRx time.Time, rxBytes int64, windowSeen, playerExited bool) string {
+	if playerExited {
+		return "player-exit"
+	}
 	if lastRx.IsZero() || now.Sub(lastRx) > 4*time.Second {
 		if now.Sub(start) > 4*time.Second {
 			return "nodata"
 		}
 		return ""
 	}
-	if frames == 0 && now.Sub(start) > 6*time.Second {
+	if !windowSeen && rxBytes > 1<<20 && now.Sub(start) > 10*time.Second {
 		return "noframe"
-	}
-	if frames > 0 && !lastFrame.IsZero() && now.Sub(lastFrame) > 5*time.Second {
-		return "stalled"
 	}
 	return ""
 }
@@ -984,256 +680,321 @@ func watchdogMessage(reason string) string {
 		return msgNoData
 	case "noframe":
 		return msgNoFrame
-	case "stalled":
-		return msgStalled
+	case "player-exit":
+		return msgPlayerExit
 	}
 	return reason
 }
 
-// ffmpeg input args shared by both decoders. NEVER add
-// -fflags nobuffer here: with TS arriving over a pipe, ffmpeg
-// then never finishes probing and produces zero frames/audio
-// at any resolution (v1-v4 "HUD but no picture"; the same args
-// on a file input work, so file-based host tests miss it).
-// Bound probing explicitly instead so startup stays ~1 s.
+// playerCandidates finds an installed VLC/mpv/ffplay (v14 is
+// VLC-style streaming: the player does HW decode + GPU render
+// + audio sync, exactly the path confirmed smooth on the
+// user's N3450 as PC stream v5; Go relays the TS and draws
+// HUD). VLC first (proven), then mpv, then ffplay.
+func playerCandidates() [][2]string {
+	var out [][2]string
+	for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"} {
+		if base := os.Getenv(env); base != "" {
+			out = append(out, [2]string{"vlc", filepath.Join(base, "VideoLAN", "VLC", "vlc.exe")})
+		}
+	}
+	out = append(out,
+		[2]string{"vlc", `C:\Program Files\VideoLAN\VLC\vlc.exe`},
+		[2]string{"vlc", `C:\Program Files (x86)\VideoLAN\VLC\vlc.exe`})
+	for _, kind := range []string{"vlc", "mpv", "ffplay"} {
+		if p, err := exec.LookPath(kind); err == nil {
+			out = append(out, [2]string{kind, p})
+		}
+	}
+	return out
+}
+
+func findPlayer() (string, string) {
+	seen := map[string]bool{}
+	for _, c := range playerCandidates() {
+		if seen[c[1]] {
+			continue
+		}
+		seen[c[1]] = true
+		if st, err := os.Stat(c[1]); err == nil && !st.IsDir() {
+			return c[0], c[1]
+		}
+	}
+	return "", ""
+}
+
+// playerArgs: low-latency flags per player. VLC values are the
+// PC-stream-v5 set the user confirmed OK on the N3450 (300 ms
+// cache fixed audio, HW decode any, drop late frames).
 // Pure for tests.
-func ffmpegInputArgs() []string {
-	// Probe bounds: 1M (v5) -> 500k (v10) -> 200k/100k
-	// (v11) plus -max_delay 0. Probing is not just startup
-	// latency: frames that arrive during probing are
-	// already old when output starts, and a decoder running
-	// at realtime never drains that backlog, so the probe
-	// window becomes permanent delay. Host drip test
-	// (synthetic 1536x864@120 HEVC+AAC TS over a pipe at
-	// realtime rate): first-frame lag 0.30 s at 500k/500k
-	// -> 0.12 s at 200k/100k, identical video frame count
-	// and audio PCM bytes. Still no nobuffer (v5).
-	return []string{"-hide_banner", "-loglevel", "warning",
-		"-fflags", "discardcorrupt", "-flags", "low_delay",
-		"-probesize", "1000000", "-analyzeduration", "1000000",
-		"-max_delay", "0"}
-}
-
-// videoFFmpegArgs: native=true decodes at the source size
-// with NO scale filter (v9); w/h then only tell Go the raw
-// BGRA frame size. Manual 720/1080 scale in ffmpeg
-// (fast_bilinear: bilinear quality is invisible on a
-// spectator view but costs real CPU on the N3450). fps
-// first so scale/format only run on kept frames.
-func videoFFmpegArgs(w, h, presentHz int, decMode string, native bool) []string {
-	args := ffmpegInputArgs()
-	if decMode != "" {
-		args = append(args, "-hwaccel", decMode)
-	} else {
-		// Software last resort: skip the deblocking loop
-		// filter (small quality cost, real speed on the
-		// N3450) and let ffmpeg use every core.
-		args = append(args, "-threads", "0", "-skip_loop_filter", "all")
+func playerArgs(kind, url string, winW, winH int) []string {
+	switch kind {
+	case "mpv":
+		return []string{"--profile=low-latency", "--no-cache",
+			"--hwdec=auto-safe", "--title=" + msgTitle,
+			fmt.Sprintf("--geometry=%dx%d", winW, winH), url}
+	case "ffplay":
+		return []string{"-fflags", "nobuffer+discardcorrupt",
+			"-flags", "low_delay", "-framedrop",
+			"-hwaccel", "auto",
+			"-probesize", "262144", "-analyzeduration", "1000000",
+			"-max_delay", "0", "-window_title", msgTitle,
+			"-x", fmt.Sprint(winW), "-y", fmt.Sprint(winH), url}
+	default: // vlc
+		return []string{"--network-caching=300", "--live-caching=300",
+			"--file-caching=300",
+			"--clock-jitter=0", "--clock-synchro=0",
+			"--drop-late-frames", "--skip-frames",
+			"--avcodec-hw=any", "--avcodec-threads=2",
+			"--no-video-title-show", "--no-qt-privacy-ask",
+			"--no-qt-error-dialogs", "--no-one-instance",
+			"--no-spu",
+			fmt.Sprintf("--width=%d", winW),
+			fmt.Sprintf("--height=%d", winH), url}
 	}
-	// v13: decode stays native resolution AND native rate;
-	// the fps filter caps only CONVERSION to the panel
-	// refresh rate. It sits before format=bgra so dropped
-	// frames are never downloaded/converted/piped (864p120
-	// BGRA was ~637 MB/s; at a 60 Hz panel half of it was
-	// discarded unseen by the window timer anyway, after
-	// saturating the CPU and stalling the session into
-	// software decode at 41 fps). No explicit hwdownload
-	// (v11 graph risk): format=bgra negotiates the download.
-	if presentHz < 24 || presentHz > 240 {
-		presentHz = 60
+}
+
+// relayWriter is the local HTTP connection VLC reads the TS
+// from. Write blocks until VLC connects (queue bounds apply
+// upstream) and drops the chunk on write error so a VLC
+// reconnect never kills the relay writer.
+type relayWriter struct {
+	mu   sync.Mutex
+	cond *sync.Cond
+	conn net.Conn
+	done chan struct{}
+}
+
+func newRelayWriter(done chan struct{}) *relayWriter {
+	r := &relayWriter{done: done}
+	r.cond = sync.NewCond(&r.mu)
+	go func() {
+		<-done
+		r.mu.Lock()
+		r.cond.Broadcast()
+		r.mu.Unlock()
+	}()
+	return r
+}
+
+func (r *relayWriter) setConn(c net.Conn) {
+	r.mu.Lock()
+	if r.conn != nil {
+		r.conn.Close()
 	}
-	vf := fmt.Sprintf("fps=%d,format=bgra", presentHz)
-	if !native {
-		vf = fmt.Sprintf("fps=%d,scale=%d:%d:flags=fast_bilinear,format=bgra", presentHz, w, h)
+	r.conn = c
+	r.cond.Broadcast()
+	r.mu.Unlock()
+}
+
+func (r *relayWriter) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	for r.conn == nil {
+		select {
+		case <-r.done:
+			r.mu.Unlock()
+			return 0, io.ErrClosedPipe
+		default:
+		}
+		r.cond.Wait()
 	}
-	return append(args, "-i", "pipe:0",
-		"-map", "0:v:0", "-an", "-vf", vf,
-		// Passthrough: the fps filter already sets the
-		// output rate; ffmpeg's default output sync can
-		// hold frames back to match timestamps, which is
-		// pure added latency on a live pipe.
-		"-fps_mode", "passthrough",
-		"-flush_packets", "1",
-		"-f", "rawvideo", "pipe:1")
+	conn := r.conn
+	r.mu.Unlock()
+	if _, err := conn.Write(p); err != nil {
+		r.mu.Lock()
+		if r.conn == conn {
+			r.conn = nil
+		}
+		r.mu.Unlock()
+		conn.Close()
+		logf("relay: player connection lost (%v); waiting for reconnect", err)
+	}
+	return len(p), nil
 }
 
-func audioFFmpegArgs() []string {
-	return append(ffmpegInputArgs(), "-i", "pipe:0",
-		"-map", "0:a:0?", "-vn",
-		"-af", "aresample=async=1:first_pts=0",
-		"-flush_packets", "1",
-		"-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1")
+// playerSet is the VLC/mpv/ffplay child + local TS relay +
+// bounded queue for one session.
+type playerSet struct {
+	cmd      *exec.Cmd
+	done     chan struct{}
+	exited   atomic.Bool
+	q        chan []byte
+	queued   atomic.Int64
+	dropped  atomic.Int64
+	listener net.Listener
+	relay    *relayWriter
+	app      *app
+	kind     string
 }
 
-// decoderSet is the pair of ffmpeg decoders (video BGRA +
-// audio PCM) plus their tee queues for one session. It is
-// started lazily: in NATIVE mode the session pre-rolls until
-// the SPS source size is known, because raw BGRA frames have
-// no header and Go must know the frame size up front.
-type decoderSet struct {
-	vcmd, acmd *exec.Cmd
-	done       chan struct{}
-	sink       audioSink
-	vq, aq     chan []byte
-	vQueued    atomic.Int64
-	vPeak      atomic.Int64
-	aqDrops    atomic.Int64
-	startedAt  time.Time // for the tee startup grace (v11)
-}
-
-func (a *app) startDecoders(ffmpeg string, decMode string, w, h int, native bool) (*decoderSet, error) {
-	d := &decoderSet{done: make(chan struct{}), startedAt: time.Now()}
-	vcmd := exec.Command(ffmpeg, videoFFmpegArgs(w, h, a.presentHz, decMode, native)...)
-	acmd := exec.Command(ffmpeg, audioFFmpegArgs()...)
-	hideConsole(vcmd)
-	hideConsole(acmd)
-	vin, err := vcmd.StdinPipe()
+func (a *app) startPlayer() (*playerSet, error) {
+	if a.startPlayerFunc != nil {
+		return a.startPlayerFunc()
+	}
+	kind, path := findPlayer()
+	if kind == "" {
+		return nil, fmt.Errorf("%s", msgNoPlayer)
+	}
+	winW, winH := 1280, 720
+	if a.screenW > 0 && a.screenH > 0 {
+		winW = a.screenW - 32
+		winH = winW * 9 / 16
+		if winH > a.screenH-96 {
+			winH = a.screenH - 96
+			winW = winH * 16 / 9
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	vout, err := vcmd.StdoutPipe()
-	if err != nil {
+	p := &playerSet{done: make(chan struct{}),
+		q: make(chan []byte, 1024), listener: ln, app: a, kind: kind}
+	p.relay = newRelayWriter(p.done)
+	go p.serveRelay()
+	url := fmt.Sprintf("http://%s/stream.ts", ln.Addr().String())
+	cmd := exec.Command(path, playerArgs(kind, url, winW, winH)...)
+	hideConsole(cmd)
+	if err := cmd.Start(); err != nil {
+		ln.Close()
 		return nil, err
 	}
-	ain, err := acmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	aout, err := acmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	// ffmpeg stderr was discarded before v3, so a decoder that
-	// failed at startup left no trace. Log it (capped per session).
-	if verr, err := vcmd.StderrPipe(); err == nil {
-		go logFFmpegStderr("ffmpeg-video", verr)
-	}
-	if aerr, err := acmd.StderrPipe(); err == nil {
-		go logFFmpegStderr("ffmpeg-audio", aerr)
-	}
-	if err := vcmd.Start(); err != nil {
-		return nil, err
-	}
-	d.vcmd = vcmd
-	if err := acmd.Start(); err != nil {
-		_ = vcmd.Process.Kill()
-		_ = vcmd.Wait()
-		return nil, err
-	}
-	d.acmd = acmd
-	go a.videoReader(vout, d.done, w, h)
-	d.sink = startAudio(a)
-	go a.audioReader(aout, d.sink, d.done)
-	// Tee queues: bounded by bytes (teeQueueLimit), not chunk
-	// count, so bursts are absorbed instead of reconnecting;
-	// sustained overload trips the bound and the session loop
-	// auto-degrades instead of buffering unbounded latency.
-	d.vq = make(chan []byte, 1024)
-	// Audio queue deeper than v9's 128 chunks: dropping a TS
-	// chunk for audio only corrupts the AAC PES sequence and
-	// ffmpeg discards audio until it resyncs, which reads as
-	// "no sound" while video plays. 512 chunks absorbs the
-	// audio decoder's probe/startup lag; drops are counted
-	// and logged at session end.
-	d.aq = make(chan []byte, 512)
-	go pipeWriter(vin, d.vq, d.done, func(n int) { d.vQueued.Add(-int64(n)) })
-	go pipeWriter(ain, d.aq, d.done, nil)
+	p.cmd = cmd
+	a.playerPid.Store(int64(cmd.Process.Pid))
 	a.mu.Lock()
-	a.sessionW, a.sessionH = w, h
-	a.decoding = true
+	a.decodeMode = kind
+	a.dirty = true
 	a.mu.Unlock()
-	logf("decoders started: decode %dx%d native=%v path=%s presentCap=%dHz", w, h, native, decodeModeName(decMode), a.presentHz)
-	return d, nil
+	go func() {
+		err := cmd.Wait()
+		p.exited.Store(true)
+		logf("%s player exited: %v", kind, err)
+	}()
+	go pipeWriter(p.relay, p.q, p.done, func(n int) { p.queued.Add(-int64(n)) })
+	logf("player started: %s %s relay %s window %dx%d (HW decode + GPU present, HUD overlay)",
+		kind, path, url, winW, winH)
+	return p, nil
 }
 
-func (d *decoderSet) stop() {
-	logf("video tee queue peak %.1f MiB (limit %d KiB), audio tee drops %d",
-		float64(d.vPeak.Load())/1048576, teeQueueLimit>>10, d.aqDrops.Load())
-	close(d.done)
-	if d.sink != nil {
-		d.sink.Close()
-	}
-	for _, cmd := range []*exec.Cmd{d.vcmd, d.acmd} {
-		if cmd != nil && cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	}
-}
-
-// enqueue tees one TS chunk to both decoders. It returns
-// false when the video queue is over its byte bound (the
-// decoder cannot keep up; the session ends and degrades).
-func (d *decoderSet) enqueue(chunk []byte) bool {
-	if teeStalled(d.vQueued.Load(), len(chunk), time.Since(d.startedAt)) {
-		return false
-	}
-	q := d.vQueued.Add(int64(len(chunk)))
+// serveRelay accepts the player's HTTP connection(s) and
+// hands each to the relay writer (latest wins).
+func (p *playerSet) serveRelay() {
 	for {
-		p := d.vPeak.Load()
-		if q <= p || d.vPeak.CompareAndSwap(p, q) {
-			break
+		conn, err := p.listener.Accept()
+		if err != nil {
+			return
 		}
+		go func(conn net.Conn) {
+			br := bufio.NewReader(conn)
+			// Read request headers (bounded, short deadline).
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil || line == "\r\n" || line == "\n" {
+					break
+				}
+			}
+			conn.SetReadDeadline(time.Time{})
+			_, err := io.WriteString(conn,
+				"HTTP/1.1 200 OK\r\nContent-Type: video/MP2T\r\n"+
+					"Cache-Control: no-cache\r\nAccept-Ranges: none\r\n"+
+					"Connection: close\r\n\r\n")
+			if err != nil {
+				conn.Close()
+				return
+			}
+			logf("relay: player connected from %s", conn.RemoteAddr())
+			p.relay.setConn(conn)
+		}(conn)
 	}
-	select {
-	case d.vq <- chunk:
-	default:
-		return false
-	}
-	select {
-	case d.aq <- chunk:
-	default:
-		// Audio decoder lagging: drop for audio only,
-		// it resyncs on the next PES.
-		d.aqDrops.Add(1)
-	}
-	return true
 }
 
-// Native pre-roll bounds: wait for the SPS before starting
-// the decoders, but never hold the stream hostage -- no SPS
-// in 2 s / 2 MiB (air unit not linked yet) starts scaled
-// 720p, and a later SPS restarts once at the native size.
-const (
-	preRollTimeout = 2 * time.Second
-	preRollLimit   = 2 << 20
-)
+func (p *playerSet) stop() {
+	logf("relay queue dropped %.1f MiB to live edge this session",
+		float64(p.dropped.Load())/1048576)
+	close(p.done)
+	if p.listener != nil {
+		p.listener.Close()
+	}
+	if p.cmd != nil && p.cmd.Process != nil && !p.exited.Load() {
+		_ = p.cmd.Process.Kill()
+	}
+}
 
-// session runs one connection: HTTP TS in, ffmpeg video+audio out.
-func (a *app) session(ffmpeg string, decMode string) error {
+// enqueue feeds one TS chunk to the relay. It never blocks
+// and never fails the session: over the byte bound it drops
+// the oldest queued chunks down to the low-water mark (live
+// edge jump) and counts them for the status line/log.
+func (p *playerSet) enqueue(chunk []byte) {
+	if p.queued.Load()+int64(len(chunk)) > playerQueueLimit {
+		var dropped int64
+		for p.queued.Load() > playerQueueLow {
+			select {
+			case old := <-p.q:
+				p.queued.Add(-int64(len(old)))
+				dropped += int64(len(old))
+			default:
+				goto drained
+			}
+		}
+	drained:
+		if dropped > 0 {
+			p.dropped.Add(dropped)
+			p.app.dropBytes.Add(dropped)
+			if last := p.app.lastDropLog.Load(); time.Since(time.Unix(0, last)) > 5*time.Second {
+				p.app.lastDropLog.Store(time.Now().UnixNano())
+				logf("player behind: dropped %d TS bytes to live edge (total %.1f MiB), no reconnect",
+					dropped, float64(p.dropped.Load())/1048576)
+			}
+		}
+	}
+	p.queued.Add(int64(len(chunk)))
+	select {
+	case p.q <- chunk:
+	default:
+		p.queued.Add(-int64(len(chunk)))
+		p.dropped.Add(int64(len(chunk)))
+		p.app.dropBytes.Add(int64(len(chunk)))
+	}
+}
+
+// session runs one connection: HTTP TS in, tee to the ffmpeg
+// player + HUD scanner. Ends only on nodata, player exit,
+// no player window, HTTP error, or quit -- never on decoder lag.
+func (a *app) session() error {
 	a.setStatus(msgConnecting)
 	a.rxBytes.Store(0)
-	a.audioB.Store(0)
-	gen0 := a.restartGen.Load()
+	a.dropBytes.Store(0)
+	a.playerSeen.Store(false)
+	a.playerPid.Store(0)
 	start := time.Now()
 	a.lastRx.Store(0)
-	a.lastFrm.Store(0)
-	framesBefore := a.frames.Load()
-	a.mu.Lock()
-	a.decoding = false
-	a.sessionW, a.sessionH = 0, 0
-	// Keep the last confirmed source size across sessions
-	// (v10): v9 cleared it here, so a late SPS restarted
-	// every session (fallback 720p -> SPS -> restart ->
-	// cleared again) -- the flicker / no-sound / huge-delay
-	// loop Dot flagged. A stale size only matters if the
-	// air unit changed mode while disconnected; the first
-	// SPS of this session then differs and restarts once at
-	// the correct size.
-	a.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
 	a.cancel = cancel
+	a.lastErr = ""
+	a.dirty = true
 	a.mu.Unlock()
 	defer func() {
 		cancel()
 		a.mu.Lock()
 		a.cancel = nil
-		a.decoding = false
 		a.mu.Unlock()
 	}()
-	// Watchdog: a session that yields no bytes / no frames must
-	// end so the loop can reconnect or escalate the decoder,
+	go func() {
+		select {
+		case <-a.quit:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	player, err := a.startPlayer()
+	if err != nil {
+		return err
+	}
+	defer player.stop()
+	// Watchdog: nodata / no-window / player-exit end the
+	// session so the loop can reconnect or walk the HW ladder,
 	// instead of blocking in Body.Read on a blank window.
 	var reason atomic.Value // string
 	go func() {
@@ -1244,18 +1005,16 @@ func (a *app) session(ffmpeg string, decMode string) error {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				var lastRx, lastFrm time.Time
+				var lastRx time.Time
 				if v := a.lastRx.Load(); v != 0 {
 					lastRx = time.Unix(0, v)
 				}
-				if v := a.lastFrm.Load(); v != 0 {
-					lastFrm = time.Unix(0, v)
-				}
-				if r := watchdogReason(now, start, lastRx, lastFrm,
-					a.frames.Load()-framesBefore); r != "" {
+				if r := watchdogReason(now, start, lastRx,
+					a.rxBytes.Load(), a.playerSeen.Load(),
+					player.exited.Load()); r != "" {
 					reason.Store(r)
-					logf("watchdog: %s (RX %d bytes, frames +%d)",
-						r, a.rxBytes.Load(), a.frames.Load()-framesBefore)
+					logf("watchdog: %s (RX %d bytes, windowSeen=%v)",
+						r, a.rxBytes.Load(), a.playerSeen.Load())
 					cancel()
 					return
 				}
@@ -1279,7 +1038,7 @@ func (a *app) session(ffmpeg string, decMode string) error {
 	if err != nil {
 		return err
 	}
-	logf("connecting %s (decode %s)", *flagURL, decodeModeName(decMode))
+	logf("connecting %s (player %s)", *flagURL, player.kind)
 	resp, err := client.Do(req)
 	if err != nil {
 		return fail(err)
@@ -1288,56 +1047,8 @@ func (a *app) session(ffmpeg string, decMode string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fail(fmt.Errorf("HTTP %d", resp.StatusCode))
 	}
-	a.mu.Lock()
-	a.lastErr = ""
-	a.dirty = true
-	a.mu.Unlock()
 	a.setStatus(msgLive)
-
 	scanner := newTSScanner(a.onHudPayload, a.onSourceSize)
-	var dec *decoderSet
-	defer func() {
-		if dec != nil {
-			dec.stop()
-		}
-	}()
-	// startNow starts the decoders at the current mode's size
-	// and flushes the pre-roll buffer into them as one chunk
-	// (no keyframe is lost to the SPS wait).
-	var preRoll []byte
-	startNow := func() error {
-		a.mu.Lock()
-		w, h, known := a.decodeSizeLocked()
-		native := a.resMode == resNative && known
-		a.mu.Unlock()
-		d, err := a.startDecoders(ffmpeg, decMode, w, h, native)
-		if err != nil {
-			return err
-		}
-		dec = d
-		if len(preRoll) > 0 {
-			chunk := preRoll
-			preRoll = nil
-			if !dec.enqueue(chunk) {
-				return &sessionError{reason: "decoder-stalled", msg: msgStalled}
-			}
-		}
-		return nil
-	}
-	// Manual modes and NATIVE with a remembered source size
-	// know their size up front: no pre-roll, decoders (and
-	// sound) start with the first bytes. Pre-roll only when
-	// no SPS was ever seen.
-	a.mu.Lock()
-	_, _, known := a.decodeSizeLocked()
-	manual := a.resMode != resNative || known
-	a.mu.Unlock()
-	if manual {
-		if err := startNow(); err != nil {
-			return err
-		}
-	}
-	preRollDeadline := time.Now().Add(preRollTimeout)
 	buf := make([]byte, 0, 188*512)
 	tmp := make([]byte, 65536)
 	for {
@@ -1366,63 +1077,12 @@ func (a *app) session(ffmpeg string, decMode string) error {
 					}
 				}
 				scanner.feed(chunk)
-				if a.restartGen.Load() != gen0 {
-					// New native size: this chunk belongs
-					// to the next session. Feeding it to
-					// the old-size decoder mis-slices raw
-					// BGRA frames (garbled flicker).
-					return fmt.Errorf("source size changed, restarting at native size")
-				}
-				if dec == nil {
-					preRoll = append(preRoll, chunk...)
-					// Start as soon as THIS session's SPS is
-					// known (not a stale size from before),
-					// or when the pre-roll bounds hit.
-					if scanner.srcW > 0 || len(preRoll) >= preRollLimit ||
-						time.Now().After(preRollDeadline) {
-						if scanner.srcW == 0 {
-							logf("native pre-roll: no SPS in %d bytes, starting scaled 720p fallback",
-								len(preRoll))
-						}
-						if err := startNow(); err != nil {
-							return err
-						}
-					}
-				} else if !dec.enqueue(chunk) {
-					return &sessionError{
-						reason: "decoder-stalled",
-						msg:    msgStalled,
-					}
-				}
+				player.enqueue(chunk) // drops to live edge, never blocks/fails
 			}
 		}
 		if rerr != nil {
 			scanner.flush()
 			return fail(rerr)
-		}
-		// A silent stream (bytes stopped during pre-roll)
-		// still starts the fallback decoders at the deadline
-		// if reads keep returning; a fully silent stream is
-		// ended by the nodata watchdog instead.
-		if dec == nil && time.Now().After(preRollDeadline) && a.rxBytes.Load() > 0 {
-			logf("native pre-roll: deadline, starting scaled 720p fallback")
-			if err := startNow(); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-func logFFmpegStderr(tag string, r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 65536), 65536)
-	n := 0
-	for sc.Scan() {
-		n++
-		if n <= 50 {
-			logf("%s: %s", tag, sc.Text())
-		} else if n == 51 {
-			logf("%s: (further lines suppressed)", tag)
 		}
 	}
 }
@@ -1442,120 +1102,4 @@ func pipeWriter(w io.Writer, q chan []byte, done chan struct{}, onWrite func(int
 			}
 		}
 	}
-}
-
-func (a *app) videoReader(r io.Reader, done chan struct{}, w, h int) {
-	frameSize := w * h * 4
-	for {
-		pix := a.frameBuffer(frameSize)
-		if _, err := io.ReadFull(r, pix); err != nil {
-			a.recycle(pix)
-			return
-		}
-		// v13: no compositing here. The reader used to blend
-		// the HUD into every decoded frame, including frames
-		// the 60 Hz window timer then discarded unseen.
-		// Paint composites only the frame it actually shows
-		// (once, under the lock -- Dot v7/v9 sparse race).
-		if a.frames.Add(1) == 1 {
-			logf("first decoded frame %dx%d", w, h)
-		}
-		a.lastFrm.Store(time.Now().UnixNano())
-		frame := &videoFrame{pix: pix, w: w, h: h}
-		select {
-		case a.frameCh <- frame:
-		default:
-			// Drop the oldest queued frame; live view must not lag.
-			select {
-			case old := <-a.frameCh:
-				a.recycle(old.pix)
-			default:
-			}
-			select {
-			case a.frameCh <- frame:
-			default:
-				a.recycle(pix)
-			}
-		}
-		select {
-		case <-done:
-			return
-		default:
-		}
-	}
-}
-
-func (a *app) audioReader(r io.Reader, sink audioSink, done chan struct{}) {
-	buf := make([]byte, 3840) // 20 ms of 48 kHz stereo s16le (v11: was 100 ms)
-	for {
-		n, err := io.ReadFull(r, buf)
-		if n > 0 {
-			if a.audioB.Add(int64(n)) == int64(n) {
-				logf("first audio PCM from decoder")
-			}
-			sink.Write(buf[:n])
-		}
-		if err != nil {
-			return
-		}
-		select {
-		case <-done:
-			return
-		default:
-		}
-	}
-}
-
-// findFFmpeg: beside exe, PATH, then the embedded build extracted
-// once to the temp cache (single-file delivery, no downloads).
-func findFFmpeg() (string, error) {
-	if exe, err := os.Executable(); err == nil {
-		p := filepath.Join(filepath.Dir(exe), "ffmpeg.exe")
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p, nil
-		}
-	}
-	if p, err := exec.LookPath("ffmpeg"); err == nil {
-		return p, nil
-	}
-	dir := filepath.Join(os.TempDir(), "cx10-pc-hud-live")
-	dst := filepath.Join(dir, "ffmpeg.exe")
-	if st, err := os.Stat(dst); err == nil && st.Size() > 10<<20 {
-		return dst, nil
-	}
-	zr, err := zip.NewReader(bytes.NewReader(embeddedFFmpegZip), int64(len(embeddedFFmpegZip)))
-	if err != nil {
-		return "", err
-	}
-	for _, f := range zr.File {
-		if filepath.Base(f.Name) != "ffmpeg.exe" {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return "", err
-		}
-		defer rc.Close()
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", err
-		}
-		tmp := dst + ".tmp"
-		out, err := os.Create(tmp)
-		if err != nil {
-			return "", err
-		}
-		if _, err := io.Copy(out, rc); err != nil {
-			out.Close()
-			return "", err
-		}
-		if err := out.Close(); err != nil {
-			return "", err
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			return "", err
-		}
-		logf("extracted embedded ffmpeg to %s", dst)
-		return dst, nil
-	}
-	return "", fmt.Errorf("embedded ffmpeg.exe missing")
 }
