@@ -1,0 +1,925 @@
+/* CX10 USB gallery MTP responder (r91 candidate).
+ *
+ * Exposes ONLY the gallery (recordings) folder, read-only, as an MTP
+ * device over FunctionFS (the lou-base kernel has
+ * CONFIG_USB_CONFIGFS_F_FS=y; it has no mass-storage function, and a
+ * mass-storage export would expose the whole card anyway).
+ *
+ * Read-only is enforced here, not by the host's goodwill:
+ *  - storage AccessCapability = read-only without deletion
+ *  - every object ProtectionStatus = read-only
+ *  - write/delete/move/format operations are not advertised and are
+ *    refused (AccessDenied) after their data phase is drained, so the
+ *    transaction stream stays in sync
+ *  - only regular, non-symlink files directly in the gallery folder
+ *    with a recording extension (.mp4/.h265/.telemetry.jsonl) get a
+ *    handle; subfolders (e.g. .thumbs) and everything else on the
+ *    card are invisible. There is no path parameter anywhere in MTP,
+ *    so there is nothing to traverse.
+ *
+ * The gadget switch itself (NCM+ACM -> MTP-only and back) lives in
+ * cx10-usb-gallery (shell); this daemon only speaks FunctionFS + MTP.
+ * It writes descriptors, opens the endpoints, touches the ready file
+ * the script waits for, then serves until killed.
+ *
+ * Host test: build with -DHOST_TEST and run; it serves one session
+ * over a socketpair against a temp gallery and checks the protocol,
+ * the whitelist and the read-only refusals.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <endian.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef HOST_TEST
+#include <linux/usb/ch9.h>
+#include <linux/usb/functionfs.h>
+#endif
+
+#define STORAGE_ID 0x00010001u
+#define FOLDER_HANDLE 1u
+#define MAX_OBJECTS 4096
+#define BULK_CHUNK 65536
+
+/* Response codes */
+enum {
+    RC_OK = 0x2001, RC_GENERAL = 0x2002, RC_SESSION_NOT_OPEN = 0x2003,
+    RC_INVALID_TXN = 0x2004, RC_OP_NOT_SUPPORTED = 0x2005,
+    RC_INVALID_STORAGE = 0x2008, RC_INVALID_HANDLE = 0x2009,
+    RC_ACCESS_DENIED = 0x200F, RC_STORE_NOT_AVAILABLE = 0x2013,
+    RC_TXN_CANCELLED = 0x201F, RC_INVALID_PROP = 0xA801,
+};
+
+/* Object formats */
+enum {
+    FMT_UNDEFINED = 0x3000, FMT_ASSOCIATION = 0x3001, FMT_TEXT = 0x3004,
+    FMT_MP4 = 0xB982,
+};
+
+typedef struct {
+    uint32_t handle;
+    char name[256];
+    uint64_t size;
+    int64_t mtime;
+    uint16_t format;
+    bool is_folder;
+} Object;
+
+static char g_gallery[PATH_MAX];
+static Object g_objects[MAX_OBJECTS];
+static int g_nobjects = 0;
+static uint32_t g_next_handle = 2;
+static bool g_session_open = false;
+static volatile sig_atomic_t g_stop = 0;
+static bool g_cancel = false;
+
+static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+/* ---------- little-endian buffer ---------- */
+typedef struct { uint8_t *p; size_t len, cap; } Buf;
+static void buf_put(Buf *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        b->cap = (b->len + n) * 2 + 64;
+        b->p = realloc(b->p, b->cap);
+        if (!b->p) { perror("realloc"); exit(1); }
+    }
+    memcpy(b->p + b->len, src, n);
+    b->len += n;
+}
+static void buf_u8(Buf *b, uint8_t v) { buf_put(b, &v, 1); }
+static void buf_u16(Buf *b, uint16_t v) { uint8_t t[2] = {v, v >> 8}; buf_put(b, t, 2); }
+static void buf_u32(Buf *b, uint32_t v) { uint8_t t[4]; for (int i = 0; i < 4; i++) t[i] = v >> (8 * i); buf_put(b, t, 4); }
+static void buf_u64(Buf *b, uint64_t v) { uint8_t t[8]; for (int i = 0; i < 8; i++) t[i] = v >> (8 * i); buf_put(b, t, 8); }
+/* PTP string: u8 char count (incl. NUL), UTF-16LE chars, NUL. */
+static void buf_str(Buf *b, const char *s) {
+    /* Decode UTF-8 crudely: ASCII passes, multibyte becomes one unit
+     * per code point (BMP only; filenames here are fpvOS_NNNN.mp4). */
+    uint16_t units[256]; int n = 0;
+    const uint8_t *p = (const uint8_t *)s;
+    while (*p && n < 254) {
+        uint32_t cp;
+        if (*p < 0x80) { cp = *p++; }
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((*p & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { cp = ((*p & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3; }
+        else { cp = '?'; p++; }
+        units[n++] = cp > 0xFFFF ? '?' : (uint16_t)cp;
+    }
+    buf_u8(b, (uint8_t)(n + 1));
+    for (int i = 0; i < n; i++) buf_u16(b, units[i]);
+    buf_u16(b, 0);
+}
+static void buf_u16_array(Buf *b, const uint16_t *v, int n) {
+    buf_u32(b, (uint32_t)n);
+    for (int i = 0; i < n; i++) buf_u16(b, v[i]);
+}
+static void buf_u32_array(Buf *b, const uint32_t *v, int n) {
+    buf_u32(b, (uint32_t)n);
+    for (int i = 0; i < n; i++) buf_u32(b, v[i]);
+}
+
+/* ---------- gallery scan (whitelist) ---------- */
+static bool ends_ci(const char *s, const char *suffix) {
+    size_t a = strlen(s), b = strlen(suffix);
+    if (a < b) return false;
+    for (size_t i = 0; i < b; i++)
+        if (tolower((uint8_t)s[a - b + i]) != tolower((uint8_t)suffix[i])) return false;
+    return true;
+}
+static uint16_t format_of(const char *name) {
+    if (ends_ci(name, ".mp4")) return FMT_MP4;
+    if (ends_ci(name, ".telemetry.jsonl")) return FMT_TEXT;
+    return FMT_UNDEFINED; /* .h265 */
+}
+static bool whitelisted(const char *name) {
+    if (name[0] == '.') return false;
+    return ends_ci(name, ".mp4") || ends_ci(name, ".h265") ||
+           ends_ci(name, ".telemetry.jsonl");
+}
+static int cmp_name(const void *a, const void *b) {
+    return strcmp(((const Object *)a)->name, ((const Object *)b)->name);
+}
+/* Refresh the object list. Handles are stable per name for the life of
+ * the daemon, so a rescan never renumbers what the host already saw. */
+static void scan_gallery(void) {
+    Object found[MAX_OBJECTS];
+    int nf = 0;
+    DIR *d = opendir(g_gallery);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) && nf < MAX_OBJECTS - 1) {
+            if (!whitelisted(e->d_name)) continue;
+            char path[PATH_MAX];
+            snprintf(path, sizeof path, "%s/%s", g_gallery, e->d_name);
+            struct stat st;
+            if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            Object *o = &found[nf++];
+            memset(o, 0, sizeof *o);
+            snprintf(o->name, sizeof o->name, "%s", e->d_name);
+            o->size = (uint64_t)st.st_size;
+            o->mtime = (int64_t)st.st_mtime;
+            o->format = format_of(e->d_name);
+        }
+        closedir(d);
+    }
+    qsort(found, nf, sizeof(Object), cmp_name);
+    /* Folder first, then files; reuse handles by name. */
+    Object next[MAX_OBJECTS];
+    int nn = 0;
+    memset(&next[nn], 0, sizeof(Object));
+    next[nn].handle = FOLDER_HANDLE;
+    snprintf(next[nn].name, sizeof next[nn].name, "Gallery");
+    next[nn].format = FMT_ASSOCIATION;
+    next[nn].is_folder = true;
+    nn++;
+    for (int i = 0; i < nf; i++) {
+        uint32_t h = 0;
+        for (int j = 0; j < g_nobjects; j++)
+            if (!g_objects[j].is_folder && strcmp(g_objects[j].name, found[i].name) == 0)
+                h = g_objects[j].handle;
+        found[i].handle = h ? h : g_next_handle++;
+        next[nn++] = found[i];
+    }
+    memcpy(g_objects, next, nn * sizeof(Object));
+    g_nobjects = nn;
+}
+static Object *find_object(uint32_t handle) {
+    for (int i = 0; i < g_nobjects; i++)
+        if (g_objects[i].handle == handle) return &g_objects[i];
+    return NULL;
+}
+static void fmt_date(int64_t mtime, char *out, size_t n) {
+    struct tm tmv;
+    time_t t = (time_t)mtime;
+    gmtime_r(&t, &tmv);
+    snprintf(out, n, "%04d%02d%02dT%02d%02d%02d",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
+
+/* ---------- transport ---------- */
+static int g_in = -1, g_out = -1, g_ep0 = -1;
+static bool write_all(int fd, const void *buf, size_t n) {
+    const uint8_t *p = buf;
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) { if (errno == EINTR && !g_stop) continue; return false; }
+        p += w; n -= (size_t)w;
+    }
+    return true;
+}
+static bool read_all(int fd, void *buf, size_t n) {
+    uint8_t *p = buf;
+    while (n) {
+        ssize_t r = read(fd, p, n);
+        if (r < 0) { if (errno == EINTR && !g_stop) continue; return false; }
+        if (r == 0) return false;
+        p += r; n -= (size_t)r;
+    }
+    return true;
+}
+static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint16_t rd16(const uint8_t *p) { return p[0] | p[1] << 8; }
+
+#ifndef HOST_TEST
+static void handle_setup(const struct usb_ctrlrequest *s);
+static void poll_ep0(int timeout_ms) {
+    if (g_ep0 < 0) return;
+    struct pollfd pfd = { .fd = g_ep0, .events = POLLIN };
+    if (poll(&pfd, 1, timeout_ms) <= 0) return;
+    struct usb_functionfs_event ev;
+    ssize_t r = read(g_ep0, &ev, sizeof ev);
+    if (r != (ssize_t)sizeof ev) return;
+    if (ev.type == FUNCTIONFS_SETUP) handle_setup(&ev.u.setup);
+    else fprintf(stderr, "cx10-gallery-mtp: ep0 event %d\n", ev.type);
+}
+#else
+static void poll_ep0(int timeout_ms) { (void)timeout_ms; }
+#endif
+
+static bool send_container(uint16_t type, uint16_t code, uint32_t txn,
+                           const void *data, size_t n) {
+    uint8_t hdr[12];
+    uint32_t total = (uint32_t)(12 + n);
+    hdr[0] = total; hdr[1] = total >> 8; hdr[2] = total >> 16; hdr[3] = total >> 24;
+    hdr[4] = type; hdr[5] = type >> 8;
+    hdr[6] = code; hdr[7] = code >> 8;
+    hdr[8] = txn; hdr[9] = txn >> 8; hdr[10] = txn >> 16; hdr[11] = txn >> 24;
+    if (!write_all(g_out, hdr, 12)) return false;
+    if (n && !write_all(g_out, data, n)) return false;
+    return true;
+}
+static bool send_data(uint16_t code, uint32_t txn, const Buf *b) {
+    return send_container(2, code, txn, b->p, b->len);
+}
+static bool send_response(uint16_t code, uint32_t txn, const uint32_t *params, int nparams) {
+    uint8_t p[20];
+    for (int i = 0; i < nparams; i++) {
+        p[i * 4] = params[i]; p[i * 4 + 1] = params[i] >> 8;
+        p[i * 4 + 2] = params[i] >> 16; p[i * 4 + 3] = params[i] >> 24;
+    }
+    return send_container(3, code, txn, p, nparams * 4);
+}
+/* Drain a host->device data phase we are refusing, keeping sync. */
+static bool drain_data_phase(void) {
+    uint8_t hdr[12];
+    if (!read_all(g_in, hdr, 12)) return false;
+    uint32_t total = rd32(hdr);
+    if (total < 12) return false;
+    uint64_t left = total - 12;
+    uint8_t sink[8192];
+    while (left) {
+        size_t want = left > sizeof sink ? sizeof sink : (size_t)left;
+        if (!read_all(g_in, sink, want)) return false;
+        left -= want;
+    }
+    return true;
+}
+
+/* ---------- datasets ---------- */
+static const uint16_t kOps[] = {
+    0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008,
+    0x1009, 0x101B,
+    0x9801, 0x9802, 0x9803, 0x9805, 0x9810,
+};
+static const uint16_t kProps[] = {
+    0xDC01, 0xDC02, 0xDC03, 0xDC04, 0xDC07, 0xDC08, 0xDC09, 0xDC0B,
+    0xDC41,
+};
+static void device_info(Buf *b) {
+    buf_u16(b, 100);            /* StandardVersion */
+    buf_u32(b, 6);              /* VendorExtensionID: Microsoft */
+    buf_u16(b, 100);            /* VendorExtensionVersion */
+    buf_str(b, "microsoft.com: 1.0;");
+    buf_u16(b, 0);              /* FunctionalMode */
+    buf_u16_array(b, kOps, sizeof kOps / sizeof kOps[0]);
+    buf_u16_array(b, NULL, 0);  /* EventsSupported */
+    buf_u16_array(b, NULL, 0);  /* DevicePropertiesSupported */
+    buf_u16_array(b, NULL, 0);  /* CaptureFormats */
+    static const uint16_t play[] = { FMT_MP4, FMT_UNDEFINED, FMT_TEXT, FMT_ASSOCIATION };
+    buf_u16_array(b, play, 4);
+    buf_str(b, "Caddx");
+    buf_str(b, "Ascent Goggles CX10");
+    buf_str(b, "fpvOS r91");
+    buf_str(b, "CX10-GALLERY");
+}
+static void storage_info(Buf *b) {
+    struct statvfs vfs;
+    uint64_t cap = 0, freeb = 0;
+    if (statvfs(g_gallery, &vfs) == 0) {
+        cap = (uint64_t)vfs.f_blocks * vfs.f_frsize;
+        freeb = (uint64_t)vfs.f_bavail * vfs.f_frsize;
+    }
+    buf_u16(b, 0x0004);         /* StorageType: removable RAM */
+    buf_u16(b, 0x0002);         /* FilesystemType: generic hierarchical */
+    buf_u16(b, 0x0001);         /* AccessCapability: read-only, no deletion */
+    buf_u64(b, cap);
+    buf_u64(b, freeb);
+    buf_u32(b, 0xFFFFFFFF);     /* FreeSpaceInImages: n/a */
+    buf_str(b, "Gallery");
+    buf_str(b, "");
+}
+static void object_info(Buf *b, const Object *o) {
+    char date[32];
+    fmt_date(o->mtime, date, sizeof date);
+    buf_u32(b, STORAGE_ID);
+    buf_u16(b, o->format);
+    buf_u16(b, 0x0001);         /* ProtectionStatus: read-only */
+    buf_u32(b, o->size > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)o->size);
+    buf_u16(b, o->is_folder ? 0x0001 : 0); /* AssociationType: generic folder */
+    buf_u32(b, 0);              /* AssociationDesc */
+    buf_u32(b, 0);              /* ThumbFormat */
+    buf_u32(b, 0);              /* ThumbCompressedSize */
+    buf_u32(b, 0);              /* ThumbPixWidth */
+    buf_u32(b, 0);              /* ThumbPixHeight */
+    buf_u32(b, 0);              /* ImagePixWidth */
+    buf_u32(b, 0);              /* ImagePixHeight */
+    buf_u32(b, 0);              /* ImageBitDepth */
+    buf_u32(b, o->is_folder ? 0 : FOLDER_HANDLE); /* ParentObject */
+    buf_u16(b, 0);              /* AssociationType (again, per spec) */
+    buf_u32(b, 0);              /* SequenceNumber */
+    buf_str(b, o->name);
+    buf_str(b, date);
+    buf_str(b, date);
+    buf_str(b, "");             /* Keywords */
+}
+static uint16_t prop_datatype(uint16_t prop) {
+    switch (prop) {
+    case 0xDC01: case 0xDC0B: return 0x0006; /* UINT32 */
+    case 0xDC02: case 0xDC03: return 0x0004; /* UINT16 */
+    case 0xDC04: return 0x0008;              /* UINT64 */
+    case 0xDC07: case 0xDC08: case 0xDC09: return 0xFFFF; /* STR */
+    case 0xDC41: return 0x000A;              /* UINT128 */
+    default: return 0;
+    }
+}
+static void prop_value(Buf *b, const Object *o, uint16_t prop) {
+    char date[32];
+    switch (prop) {
+    case 0xDC01: buf_u32(b, STORAGE_ID); break;
+    case 0xDC02: buf_u16(b, o->format); break;
+    case 0xDC03: buf_u16(b, 0x0001); break;
+    case 0xDC04: buf_u64(b, o->size); break;
+    case 0xDC07: buf_str(b, o->name); break;
+    case 0xDC08: case 0xDC09:
+        fmt_date(o->mtime, date, sizeof date); buf_str(b, date); break;
+    case 0xDC0B: buf_u32(b, o->is_folder ? 0 : FOLDER_HANDLE); break;
+    case 0xDC41: /* PersistentUniqueObjectIdentifier: stable per name */
+        for (int i = 0; i < 4; i++) {
+            uint32_t h = 2166136261u ^ (uint32_t)i;
+            for (const char *p = o->name; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+            buf_u32(b, h);
+        }
+        break;
+    }
+}
+static void prop_desc(Buf *b, uint16_t prop) {
+    uint16_t dt = prop_datatype(prop);
+    buf_u16(b, prop);
+    buf_u16(b, dt);
+    buf_u8(b, 0);               /* Get/Set: get only */
+    /* Default value, encoded per datatype. */
+    switch (dt) {
+    case 0x0004: buf_u16(b, prop == 0xDC03 ? 1 : 0); break;
+    case 0x0006: buf_u32(b, 0); break;
+    case 0x0008: buf_u64(b, 0); break;
+    case 0x000A: buf_u64(b, 0); buf_u64(b, 0); break;
+    case 0xFFFF: buf_str(b, ""); break;
+    }
+    buf_u32(b, 0);              /* GroupCode */
+    buf_u8(b, 0);               /* FormFlag: none */
+}
+
+/* Stream a file (or a slice of it) as a data phase. Returns bytes
+ * sent, or -1 on transport error. Sets g_cancel if the host cancels. */
+static int64_t send_file_data(uint16_t code, uint32_t txn, const Object *o,
+                              uint64_t offset, uint64_t max_bytes) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", g_gallery, o->name);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+    uint64_t size = (uint64_t)st.st_size;
+    if (offset > size) offset = size;
+    uint64_t avail = size - offset;
+    if (max_bytes < avail) avail = max_bytes;
+    if (lseek(fd, (off_t)offset, SEEK_SET) < 0) { close(fd); return -1; }
+    uint64_t total = 12 + avail;
+    uint8_t hdr[12];
+    uint32_t len_field = total > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)total;
+    hdr[0] = len_field; hdr[1] = len_field >> 8; hdr[2] = len_field >> 16; hdr[3] = len_field >> 24;
+    hdr[4] = 2; hdr[5] = 0;
+    hdr[6] = code; hdr[7] = code >> 8;
+    hdr[8] = txn; hdr[9] = txn >> 8; hdr[10] = txn >> 16; hdr[11] = txn >> 24;
+    if (!write_all(g_out, hdr, 12)) { close(fd); return -1; }
+    uint8_t *chunk = malloc(BULK_CHUNK);
+    uint64_t left = avail, sent = 0;
+    g_cancel = false;
+    while (left) {
+        poll_ep0(0);
+        if (g_cancel || g_stop) break;
+        size_t want = left > BULK_CHUNK ? BULK_CHUNK : (size_t)left;
+        ssize_t r = read(fd, chunk, want);
+        if (r <= 0) break;
+        if (!write_all(g_out, chunk, (size_t)r)) { free(chunk); close(fd); return -1; }
+        sent += (uint64_t)r;
+        left -= (uint64_t)r;
+    }
+    free(chunk);
+    close(fd);
+    /* Unknown-length data phase (file > 4 GiB) ends with a ZLP when it
+     * lands on a packet boundary; known-length phases must not. */
+    if (len_field == 0xFFFFFFFFu && (total % 512) == 0) {
+        ssize_t z = write(g_out, "", 0);
+        (void)z;
+    }
+    return (int64_t)sent;
+}
+
+/* ---------- operation dispatch ---------- */
+static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar) {
+    (void)npar;
+    Buf b = {0};
+    uint16_t rc = RC_OK;
+    uint32_t resp_par[5] = {0};
+    int resp_npar = 0;
+    bool have_data = false;
+
+    switch (code) {
+    case 0x1001: /* GetDeviceInfo: allowed without a session */
+        device_info(&b); have_data = true; break;
+    case 0x1002: /* OpenSession */
+        scan_gallery();
+        g_session_open = true;
+        break;
+    case 0x1003: /* CloseSession */
+        g_session_open = false;
+        break;
+    default:
+        if (!g_session_open) { rc = RC_SESSION_NOT_OPEN; break; }
+        switch (code) {
+        case 0x1004: { /* GetStorageIDs */
+            uint32_t ids[] = { STORAGE_ID };
+            buf_u32_array(&b, ids, 1); have_data = true; break;
+        }
+        case 0x1005: /* GetStorageInfo */
+            if (par[0] != STORAGE_ID && par[0] != 0xFFFFFFFFu) rc = RC_INVALID_STORAGE;
+            else { storage_info(&b); have_data = true; }
+            break;
+        case 0x1006: case 0x1007: { /* GetNumObjects / GetObjectHandles */
+            scan_gallery();
+            /* par: storage, format, parent. Parent 0 = root (folder),
+             * FOLDER_HANDLE = files, 0xFFFFFFFF = all. */
+            uint32_t handles[MAX_OBJECTS]; int nh = 0;
+            for (int i = 0; i < g_nobjects; i++) {
+                Object *o = &g_objects[i];
+                uint32_t parent = o->is_folder ? 0 : FOLDER_HANDLE;
+                if (par[2] != 0xFFFFFFFFu && par[2] != parent) continue;
+                if (par[1] != 0 && par[1] != 0xFFFFFFFFu && par[1] != o->format) continue;
+                handles[nh++] = o->handle;
+            }
+            if (code == 0x1006) { resp_par[0] = (uint32_t)nh; resp_npar = 1; }
+            else { buf_u32_array(&b, handles, nh); have_data = true; }
+            break;
+        }
+        case 0x1008: { /* GetObjectInfo */
+            Object *o = find_object(par[0]);
+            if (!o) rc = RC_INVALID_HANDLE;
+            else { object_info(&b, o); have_data = true; }
+            break;
+        }
+        case 0x1009: { /* GetObject */
+            Object *o = find_object(par[0]);
+            if (!o || o->is_folder) { rc = RC_INVALID_HANDLE; break; }
+            int64_t sent = send_file_data(code, txn, o, 0, UINT64_MAX);
+            free(b.p);
+            if (sent < 0) return false;
+            return send_response(g_cancel ? RC_TXN_CANCELLED : RC_OK, txn, NULL, 0);
+        }
+        case 0x101B: { /* GetPartialObject: handle, offset, maxBytes */
+            Object *o = find_object(par[0]);
+            if (!o || o->is_folder) { rc = RC_INVALID_HANDLE; break; }
+            int64_t sent = send_file_data(code, txn, o, par[1], par[2]);
+            free(b.p);
+            if (sent < 0) return false;
+            resp_par[0] = (uint32_t)sent;
+            return send_response(g_cancel ? RC_TXN_CANCELLED : RC_OK, txn, resp_par, 1);
+        }
+        case 0x100A: /* GetThumb: none advertised */
+            rc = RC_OP_NOT_SUPPORTED; break;
+        case 0x1014: case 0x1015: /* device props: none advertised */
+            rc = RC_OP_NOT_SUPPORTED; break;
+        case 0x9801: /* GetObjectPropsSupported */
+            buf_u16_array(&b, kProps, sizeof kProps / sizeof kProps[0]);
+            have_data = true; break;
+        case 0x9802: /* GetObjectPropDesc: prop, format */
+            if (!prop_datatype((uint16_t)par[0])) rc = RC_INVALID_PROP;
+            else { prop_desc(&b, (uint16_t)par[0]); have_data = true; }
+            break;
+        case 0x9803: { /* GetObjectPropValue: handle, prop */
+            Object *o = find_object(par[0]);
+            if (!o) rc = RC_INVALID_HANDLE;
+            else if (!prop_datatype((uint16_t)par[1])) rc = RC_INVALID_PROP;
+            else { prop_value(&b, o, (uint16_t)par[1]); have_data = true; }
+            break;
+        }
+        case 0x9805: { /* GetObjectPropList: handle, format, prop, group, depth */
+            scan_gallery();
+            Buf entries = {0};
+            uint32_t count = 0;
+            for (int i = 0; i < g_nobjects; i++) {
+                Object *o = &g_objects[i];
+                bool target;
+                if (par[0] == 0xFFFFFFFFu) target = true;
+                else if (par[0] == FOLDER_HANDLE)
+                    target = o->is_folder || par[4] >= 1;
+                else target = o->handle == par[0];
+                if (!target) continue;
+                if (par[1] != 0 && par[1] != 0xFFFFFFFFu && par[1] != o->format) continue;
+                for (size_t k = 0; k < sizeof kProps / sizeof kProps[0]; k++) {
+                    uint16_t prop = kProps[k];
+                    if (par[2] != 0xFFFFFFFFu && par[2] != prop) continue;
+                    buf_u32(&entries, o->handle);
+                    buf_u16(&entries, prop);
+                    buf_u16(&entries, prop_datatype(prop));
+                    prop_value(&entries, o, prop);
+                    count++;
+                }
+            }
+            if (par[0] != 0xFFFFFFFFu && !find_object(par[0])) {
+                free(entries.p); rc = RC_INVALID_HANDLE; break;
+            }
+            buf_u32(&b, count);
+            buf_put(&b, entries.p, entries.len);
+            free(entries.p);
+            have_data = true;
+            break;
+        }
+        case 0x9810: /* GetObjectReferences: none */
+            buf_u32_array(&b, NULL, 0); have_data = true; break;
+        /* Write side: drain any data phase, then refuse. Read-only. */
+        case 0x100C: case 0x100D: case 0x9804: case 0x9806: case 0x9808:
+            if (!drain_data_phase()) { free(b.p); return false; }
+            rc = RC_ACCESS_DENIED;
+            break;
+        case 0x100B: /* DeleteObject */
+        case 0x1010: /* SendObjectInfo is 0x100C; 0x1010 = InitiateCapture */
+        case 0x1019: /* MoveObject */
+        case 0x101A: /* CopyObject */
+        case 0x100F: /* FormatStore */
+            rc = RC_ACCESS_DENIED;
+            break;
+        default:
+            rc = RC_OP_NOT_SUPPORTED;
+            break;
+        }
+        break;
+    }
+    bool ok = true;
+    if (have_data && rc == RC_OK) ok = send_data(code, txn, &b);
+    free(b.p);
+    if (!ok) return false;
+    return send_response(rc, txn, resp_par, resp_npar);
+}
+
+static bool serve(void) {
+    while (!g_stop) {
+        struct pollfd pfds[2] = {
+            { .fd = g_in, .events = POLLIN },
+            { .fd = g_ep0, .events = POLLIN },
+        };
+        int nfds = g_ep0 >= 0 ? 2 : 1;
+        int r = poll(pfds, nfds, 1000);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (nfds == 2 && (pfds[1].revents & POLLIN)) poll_ep0(0);
+        if (!(pfds[0].revents & POLLIN)) {
+            if (pfds[0].revents & (POLLHUP | POLLERR)) return true; /* host gone */
+            continue;
+        }
+        uint8_t hdr[12];
+        if (!read_all(g_in, hdr, 12)) return true;
+        uint32_t total = rd32(hdr);
+        uint16_t type = rd16(hdr + 4);
+        uint16_t code = rd16(hdr + 6);
+        uint32_t txn = rd32(hdr + 8);
+        if (type != 1 || total < 12 || total > 32) {
+            fprintf(stderr, "cx10-gallery-mtp: bad container type=%u len=%u\n", type, total);
+            return true;
+        }
+        uint32_t par[5] = {0};
+        int npar = (int)((total - 12) / 4);
+        if (npar > 5) npar = 5;
+        uint8_t pbuf[20];
+        if (total > 12 && !read_all(g_in, pbuf, total - 12)) return true;
+        for (int i = 0; i < npar; i++) par[i] = rd32(pbuf + i * 4);
+        if (!handle_op(code, txn, par, npar)) return true;
+    }
+    return true;
+}
+
+#ifndef HOST_TEST
+/* ---------- FunctionFS setup ---------- */
+static void handle_setup(const struct usb_ctrlrequest *s) {
+    /* MTP class requests, interface recipient. */
+    if ((s->bRequestType & 0x60) == 0x20) { /* class */
+        if (s->bRequest == 0x64) { /* Cancel: 6-byte data phase */
+            uint8_t buf[6];
+            uint16_t want = le16toh(s->wLength);
+            if (want > sizeof buf) want = sizeof buf;
+            if (want) { ssize_t r = read(g_ep0, buf, want); (void)r; }
+            g_cancel = true;
+            fprintf(stderr, "cx10-gallery-mtp: cancel requested\n");
+            return;
+        }
+        if (s->bRequest == 0x66) { /* DeviceReset: ack */
+            ssize_t r = write(g_ep0, "", 0); (void)r;
+            g_session_open = false;
+            return;
+        }
+        if (s->bRequest == 0x67) { /* GetDeviceStatus */
+            uint16_t want = le16toh(s->wLength);
+            uint8_t buf[64] = {0};
+            buf[0] = RC_OK & 0xFF; buf[1] = RC_OK >> 8;
+            if (want > sizeof buf) want = sizeof buf;
+            if (want < 2) want = 2;
+            ssize_t r = write(g_ep0, buf, want); (void)r;
+            return;
+        }
+    }
+    /* Anything else: stall by an ep0 transfer that does not match the
+     * setup direction. FunctionFS turns that into a protocol stall. */
+    if (s->bRequestType & 0x80) { ssize_t r = read(g_ep0, NULL, 0); (void)r; }
+    else { ssize_t r = write(g_ep0, NULL, 0); (void)r; }
+}
+
+static bool write_descriptors(int ep0) {
+    /* Interface + bulk IN + bulk OUT + interrupt IN, FS and HS, plus
+     * the MS OS extended-compatibility descriptor that makes Windows
+     * bind its MTP driver (CompatibleID "MTP"). */
+    static const uint8_t fs_desc[] = {
+        9, 4, 0, 0, 3, 6, 1, 1, 1,          /* interface: still-image/MTP */
+        7, 5, 0x81, 2, 64, 0, 0,              /* bulk IN */
+        7, 5, 0x02, 2, 64, 0, 0,              /* bulk OUT */
+        7, 5, 0x83, 3, 64, 0, 1,              /* interrupt IN */
+    };
+    static const uint8_t hs_desc[] = {
+        9, 4, 0, 0, 3, 6, 1, 1, 1,
+        7, 5, 0x81, 2, 0, 2, 0,               /* bulk IN 512 */
+        7, 5, 0x02, 2, 0, 2, 0,               /* bulk OUT 512 */
+        7, 5, 0x83, 3, 64, 0, 1,              /* interrupt IN */
+    };
+    /* usb_os_desc_header + usb_ext_compat_desc, interface 0. */
+    uint8_t os_desc[11 + 24] = {0};
+    os_desc[0] = 0;                            /* interface */
+    uint32_t dwlen = sizeof os_desc;
+    memcpy(os_desc + 1, &dwlen, 4);
+    os_desc[5] = 1; os_desc[6] = 0;            /* bcdVersion 1 */
+    os_desc[7] = 4; os_desc[8] = 0;            /* wIndex: ext compat */
+    os_desc[9] = 1;                            /* bCount */
+    os_desc[11] = 0;                           /* bFirstInterfaceNumber */
+    memcpy(os_desc + 13, "MTP", 3);            /* CompatibleID */
+    /* SubCompatibleID + Reserved stay zero. */
+
+    Buf b = {0};
+    buf_u32(&b, FUNCTIONFS_DESCRIPTORS_MAGIC_V2);
+    buf_u32(&b, 0); /* length, patched below */
+    buf_u32(&b, FUNCTIONFS_HAS_FS_DESC | FUNCTIONFS_HAS_HS_DESC |
+                FUNCTIONFS_HAS_MS_OS_DESC);
+    buf_u32(&b, 4); /* fs_count */
+    buf_u32(&b, 4); /* hs_count */
+    buf_u32(&b, 1); /* os_count */
+    buf_put(&b, fs_desc, sizeof fs_desc);
+    buf_put(&b, hs_desc, sizeof hs_desc);
+    buf_put(&b, os_desc, sizeof os_desc);
+    uint32_t len = (uint32_t)b.len;
+    memcpy(b.p + 4, &len, 4);
+    bool ok = write_all(ep0, b.p, b.len);
+    free(b.p);
+    if (!ok) return false;
+
+    Buf s = {0};
+    buf_u32(&s, FUNCTIONFS_STRINGS_MAGIC);
+    buf_u32(&s, 0);
+    buf_u32(&s, 1); /* str_count */
+    buf_u32(&s, 1); /* lang_count */
+    buf_u16(&s, 0x0409);
+    buf_put(&s, "MTP", 4);
+    len = (uint32_t)s.len;
+    memcpy(s.p + 4, &len, 4);
+    ok = write_all(ep0, s.p, s.len);
+    free(s.p);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    const char *ffs_dir = "/run/ffs-mtp";
+    const char *ready = "/run/cx10-usb-gallery.ready";
+    snprintf(g_gallery, sizeof g_gallery, "%s", "/mnt/sd/fpvos/recordings");
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--gallery") && i + 1 < argc)
+            snprintf(g_gallery, sizeof g_gallery, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--ffs") && i + 1 < argc) ffs_dir = argv[++i];
+        else if (!strcmp(argv[i], "--ready") && i + 1 < argc) ready = argv[++i];
+        else { fprintf(stderr, "usage: %s [--gallery DIR] [--ffs DIR] [--ready FILE]\n", argv[0]); return 2; }
+    }
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/ep0", ffs_dir);
+    g_ep0 = open(path, O_RDWR | O_CLOEXEC);
+    if (g_ep0 < 0) { perror("open ep0"); return 1; }
+    if (!write_descriptors(g_ep0)) { perror("write descriptors"); return 1; }
+    snprintf(path, sizeof path, "%s/ep1", ffs_dir);
+    g_out = open(path, O_WRONLY | O_CLOEXEC);
+    snprintf(path, sizeof path, "%s/ep2", ffs_dir);
+    g_in = open(path, O_RDONLY | O_CLOEXEC);
+    snprintf(path, sizeof path, "%s/ep3", ffs_dir);
+    int ep_int = open(path, O_WRONLY | O_CLOEXEC);
+    if (g_in < 0 || g_out < 0 || ep_int < 0) { perror("open endpoints"); return 1; }
+    scan_gallery();
+    fprintf(stderr, "cx10-gallery-mtp: serving %s (%d objects) read-only\n",
+            g_gallery, g_nobjects);
+    /* Tell the gadget script it may link + bind now. */
+    int rfd = open(ready, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (rfd >= 0) { dprintf(rfd, "%d\n", (int)getpid()); close(rfd); }
+    serve();
+    return 0;
+}
+#else
+/* ---------- host test ---------- */
+static int g_test_fd;
+static void test_send(uint16_t code, uint32_t txn, const uint32_t *par, int npar) {
+    uint8_t buf[32];
+    uint32_t total = 12 + npar * 4;
+    buf[0] = total; buf[1] = total >> 8; buf[2] = total >> 16; buf[3] = total >> 24;
+    buf[4] = 1; buf[5] = 0; buf[6] = code; buf[7] = code >> 8;
+    buf[8] = txn; buf[9] = txn >> 8; buf[10] = txn >> 16; buf[11] = txn >> 24;
+    for (int i = 0; i < npar; i++) {
+        buf[12 + i * 4] = par[i]; buf[13 + i * 4] = par[i] >> 8;
+        buf[14 + i * 4] = par[i] >> 16; buf[15 + i * 4] = par[i] >> 24;
+    }
+    if (!write_all(g_test_fd, buf, total)) { perror("test_send"); exit(1); }
+}
+static void test_send_data(uint16_t code, uint32_t txn, const char *payload) {
+    size_t n = strlen(payload);
+    uint8_t hdr[12];
+    uint32_t total = 12 + (uint32_t)n;
+    hdr[0] = total; hdr[1] = total >> 8; hdr[2] = total >> 16; hdr[3] = total >> 24;
+    hdr[4] = 2; hdr[5] = 0; hdr[6] = code; hdr[7] = code >> 8;
+    hdr[8] = txn; hdr[9] = txn >> 8; hdr[10] = txn >> 16; hdr[11] = txn >> 24;
+    write_all(g_test_fd, hdr, 12);
+    write_all(g_test_fd, payload, n);
+}
+/* Read one container; returns type, fills code + payload (malloc'd). */
+static int test_recv(uint16_t *code, uint8_t **payload, size_t *plen) {
+    uint8_t hdr[12];
+    if (!read_all(g_test_fd, hdr, 12)) { fprintf(stderr, "test: EOF\n"); exit(1); }
+    uint32_t total = rd32(hdr);
+    *code = rd16(hdr + 6);
+    *plen = total - 12;
+    *payload = malloc(*plen ? *plen : 1);
+    if (*plen && !read_all(g_test_fd, *payload, *plen)) exit(1);
+    return rd16(hdr + 4);
+}
+static int failures = 0;
+#define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s\n", msg); failures++; } \
+                              else printf("ok: %s\n", msg); } while (0)
+int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    char tmpl[] = "/tmp/cx10-gallery-mtp-test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    if (!dir) { perror("mkdtemp"); return 1; }
+    snprintf(g_gallery, sizeof g_gallery, "%s", dir);
+    char path[PATH_MAX];
+    const char *video = "FAKE-MP4-CONTENT-0123456789";
+    snprintf(path, sizeof path, "%s/fpvOS_0001.mp4", dir);
+    FILE *f = fopen(path, "w"); fputs(video, f); fclose(f);
+    snprintf(path, sizeof path, "%s/fpvOS_0001.mp4.telemetry.jsonl", dir);
+    f = fopen(path, "w"); fputs("{}\n", f); fclose(f);
+    snprintf(path, sizeof path, "%s/secret.txt", dir);
+    f = fopen(path, "w"); fputs("nope", f); fclose(f);
+    snprintf(path, sizeof path, "%s/.thumbs", dir); mkdir(path, 0755);
+    snprintf(path, sizeof path, "%s/.thumbs/fpvOS_0001.mp4.jpg", dir);
+    f = fopen(path, "w"); fputs("jpg", f); fclose(f);
+    snprintf(path, sizeof path, "%s/link.mp4", dir);
+    symlink("/etc/passwd", path);
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 1; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        g_in = sv[1]; g_out = sv[1]; g_ep0 = -1;
+        serve();
+        _exit(0);
+    }
+    close(sv[1]);
+    g_test_fd = sv[0];
+    uint16_t code; uint8_t *pl; size_t plen; int type;
+
+    test_send(0x1001, 0, NULL, 0); /* GetDeviceInfo, no session */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen > 40, "device info data phase");
+    free(pl);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 3 && code == RC_OK, "device info OK");
+    free(pl);
+
+    uint32_t one[] = {1};
+    test_send(0x1002, 1, one, 1); /* OpenSession */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK, "open session");
+    free(pl);
+
+    test_send(0x1004, 2, NULL, 0); /* GetStorageIDs */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen == 8 && rd32(pl) == 1 && rd32(pl + 4) == STORAGE_ID,
+          "one storage");
+    free(pl);
+    type = test_recv(&code, &pl, &plen); free(pl);
+
+    uint32_t par_handles[] = {STORAGE_ID, 0, FOLDER_HANDLE};
+    test_send(0x1007, 3, par_handles, 3); /* GetObjectHandles in folder */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen == 12 && rd32(pl) == 2,
+          "only mp4+telemetry visible (txt/thumbs/symlink hidden)");
+    uint32_t mp4_handle = rd32(pl + 4);
+    free(pl);
+    type = test_recv(&code, &pl, &plen); free(pl);
+
+    test_send(0x1009, 4, &mp4_handle, 1); /* GetObject */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen == strlen(video) && memcmp(pl, video, plen) == 0,
+          "object bytes exact");
+    free(pl);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK, "get object OK");
+    free(pl);
+
+    uint32_t par_partial[] = {mp4_handle, 5, 4};
+    test_send(0x101B, 5, par_partial, 3); /* GetPartialObject */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(plen == 4 && memcmp(pl, video + 5, 4) == 0, "partial object");
+    free(pl);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK && plen == 4 && rd32(pl) == 4, "partial count param");
+    free(pl);
+
+    uint32_t par_list[] = {FOLDER_HANDLE, 0, 0xFFFFFFFFu, 0, 1};
+    test_send(0x9805, 6, par_list, 5); /* GetObjectPropList */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen > 4 && rd32(pl) == 3 * 9, "prop list folder+2 files x9 props");
+    free(pl);
+    type = test_recv(&code, &pl, &plen); free(pl);
+
+    test_send(0x100B, 7, &mp4_handle, 1); /* DeleteObject: refuse */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_ACCESS_DENIED, "delete refused");
+    free(pl);
+    snprintf(path, sizeof path, "%s/fpvOS_0001.mp4", dir);
+    CHECK(access(path, F_OK) == 0, "file still there after delete attempt");
+
+    uint32_t par_send[] = {STORAGE_ID, FOLDER_HANDLE};
+    test_send(0x100C, 8, par_send, 2); /* SendObjectInfo: drain + refuse */
+    test_send_data(0x100C, 8, "junk-object-info");
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_ACCESS_DENIED, "send object info refused, stream in sync");
+    free(pl);
+
+    uint32_t bogus[] = {9999};
+    test_send(0x1008, 9, bogus, 1); /* GetObjectInfo bad handle */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_INVALID_HANDLE, "bad handle refused");
+    free(pl);
+
+    test_send(0x1003, 10, NULL, 0); /* CloseSession */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK, "close session");
+    free(pl);
+    close(g_test_fd);
+    int status;
+    waitpid(pid, &status, 0);
+    printf(failures ? "HOST TEST FAILED (%d)\n" : "HOST TEST PASS\n", failures);
+    return failures ? 1 : 0;
+}
+#endif

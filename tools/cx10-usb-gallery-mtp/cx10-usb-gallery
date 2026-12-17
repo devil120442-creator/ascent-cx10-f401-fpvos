@@ -1,0 +1,122 @@
+#!/bin/sh
+# CX10 USB gallery (r91 candidate): switch the USB gadget from
+# NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
+# ONLY the gallery (recordings) folder read-only, and back.
+#
+# Why MTP-only instead of adding MTP beside NCM+ACM: Windows binds
+# its MTP driver by the MS OS extended-compatibility descriptor;
+# a single-function device with its own product id enumerates
+# cleanly and cannot be confused with the cached NCM composite.
+# The cost is explicit in the menu help: while USB gallery is ON
+# there is no USB network. OFF (or a reboot; the setting is
+# session-only) restores NCM+ACM. Any failure mid-switch rolls
+# back to NCM+ACM before returning nonzero.
+#
+# The S41 replug watchdog must not rebind the gadget while MTP is
+# up (usb0 carrier is gone by design), so start() drops a marker
+# file it checks, before touching the gadget.
+set -u
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+g=/sys/kernel/config/usb_gadget/fpvos
+ffs_dir=/run/ffs-mtp
+marker=/run/cx10-usb-gallery.on
+ready=/run/cx10-usb-gallery.ready
+pidfile=/run/cx10-usb-gallery.pid
+log=/run/cx10-usb-gallery.log
+daemon=/usr/sbin/cx10-gallery-mtp
+
+say() { echo "cx10-usb-gallery: $*" >> "$log"; echo "cx10-usb-gallery: $*"; }
+
+gallery_dir() {
+    # Same choice kestrel-gnd-run makes for --recordings.
+    if [ -d /mnt/sd/fpvos/recordings ]; then echo /mnt/sd/fpvos/recordings
+    elif [ -d /mnt/sd/recordings ]; then echo /mnt/sd/recordings
+    else return 1; fi
+}
+
+unbind() { printf '\n' > "$g/UDC" 2>/dev/null || true; sleep 1; }
+bind() { echo 8000000.usb > "$g/UDC"; }
+
+restore_network() {
+    # Back to the S40 state: NCM+ACM, composite class, product id
+    # 0x0104, usb0 addressed, DHCP alive. Idempotent-ish: every step
+    # tolerates already being in the target state.
+    unbind
+    rm -f "$g/configs/c.1/ffs.mtp"
+    if [ -s "$pidfile" ]; then
+        kill "$(cat "$pidfile")" 2>/dev/null || true
+        sleep 1
+        kill -9 "$(cat "$pidfile")" 2>/dev/null || true
+        rm -f "$pidfile"
+    fi
+    mountpoint -q "$ffs_dir" && umount "$ffs_dir" 2>/dev/null
+    rmdir "$g/functions/ffs.mtp" 2>/dev/null || true
+    echo 0x0104 > "$g/idProduct" 2>/dev/null || true
+    echo 0xef > "$g/bDeviceClass" 2>/dev/null || true
+    echo 0x02 > "$g/bDeviceSubClass" 2>/dev/null || true
+    echo 0x01 > "$g/bDeviceProtocol" 2>/dev/null || true
+    . /etc/default/ar9311-usb
+    echo "$USB_PRODUCT" > "$g/strings/0x409/product" 2>/dev/null || true
+    [ -e "$g/configs/c.1/ncm.usb0" ] || ln -s "$g/functions/ncm.usb0" "$g/configs/c.1/ncm.usb0"
+    [ -e "$g/configs/c.1/acm.usb0" ] || ln -s "$g/functions/acm.usb0" "$g/configs/c.1/acm.usb0"
+    bind || return 1
+    ip address replace 192.168.3.1/24 dev usb0 2>/dev/null || true
+    ip link set usb0 up 2>/dev/null || true
+    if [ ! -s /run/ar9311-usb-udhcpd/pid ] || \
+       ! kill -0 "$(cat /run/ar9311-usb-udhcpd/pid 2>/dev/null)" 2>/dev/null; then
+        [ -f /run/ar9311-usb-udhcpd/conf ] && \
+            udhcpd /run/ar9311-usb-udhcpd/conf 2>>"$log" || true
+    fi
+    rm -f "$marker" "$ready"
+    say "USB network restored (NCM+ACM)"
+}
+
+start() {
+    if [ -e "$marker" ]; then say "already on"; return 0; fi
+    [ -x "$daemon" ] || { say "daemon $daemon missing"; return 1; }
+    [ -d "$g" ] || { say "gadget $g missing"; return 1; }
+    mountpoint -q /mnt/sd || { say "no SD card mounted"; return 1; }
+    dir=$(gallery_dir) || { say "no gallery folder on card"; return 1; }
+    say "starting MTP gallery: $dir (read-only)"
+    # Marker first: the replug watchdog skips rebinding while it exists.
+    : > "$marker"
+    rm -f "$ready"
+    if ! {
+        unbind
+        rm -f "$g/configs/c.1/ncm.usb0" "$g/configs/c.1/acm.usb0"
+        mkdir -p "$g/functions/ffs.mtp" "$ffs_dir"
+        mountpoint -q "$ffs_dir" || mount -t functionfs mtp "$ffs_dir"
+        "$daemon" --gallery "$dir" --ffs "$ffs_dir" --ready "$ready" >>"$log" 2>&1 &
+        echo $! > "$pidfile"
+        i=0
+        while [ ! -e "$ready" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+        [ -e "$ready" ]
+        ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/ffs.mtp"
+        echo 0x0105 > "$g/idProduct"
+        echo 0x00 > "$g/bDeviceClass"
+        echo 0x00 > "$g/bDeviceSubClass"
+        echo 0x00 > "$g/bDeviceProtocol"
+        echo "Ascent Goggles Gallery" > "$g/strings/0x409/product"
+        bind
+    }; then
+        say "start failed, rolling back to USB network"
+        restore_network || say "rollback also failed; reboot restores USB network"
+        return 1
+    fi
+    say "MTP gallery up (USB network is down until OFF)"
+    return 0
+}
+
+stop() {
+    if [ ! -e "$marker" ]; then say "already off"; return 0; fi
+    say "stopping MTP gallery"
+    restore_network
+}
+
+case "${1:-}" in
+    start) start ;;
+    stop) stop ;;
+    status) [ -e "$marker" ] && echo on || echo off ;;
+    *) echo "Usage: $0 {start|stop|status}" >&2; exit 1 ;;
+esac

@@ -29,6 +29,14 @@ esac
     echo "cx10-usb-watch: watching usb0 carrier" >> "$log"
     while :; do
         sleep 1
+        # r91 USB gallery (MTP-only): usb0 is gone by design while the
+        # marker exists. Never rebind under the MTP session; the
+        # gallery script restores NCM+ACM itself on OFF/rollback.
+        if [ -e /run/cx10-usb-gallery.on ]; then
+            lost=0
+            since_rebind=99
+            continue
+        fi
         carrier=$(cat /sys/class/net/usb0/carrier 2>/dev/null || echo x)
         state=$(cat /sys/class/udc/8000000.usb/state 2>/dev/null || echo x)
         if [ "$carrier" = "1" ] || [ "$state" = "configured" ]; then
