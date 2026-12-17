@@ -1,7 +1,7 @@
 package main
 
-// Live overlay rendering at the decoded frame size (1280x720
-// default since v7, 1920x1080 after R). Layout scales from the 1920x1080
+// Live overlay rendering at the decoded frame size (native
+// source size since v9, e.g. 1536x864). Layout scales from the 1920x1080
 // design size, so HUD size/font/shadow match the goggles at 1080p.
 // Canopy panels reuse the goggles layout ported in canopy.go (same
 // code as the PC HUD compose tool, so size/font/shadow match the

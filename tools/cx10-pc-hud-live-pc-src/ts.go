@@ -2,8 +2,8 @@ package main
 
 // Minimal MPEG-TS scanning: the stream is teed to ffmpeg untouched;
 // here we only reassemble the HUD private-data PES (PID 0x102,
-// stream_id 0xBD), note video PTS, and (v8) find the HEVC SPS in
-// the video PID so AUTO resolution knows the source size. Partial
+// stream_id 0xBD), note video PTS, and find the HEVC SPS in
+// the video PID so v9 native decode knows the source size. Partial
 // HUD PES (packet loss) is discarded, never parsed.
 
 const hudPID = 0x102
@@ -15,7 +15,7 @@ type tsScanner struct {
 	pesWant  int   // PES payload bytes expected, 0 = unknown
 	videoPTS int64 // last video PES PTS in us, -1 if none
 	onHud    func(payload []byte, ptsUs int64)
-	onSrc    func(w, h int) // source size from HEVC SPS (v8 AUTO)
+	onSrc    func(w, h int) // source size from HEVC SPS (v9 native)
 	vidBuf   []byte         // rolling video payload for SPS search
 	srcW     int
 	srcH     int
@@ -148,62 +148,79 @@ func decodePTS(b []byte) int64 {
 }
 
 // scanSPS searches video ES bytes for an Annex-B SPS NAL
-// (type 33, header byte 0x42/0x43 after 00 00 00 01) and
-// reports its dimensions when they change. A rolling buffer
-// covers an SPS split across TS packets; it is capped and
-// trimmed to the last start-code candidate so the search
-// stays O(chunk), not O(stream). The SPS repeats at every
-// keyframe/intra-refresh cycle, so a missed first SPS is
-// picked up on the next one.
+// (type 33, header byte 0x42/0x43 after a 3- or 4-byte start
+// code) and reports its dimensions when they change.
+//
+// Incremental (Dot v8 review): the steady state must not
+// rescan a multi-KiB tail on every TS packet. Emulation
+// prevention means 00 00 01 inside the ES only occurs at NAL
+// boundaries, so after a scan with no SPS candidate only the
+// last 3 bytes are kept (a start code split across packets);
+// a candidate SPS split across packets is kept from its start
+// code (bounded: dimension fields sit early, 256 bytes is
+// far more than enough) and completed by the next packet.
+// The SPS repeats at every keyframe/intra-refresh cycle, so
+// a missed first SPS is picked up on the next one.
 func (s *tsScanner) scanSPS(es []byte) {
 	if s.onSrc == nil {
 		return
 	}
 	s.vidBuf = append(s.vidBuf, es...)
 	buf := s.vidBuf
-	for i := 0; i+5 <= len(buf); i++ {
-		if buf[i] != 0 || buf[i+1] != 0 || buf[i+2] != 0 || buf[i+3] != 1 {
+	for i := 0; i+4 <= len(buf); i++ {
+		if buf[i] != 0 || buf[i+1] != 0 || buf[i+2] != 1 {
 			continue
 		}
-		if (buf[i+4]>>1)&0x3f != 33 {
-			continue
+		if (buf[i+3]>>1)&0x3f != 33 {
+			continue // not SPS
 		}
-		// SPS extent: up to the next start code, or the
-		// buffer end if it is split across packets.
+		// SPS extent: up to the next start code (dropping
+		// the zero byte of a 4-byte code), or the buffer
+		// end if it is split across packets.
 		end := len(buf)
-		for j := i + 4; j+4 <= len(buf); j++ {
-			if buf[j] == 0 && buf[j+1] == 0 && buf[j+2] == 0 && buf[j+3] == 1 {
+		for j := i + 3; j+3 <= len(buf); j++ {
+			if buf[j] == 0 && buf[j+1] == 0 && buf[j+2] == 1 {
 				end = j
+				if end > i && buf[end-1] == 0 {
+					end--
+				}
 				break
 			}
 		}
-		// Try parsing now: the dimension fields sit early in
-		// the SPS, and a truncated SPS fails the bit reader
-		// instead of returning wrong dimensions. Only wait
-		// for more bytes when parsing fails at the buffer end.
 		w, h, ok := spsDimensions(buf[i:end])
-		if ok && (w%8 != 0 || h%8 != 0) {
-			ok = false // false start code in slice data
+		// Sanity only: no %8 requirement (Dot v8 review --
+		// conformance-cropped sizes need not be multiples
+		// of 8, and emulation prevention already keeps
+		// false start codes out of slice data).
+		if ok && (w < 64 || h < 64) {
+			ok = false
 		}
 		if ok {
 			if w != s.srcW || h != s.srcH {
 				s.srcW, s.srcH = w, h
 				s.onSrc(w, h)
 			}
-			// Consume through this SPS; later ones re-report
-			// only on change.
-			s.vidBuf = append(s.vidBuf[:0], buf[end:]...)
+			// Consume through this SPS and keep scanning
+			// the (small) remainder of this packet.
+			buf = buf[end:]
+			s.vidBuf = append(s.vidBuf[:0], buf...)
+			buf = s.vidBuf
+			i = -1
+			continue
+		}
+		if end == len(buf) && end-i < 256 {
+			// SPS may continue in the next packet; keep
+			// from its start code and wait.
+			s.vidBuf = append(s.vidBuf[:0], buf[i:]...)
 			return
 		}
-		if end == len(buf) && end-i < 128 {
-			break // SPS may continue in the next packet; keep from i
-		}
-		// False start code inside slice data: skip it.
-		i += 3
+		// Complete but unparseable SPS (or an over-long
+		// candidate): skip past its start code.
+		i += 2
 	}
-	// Keep only a tail that could hold a split start code/SPS.
-	const keep = 4096
-	if len(s.vidBuf) > keep {
-		s.vidBuf = append(s.vidBuf[:0], s.vidBuf[len(s.vidBuf)-keep:]...)
+	// No (complete) SPS candidate: keep only a possible
+	// split start code.
+	if len(s.vidBuf) > 3 {
+		s.vidBuf = append(s.vidBuf[:0], s.vidBuf[len(s.vidBuf)-3:]...)
 	}
 }

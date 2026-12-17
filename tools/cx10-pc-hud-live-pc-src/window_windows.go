@@ -515,9 +515,8 @@ func beepAlarm() {
 	pBeep.Call(880, 250)
 }
 
-// screenSize reports the primary monitor size for AUTO
-// resolution. Multi-monitor: the window may sit on another
-// display; R manual override covers that case.
+// screenSize reports the primary monitor size (log/display
+// only since v9 native decode; the window letterboxes).
 func screenSize() (int, int) {
 	pSetProcessDPIAware.Call()
 	sw, _, _ := pGetSystemMetrics.Call(smCxScreen)

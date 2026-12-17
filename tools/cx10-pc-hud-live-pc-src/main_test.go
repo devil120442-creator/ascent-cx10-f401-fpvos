@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -212,61 +213,55 @@ func TestRenderAndComposite(t *testing.T) {
 	}
 }
 
-func TestResolutionAutoAndCycle(t *testing.T) {
-	// AUTO decision table (v8): 1080 only when the screen can
-	// show it and the source is above 720p.
-	for _, c := range []struct {
-		sw, sh, srcW, srcH int
-		want               bool
-	}{
-		{1366, 768, 1536, 864, false},  // N3450 panel: 720
-		{1366, 768, 1920, 1080, false}, // screen caps it
-		{1920, 1080, 1536, 864, true},  // 1080 monitor + 864p
-		{1920, 1080, 1920, 1080, true},
-		{1920, 1080, 1280, 720, false}, // no upscale benefit
-		{1920, 1080, 0, 0, true},       // source unknown yet
-		{0, 0, 1920, 1080, false},      // screen unknown: safe
-		{2560, 1440, 1536, 864, true},
-	} {
-		if got := auto1080(c.sw, c.sh, c.srcW, c.srcH); got != c.want {
-			t.Fatalf("auto1080(%d,%d,%d,%d)=%v want %v",
-				c.sw, c.sh, c.srcW, c.srcH, got, c.want)
-		}
-	}
-	a := &app{resMode: resAuto, screenW: 1366, screenH: 768,
-		status: "live", alarms: newHudAlarms(),
+func TestResolutionNativeAndCycle(t *testing.T) {
+	// NATIVE before any SPS: 720 fallback, not known.
+	a := &app{resMode: resNative, status: "live",
+		alarms: newHudAlarms(),
 		freeCh: make(chan []byte, 4), restart: make(chan struct{}, 1)}
 	if w, h := a.resolution(); w != 1280 || h != 720 {
-		t.Fatalf("AUTO on N3450 = %dx%d, want 1280x720", w, h)
+		t.Fatalf("NATIVE unknown source = %dx%d, want 1280x720 fallback", w, h)
 	}
-	// Source detection alone must not restart when the choice
-	// does not flip.
+	// SPS during pre-roll (decoders not started): size becomes
+	// native, no restart (buffered TS flushes into decoders
+	// started at this size).
 	a.onSourceSize(1536, 864)
+	if w, h := a.resolution(); w != 1536 || h != 864 {
+		t.Fatalf("NATIVE 864p = %dx%d, want 1536x864", w, h)
+	}
 	select {
 	case <-a.restart:
-		t.Fatal("restart on source detect without flip")
+		t.Fatal("restart on SPS during pre-roll")
 	default:
 	}
-	if line := a.statusLine(); !contains(line, "AUTO 1280x720") ||
+	if line := a.statusLine(); !contains(line, "NATIVE 1536x864") ||
 		!contains(line, "src1536x864") {
-		t.Fatalf("status line missing AUTO/source: %s", line)
+		t.Fatalf("status line missing NATIVE/source: %s", line)
 	}
-	// R: AUTO -> manual 720 (same size, no restart).
+	if !a.heavyLocked() {
+		t.Fatal("native 864p must count as heavy for degrade")
+	}
+	// Decoders running at native 864p; source mode change to
+	// 1080p restarts once at the new native size.
+	a.decoding = true
+	a.sessionW, a.sessionH = 1536, 864
+	a.onSourceSize(1920, 1080)
+	if w, h := a.resolution(); w != 1920 || h != 1080 {
+		t.Fatalf("NATIVE 1080p = %dx%d", w, h)
+	}
+	select {
+	case <-a.restart:
+	default:
+		t.Fatal("no restart on native source change while decoding")
+	}
+	a.sessionW, a.sessionH = 1920, 1080
+	// R: NATIVE -> manual 720 (size changes, decoding: restart).
+	a.overlay = []sparsePixel{{idx: 0, a: 255}}
 	a.cycleResolution()
 	if a.resMode != res720 {
 		t.Fatalf("after R mode=%v want 720", a.resMode)
 	}
-	select {
-	case <-a.restart:
-		t.Fatal("restart on same-size mode change")
-	default:
-	}
-	// R: 720 -> manual 1080 (size flips: overlay cleared,
-	// restart signalled, intended flag set).
-	a.overlay = []sparsePixel{{idx: 0, a: 255}}
-	a.cycleResolution()
-	if w, h := a.resolution(); w != 1920 || h != 1080 {
-		t.Fatalf("manual 1080 = %dx%d", w, h)
+	if w, h := a.resolution(); w != 1280 || h != 720 {
+		t.Fatalf("manual 720 = %dx%d", w, h)
 	}
 	if a.overlay != nil {
 		t.Fatal("overlay not cleared on resolution change")
@@ -279,37 +274,43 @@ func TestResolutionAutoAndCycle(t *testing.T) {
 	if !a.intended.Load() {
 		t.Fatal("intended-restart flag not set")
 	}
-	// R: 1080 -> AUTO (back to 720 on this screen).
-	a.intended.Store(false)
+	// Manual mode: source change never restarts (ffmpeg scales).
+	a.sessionW, a.sessionH = 1280, 720
+	a.onSourceSize(1536, 864)
+	select {
+	case <-a.restart:
+		t.Fatal("restart on source change in manual mode")
+	default:
+	}
+	// R: 720 -> manual 1080; R: 1080 -> NATIVE (864p source).
 	a.cycleResolution()
-	if a.resMode != resAuto {
-		t.Fatalf("after RRR mode=%v want AUTO", a.resMode)
+	if w, h := a.resolution(); w != 1920 || h != 1080 {
+		t.Fatalf("manual 1080 = %dx%d", w, h)
 	}
-	if w, h := a.resolution(); w != 1280 || h != 720 {
-		t.Fatalf("AUTO again = %dx%d, want 1280x720", w, h)
+	<-a.restart
+	a.sessionW, a.sessionH = 1920, 1080
+	a.cycleResolution()
+	if a.resMode != resNative {
+		t.Fatalf("after RRR mode=%v want NATIVE", a.resMode)
 	}
-	// Source flip in AUTO restarts once: 1080p monitor,
-	// source 720p (720) -> 1080p (1080).
-	b := &app{resMode: resAuto, screenW: 1920, screenH: 1080,
-		alarms: newHudAlarms(), restart: make(chan struct{}, 1),
-		freeCh: make(chan []byte, 4)}
-	b.onSourceSize(1280, 720)
-	if w, _ := b.resolution(); w != 1280 {
-		t.Fatalf("AUTO 720p source on 1080 screen = %d, want 1280", w)
+	if w, h := a.resolution(); w != 1536 || h != 864 {
+		t.Fatalf("NATIVE again = %dx%d, want 1536x864", w, h)
 	}
-	b.onSourceSize(1920, 1080)
-	if w, _ := b.resolution(); w != 1920 {
-		t.Fatalf("AUTO 1080p source = %d, want 1920", w)
-	}
+	<-a.restart
+	// R before decoders start: mode flips, no restart signal.
+	b := &app{resMode: resNative, alarms: newHudAlarms(),
+		restart: make(chan struct{}, 1), freeCh: make(chan []byte, 4)}
+	b.onSourceSize(1536, 864)
+	b.cycleResolution() // -> manual 720, not decoding
 	select {
 	case <-b.restart:
+		t.Fatal("restart on R before decoders started")
 	default:
-		t.Fatal("no restart on AUTO source flip")
 	}
 	// Buffer recycling reuses an exact-size buffer only.
-	buf := make([]byte, 1920*1080*4)
+	buf := make([]byte, 1536*864*4)
 	a.recycle(buf)
-	if got := a.frameBuffer(1920 * 1080 * 4); &got[0] != &buf[0] {
+	if got := a.frameBuffer(1536 * 864 * 4); &got[0] != &buf[0] {
 		t.Fatal("frame buffer not recycled")
 	}
 	a.recycle(buf)
@@ -381,20 +382,20 @@ func TestWatchdogReason(t *testing.T) {
 
 func TestEscalate(t *testing.T) {
 	// No bytes / clean end: decoder change cannot help.
-	if hw, mode, fps, act := escalate(true, resAuto, true, "nodata", 0, false, true); !hw || mode != resAuto || !fps || act != "" {
+	if hw, mode, fps, act := escalate(true, resNative, true, "nodata", 0, false, true); !hw || mode != resNative || !fps || act != "" {
 		t.Fatalf("nodata escalated: %v %v %v %q", hw, mode, fps, act)
 	}
 	if _, _, _, act := escalate(true, res1080, true, "", 1<<20, true, true); act != "" {
 		t.Fatalf("clean end escalated: %q", act)
 	}
 	// Bytes, no frames: HW -> SW -> manual 720 -> 30 fps -> stop.
-	hw, mode, fps, act := escalate(true, resAuto, true, "noframe", 1<<20, false, true)
-	if hw || mode != resAuto || !fps || act == "" {
+	hw, mode, fps, act := escalate(true, resNative, true, "noframe", 1<<20, false, true)
+	if hw || mode != resNative || !fps || act == "" {
 		t.Fatalf("hw->sw: %v %v %v %q", hw, mode, fps, act)
 	}
 	hw, mode, fps, act = escalate(hw, mode, fps, "noframe", 1<<20, false, true)
 	if hw || mode != res720 || !fps || act == "" {
-		t.Fatalf("AUTO1080->manual720: %v %v %v %q", hw, mode, fps, act)
+		t.Fatalf("NATIVE-heavy->manual720: %v %v %v %q", hw, mode, fps, act)
 	}
 	hw, mode, fps, act = escalate(hw, mode, fps, "noframe", 1<<20, false, false)
 	if hw || mode != res720 || fps || act == "" {
@@ -404,10 +405,11 @@ func TestEscalate(t *testing.T) {
 		t.Fatalf("escalated past 720/30/SW: %q", act)
 	}
 	// Stall: shed load manual-720 -> 30 fps -> SW; degrade
-	// must override AUTO, never let AUTO pick 1080 again.
-	hw, mode, fps, act = escalate(true, resAuto, true, "decoder-stalled", 1<<20, true, true)
+	// must override NATIVE, never let it pick the heavy
+	// native size again and loop.
+	hw, mode, fps, act = escalate(true, resNative, true, "decoder-stalled", 1<<20, true, true)
 	if !hw || mode != res720 || !fps || act == "" {
-		t.Fatalf("stall AUTO1080->manual720: %v %v %v %q", hw, mode, fps, act)
+		t.Fatalf("stall NATIVE-heavy->manual720: %v %v %v %q", hw, mode, fps, act)
 	}
 	hw, mode, fps, act = escalate(hw, mode, fps, "stalled", 1<<20, true, false)
 	if !hw || mode != res720 || fps || act == "" {
@@ -513,8 +515,9 @@ func TestSessionWatchdog(t *testing.T) {
 // do not catch it, so pin the args here.
 func TestFFmpegArgsNoNobuffer(t *testing.T) {
 	for _, args := range [][]string{
-		videoFFmpegArgs(1920, 1080, 60, true),
-		videoFFmpegArgs(1280, 720, 30, false),
+		videoFFmpegArgs(1536, 864, 30, true, true),
+		videoFFmpegArgs(1920, 1080, 60, true, false),
+		videoFFmpegArgs(1280, 720, 30, false, false),
 		audioFFmpegArgs(),
 	} {
 		joined := strings.Join(args, " ")
@@ -526,10 +529,15 @@ func TestFFmpegArgsNoNobuffer(t *testing.T) {
 			t.Fatalf("probe bound / pipe input missing: %s", joined)
 		}
 	}
-	if got := strings.Join(videoFFmpegArgs(1920, 1080, 60, false), " "); !strings.Contains(got, "fps=60,scale=1920:1080") {
+	// Native decode: no scale filter at all (v9).
+	if got := strings.Join(videoFFmpegArgs(1536, 864, 30, true, true), " "); strings.Contains(got, "scale=") ||
+		!strings.Contains(got, "fps=30,format=bgra") {
+		t.Fatalf("native args must not scale: %s", got)
+	}
+	if got := strings.Join(videoFFmpegArgs(1920, 1080, 60, false, false), " "); !strings.Contains(got, "fps=60,scale=1920:1080") {
 		t.Fatalf("1080 fps/scale missing: %s", got)
 	}
-	if got := strings.Join(videoFFmpegArgs(1280, 720, 30, true), " "); !strings.Contains(got, "-hwaccel auto") ||
+	if got := strings.Join(videoFFmpegArgs(1280, 720, 30, true, false), " "); !strings.Contains(got, "-hwaccel auto") ||
 		!strings.Contains(got, "fps=30,scale=1280:720:flags=fast_bilinear") {
 		t.Fatalf("720p30 hwaccel/fast_bilinear missing: %s", got)
 	}
@@ -549,5 +557,75 @@ func TestLetterboxRect(t *testing.T) {
 	}
 	if _, _, dw, dh := letterboxRect(0, 700, 1920, 1080); dw != 0 || dh != 0 {
 		t.Fatalf("letterbox zero client = %dx%d", dw, dh)
+	}
+}
+
+// Native decode integration: serve a synthetic HEVC TS at a
+// non-720/1080 size (640x360) and check the first decoded
+// frame is exactly that size -- i.e. the pre-roll found the
+// SPS and ffmpeg ran without a scale filter. Skipped when
+// the host ffmpeg lacks libx265.
+func TestSessionNativeDecode(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("no host ffmpeg")
+	}
+	dir := t.TempDir()
+	tsPath := dir + "/native.ts"
+	gen := exec.Command("ffmpeg", "-v", "error",
+		"-f", "lavfi", "-i", "testsrc=size=640x360:rate=30:duration=2",
+		"-c:v", "libx265", "-x265-params", "log-level=none",
+		"-g", "30", "-f", "mpegts", tsPath)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Skipf("cannot generate HEVC TS: %v %s", err, out)
+	}
+	data, err := os.ReadFile(tsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+			for i := 0; i < len(data); i += 188 * 64 {
+				e := i + 188*64
+				if e > len(data) {
+					e = len(data)
+				}
+				if _, err := w.Write(data[i:e]); err != nil {
+					return
+				}
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		}))
+	defer srv.Close()
+	old := *flagURL
+	*flagURL = srv.URL + "/stream.ts"
+	defer func() { *flagURL = old }()
+	a := &app{
+		hudOn:   true,
+		resMode: resNative,
+		frameCh: make(chan *videoFrame, 2),
+		freeCh:  make(chan []byte, 4),
+		restart: make(chan struct{}, 1),
+		quit:    make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() { done <- a.session("ffmpeg", false) }()
+	select {
+	case f := <-a.frameCh:
+		if f.w != 640 || f.h != 360 {
+			t.Fatalf("native frame = %dx%d, want 640x360", f.w, f.h)
+		}
+	case err := <-done:
+		t.Fatalf("session ended before first frame: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("no native frame within 15 s")
+	}
+	a.restartSession()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session did not end after cancel")
 	}
 }

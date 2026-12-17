@@ -60,7 +60,7 @@ func makeSPS(width, height, chroma, maxSubLayers, cropRight, cropBottom int) []b
 		b.u(0, 1)
 		b.u(0, 1)
 	}
-	if maxSubLayers < 8 {
+	if maxSubLayers > 0 && maxSubLayers < 8 {
 		b.u(0, 2*(8-maxSubLayers))
 	}
 	b.ue(0) // sps id
@@ -156,5 +156,29 @@ func TestScannerSourceSize(t *testing.T) {
 	s.feed(mkPacket(0x100, true, append(append([]byte{}, pesHdr...), sps2...)))
 	if len(got) != 2 || got[1] != [2]int{1920, 1080} {
 		t.Fatalf("changed SPS: got %v", got)
+	}
+}
+
+// 3-byte start codes must be found too, and the steady-state
+// scanner buffer must stay tiny (Dot v8: no 4 KiB tail rescan
+// on every packet).
+func TestScannerThreeByteAndBufferBound(t *testing.T) {
+	var got [][2]int
+	s := newTSScanner(nil, func(w, h int) { got = append(got, [2]int{w, h}) })
+	sps := makeSPS(1536, 864, 1, 0, 0, 0) // single-layer
+	s.scanSPS(sps[1:])                    // strip one zero: 00 00 01
+	if len(got) != 1 || got[0] != [2]int{1536, 864} {
+		t.Fatalf("3-byte start code SPS: got %v", got)
+	}
+	// Slice-like filler with no start codes: buffer stays <=3.
+	filler := make([]byte, 184)
+	for i := range filler {
+		filler[i] = 0x55
+	}
+	for i := 0; i < 200; i++ {
+		s.scanSPS(filler)
+	}
+	if len(s.vidBuf) > 3 {
+		t.Fatalf("scanner buffer grew to %d bytes in steady state", len(s.vidBuf))
 	}
 }

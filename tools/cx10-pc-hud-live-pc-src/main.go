@@ -6,7 +6,8 @@ package main
 // PCM), parses the HUD private PID 0x102, and draws the HUD with PC
 // resources over the video -- the PC equivalent of Android v13.
 // Keys: H HUD on/off, B Betaflight OSD follow/off/on, M mute,
-// R resolution 1920x1080 <-> 1280x720, F fullscreen, Q/Esc quit.
+// R resolution NATIVE/720/1080, T fps, A alarms, F fullscreen,
+// Q/Esc quit.
 // v2 defaults to 1080p60; R drops back to 720p60 for weak PCs
 // (the N3450 laptop panel is 1366x768, where a 1080 frame is only
 // downscaled by GDI and buys no picture quality).
@@ -75,6 +76,29 @@ package main
 // (manual override still available); -res 0|720|1080 picks
 // the start mode. Auto-degrade on stall sets a manual 720
 // override instead of fighting AUTO back to 1080.
+// v9 decodes at the native source size by default (user:
+// "PC native decode", right after Android v19 native-size
+// recording): 864p decodes 1536x864, 1080p 1920x1080, 720p
+// 1280x720, with NO scale filter in ffmpeg -- the window
+// letterboxes/downscales for display only, and the HUD is
+// drawn at the native size. Raw BGRA frames have no header,
+// so Go must know the size before ffmpeg starts: the session
+// pre-rolls (buffers TS while the scanner looks for the SPS,
+// up to 2 s / 4 MiB) and only then starts the decoders at
+// the native size, flushing the buffered TS into them, so
+// there is no reconnect and no lost keyframe. No SPS within
+// the pre-roll (air unit not linked) falls back to 1280x720
+// scaled, and a later SPS restarts the session once at the
+// native size. R cycles NATIVE -> 720 -> 1080 -> NATIVE
+// (manual scale overrides); -res 0|720|1080 (0=NATIVE).
+// Native 864p30 BGRA is ~159 MB/s (720p30 ~110, 1080p30
+// ~249): heavier than v8's 720p on the N3450, so the stall
+// auto-degrade still drops to manual 720 (R back to NATIVE)
+// instead of looping reconnects. Also fixes the two Dot v8
+// findings native decode depends on: the SPS parser skipped
+// reserved_zero_2bits even for single-layer streams, and
+// the scanner rescanned a 4 KiB tail on every TS packet
+// (now incremental, 3-byte start codes supported).
 
 import (
 	"archive/zip"
@@ -117,7 +141,7 @@ var embeddedFFmpegZip []byte
 var (
 	flagURL = flag.String("url", "http://192.168.3.1:8080/stream.ts", "live stream URL")
 	flagHud = flag.Bool("hud", true, "draw HUD overlay")
-	flagRes = flag.Int("res", 0, "start resolution: 0=auto (screen+source), 720 or 1080 (R cycles)")
+	flagRes = flag.Int("res", 0, "start resolution: 0=native source size, 720 or 1080 manual scale (R cycles)")
 	flagFps = flag.Int("fps", 30, "start frame rate cap: 30 or 60 (T toggles)")
 )
 
@@ -133,11 +157,14 @@ type app struct {
 	// one; three slots keep reuse from tearing the HUD.
 	sparseBufs [3][]sparsePixel
 	sparseIdx  int
-	resMode    resMode // AUTO / manual 720 / manual 1080
-	screenW    int     // primary screen, 0 = unknown
+	resMode    resMode // NATIVE / manual 720 / manual 1080
+	screenW    int     // primary screen, 0 = unknown (log only in v9)
 	screenH    int
 	srcW       int // source size from HEVC SPS, 0 = not seen yet
 	srcH       int
+	sessionW   int // decode size of the running session
+	sessionH   int
+	decoding   bool               // decoders started (past the native pre-roll)
 	fps60      bool               // true: 60 fps cap, false: 30 fps cap
 	cancel     context.CancelFunc // cancels current session (R key / quit)
 	status     string
@@ -171,13 +198,13 @@ type app struct {
 
 func (a *app) close() { a.once.Do(func() { close(a.quit) }) }
 
-// resMode selects how the display size is chosen.
+// resMode selects how the decode size is chosen.
 type resMode int
 
 const (
-	resAuto resMode = iota // detect screen + source (v8 default)
-	res720                 // manual 1280x720
-	res1080                // manual 1920x1080
+	resNative resMode = iota // decode at the source size (v9 default)
+	res720                   // manual scale to 1280x720
+	res1080                  // manual scale to 1920x1080
 )
 
 func (m resMode) String() string {
@@ -187,97 +214,96 @@ func (m resMode) String() string {
 	case res1080:
 		return "1080"
 	}
-	return "AUTO"
+	return "NATIVE"
 }
 
-// auto1080 is the AUTO decision, pure for tests: 1080p only
-// when the screen can actually show it and the source carries
-// more than 720p of picture. Unknown screen (0) stays 720p --
-// the safe size for weak PCs; unknown source (0, SPS not seen
-// yet) trusts the screen so a 1080p monitor starts at 1080p
-// and only drops if the source turns out to be 720p.
-func auto1080(screenW, screenH, srcW, srcH int) bool {
-	if screenW < frameW || screenH < frameH {
-		return false
-	}
-	if srcH > 0 && srcH <= frameH2 {
-		return false
-	}
-	return true
-}
-
-// res1080Locked reports the effective size choice.
-func (a *app) res1080Locked() bool {
+// decodeSizeLocked is the effective decode size. NATIVE uses
+// the SPS source size; before any SPS is seen it reports the
+// 1280x720 fallback with known=false (the session pre-roll
+// waits for the SPS instead of starting scaled).
+func (a *app) decodeSizeLocked() (w, h int, known bool) {
 	switch a.resMode {
-	case res1080:
-		return true
 	case res720:
-		return false
+		return frameW2, frameH2, true
+	case res1080:
+		return frameW, frameH, true
 	}
-	return auto1080(a.screenW, a.screenH, a.srcW, a.srcH)
+	if a.srcW > 0 && a.srcH > 0 {
+		return a.srcW, a.srcH, true
+	}
+	return frameW2, frameH2, false
 }
 
-// resolution returns the current display size.
+// heavyLocked reports whether the effective decode size is
+// above 720p (the stall-degrade ladder sheds it first).
+func (a *app) heavyLocked() bool {
+	w, h, _ := a.decodeSizeLocked()
+	return w*h > frameW2*frameH2
+}
+
+// resolution returns the current decode size.
 func (a *app) resolution() (int, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.res1080Locked() {
-		return frameW, frameH
-	}
-	return frameW2, frameH2
+	w, h, _ := a.decodeSizeLocked()
+	return w, h
 }
 
-// cycleResolution steps AUTO -> 720 -> 1080 -> AUTO and
-// restarts the session only when the effective size changes
-// (ffmpeg must rescale; the overlay is dropped until
-// re-rendered at the new size, sparse indices are
-// size-specific). Switching AUTO<->manual at the same size
-// just updates the mode, no reconnect flicker.
+// cycleResolution steps NATIVE -> 720 -> 1080 -> NATIVE and
+// restarts the session only when the effective decode size
+// changes while decoders are running (ffmpeg must rescale;
+// the overlay is dropped until re-rendered at the new size,
+// sparse indices are size-specific). Before decoders start
+// (native pre-roll / between sessions) the next decoder
+// start simply picks the new mode, no reconnect flicker.
 func (a *app) cycleResolution() {
 	a.mu.Lock()
-	before := a.res1080Locked()
+	bw, bh, _ := a.decodeSizeLocked()
 	a.resMode = (a.resMode + 1) % 3
-	after := a.res1080Locked()
+	aw, ah, _ := a.decodeSizeLocked()
 	mode := a.resMode
-	if before != after {
+	changed := bw != aw || bh != ah
+	restart := changed && a.decoding
+	if changed {
 		a.overlay = nil
 		a.pkt = nil
 		a.pending = nil
 	}
 	a.dirty = true
 	a.mu.Unlock()
-	logf("resolution mode -> %s (effective %s)", mode,
-		map[bool]string{true: "1920x1080", false: "1280x720"}[after])
-	if before != after {
+	logf("resolution mode -> %s (decode %dx%d)", mode, aw, ah)
+	if restart {
 		a.restartSession()
 	}
 }
 
 // onSourceSize records the HEVC SPS source size from the TS
-// scanner. In AUTO, a source change that flips the choice
-// (e.g. air unit 720p -> 1080p on a 1080p monitor) restarts
-// the session once so ffmpeg rescales; same-size repeats and
-// manual modes never restart.
+// scanner. In NATIVE mode with decoders already running at a
+// different size (air-unit mode change, or the pre-roll fell
+// back to 720p before any SPS arrived), the session restarts
+// once so ffmpeg decodes at the new native size. During the
+// pre-roll nothing restarts: the buffered TS is flushed into
+// decoders started at this size. Manual modes never restart
+// (ffmpeg scales); the size is still shown in the status.
 func (a *app) onSourceSize(w, h int) {
 	a.mu.Lock()
 	if a.srcW == w && a.srcH == h {
 		a.mu.Unlock()
 		return
 	}
-	before := a.res1080Locked()
 	a.srcW, a.srcH = w, h
-	after := a.res1080Locked()
 	a.dirty = true
-	if before != after {
+	restart := a.resMode == resNative && a.decoding &&
+		(a.sessionW != w || a.sessionH != h)
+	if restart {
 		a.overlay = nil
 		a.pkt = nil
 		a.pending = nil
 	}
 	a.mu.Unlock()
 	logf("source resolution detected: %dx%d", w, h)
-	if before != after {
-		logf("AUTO resolution -> %s, restarting session",
-			map[bool]string{true: "1920x1080", false: "1280x720"}[after])
+	if restart {
+		logf("NATIVE decode -> %dx%d, restarting session", w, h)
 		a.restartSession()
 	}
 }
@@ -454,12 +480,10 @@ func (a *app) statusLine() string {
 	if a.muted {
 		mute = " " + msgMuted
 	}
-	res := "1280x720"
-	if a.res1080Locked() {
-		res = "1920x1080"
-	}
-	if a.resMode == resAuto {
-		res = "AUTO " + res
+	dw, dh, _ := a.decodeSizeLocked()
+	res := fmt.Sprintf("%dx%d", dw, dh)
+	if a.resMode == resNative {
+		res = "NATIVE " + res
 	}
 	res += fmt.Sprintf("@%d", a.fpsCapLocked())
 	if a.srcW > 0 {
@@ -515,7 +539,7 @@ func main() {
 		logf("ffmpeg -version failed: %v (stale/corrupt ffmpeg?)", err)
 	}
 	if *flagRes != 0 && *flagRes != 1080 && *flagRes != 720 {
-		logf("-res must be 0 (auto), 720 or 1080, got %d", *flagRes)
+		logf("-res must be 0 (native), 720 or 1080, got %d", *flagRes)
 		os.Exit(2)
 	}
 	if *flagFps != 30 && *flagFps != 60 {
@@ -525,13 +549,13 @@ func main() {
 	alarms := newHudAlarms()
 	alarms.load()
 	screenW, screenH := screenSize()
-	logf("primary screen detected: %dx%d (0 = unknown, AUTO stays 720p)",
+	logf("primary screen detected: %dx%d (display only; decode is native)",
 		screenW, screenH)
 	a := &app{
 		renderer: r,
 		alarms:   alarms,
 		hudOn:    *flagHud,
-		resMode:  map[int]resMode{0: resAuto, 720: res720, 1080: res1080}[*flagRes],
+		resMode:  map[int]resMode{0: resNative, 720: res720, 1080: res1080}[*flagRes],
 		fps60:    *flagFps == 60,
 		screenW:  screenW,
 		screenH:  screenH,
@@ -617,7 +641,7 @@ func (a *app) sessionLoop(ffmpeg string) {
 			a.mu.Lock()
 			hwaccel, a.resMode, a.fps60, action = escalate(
 				hwaccel, a.resMode, a.fps60, reason,
-				a.rxBytes.Load(), gotFrames, a.res1080Locked())
+				a.rxBytes.Load(), gotFrames, a.heavyLocked())
 			if action != "" {
 				a.overlay = nil
 				a.dirty = true
@@ -677,12 +701,12 @@ func sessionReason(err error) string {
 // noframe (bytes, zero frames): the decoder chain itself is
 // stuck, so HW -> software first, then resolution, then fps.
 // stalled / decoder-stalled (frames arrived, then the pipeline
-// could not keep up -- the N3450 1080p60 case): shed load in
-// order 1080p -> 720p -> 30 fps -> software decode, so the
+// could not keep up -- the N3450 heavy-size case): shed load in
+// order above-720p -> 720p -> 30 fps -> software decode, so the
 // reconnect is always lighter than the session that failed.
 // nodata / clean ends never degrade: the goggles not sending
 // is not a PC load problem.
-func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, eff1080 bool) (bool, resMode, bool, string) {
+func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, effHeavy bool) (bool, resMode, bool, string) {
 	switch reason {
 	case "noframe":
 		if rxBytes < 256*1024 {
@@ -691,17 +715,17 @@ func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, g
 		if hw {
 			return false, mode, fps60, "retrying software decode"
 		}
-		if eff1080 {
-			// Manual override, not AUTO: AUTO would pick
-			// 1080 again on this screen/source and loop.
-			return hw, res720, fps60, "dropping to 1280x720 (manual override, R for AUTO)"
+		if effHeavy {
+			// Manual override, not NATIVE: NATIVE would
+			// pick the same heavy size again and loop.
+			return hw, res720, fps60, "dropping to 1280x720 (manual override, R for NATIVE)"
 		}
 		if fps60 {
 			return hw, mode, false, "dropping to 30 fps"
 		}
 	case "stalled", "decoder-stalled":
-		if eff1080 {
-			return hw, res720, fps60, "dropping to 1280x720 (PC could not keep up; manual override, R for AUTO)"
+		if effHeavy {
+			return hw, res720, fps60, "dropping to 1280x720 (PC could not keep up; manual override, R for NATIVE)"
 		}
 		if fps60 {
 			return hw, mode, false, "dropping to 30 fps (PC could not keep up)"
@@ -770,17 +794,24 @@ func ffmpegInputArgs() []string {
 		"-probesize", "1000000", "-analyzeduration", "1000000"}
 }
 
-func videoFFmpegArgs(w, h, fps int, hwaccel bool) []string {
+// videoFFmpegArgs: native=true decodes at the source size
+// with NO scale filter (v9); w/h then only tell Go the raw
+// BGRA frame size. Manual 720/1080 scale in ffmpeg
+// (fast_bilinear: bilinear quality is invisible on a
+// spectator view but costs real CPU on the N3450). fps
+// first so scale/format only run on kept frames.
+func videoFFmpegArgs(w, h, fps int, hwaccel, native bool) []string {
 	args := ffmpegInputArgs()
 	if hwaccel {
 		args = append(args, "-hwaccel", "auto")
 	}
-	// fps first so scale/format only run on kept frames;
-	// fast_bilinear: bilinear quality is invisible on a
-	// spectator view but costs real CPU on the N3450.
+	vf := fmt.Sprintf("fps=%d,format=bgra", fps)
+	if !native {
+		vf = fmt.Sprintf("fps=%d,scale=%d:%d:flags=fast_bilinear,format=bgra",
+			fps, w, h)
+	}
 	return append(args, "-i", "pipe:0",
-		"-map", "0:v:0",
-		"-vf", fmt.Sprintf("fps=%d,scale=%d:%d:flags=fast_bilinear,format=bgra", fps, w, h),
+		"-map", "0:v:0", "-vf", vf,
 		"-f", "rawvideo", "pipe:1")
 }
 
@@ -791,6 +822,131 @@ func audioFFmpegArgs() []string {
 		"-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1")
 }
 
+// decoderSet is the pair of ffmpeg decoders (video BGRA +
+// audio PCM) plus their tee queues for one session. It is
+// started lazily: in NATIVE mode the session pre-rolls until
+// the SPS source size is known, because raw BGRA frames have
+// no header and Go must know the frame size up front.
+type decoderSet struct {
+	vcmd, acmd *exec.Cmd
+	done       chan struct{}
+	sink       audioSink
+	vq, aq     chan []byte
+	vQueued    atomic.Int64
+	vPeak      atomic.Int64
+}
+
+func (a *app) startDecoders(ffmpeg string, hwaccel bool, w, h int, native bool) (*decoderSet, error) {
+	d := &decoderSet{done: make(chan struct{})}
+	vcmd := exec.Command(ffmpeg, videoFFmpegArgs(w, h, a.fpsCap(), hwaccel, native)...)
+	acmd := exec.Command(ffmpeg, audioFFmpegArgs()...)
+	hideConsole(vcmd)
+	hideConsole(acmd)
+	vin, err := vcmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	vout, err := vcmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	ain, err := acmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	aout, err := acmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	// ffmpeg stderr was discarded before v3, so a decoder that
+	// failed at startup left no trace. Log it (capped per session).
+	if verr, err := vcmd.StderrPipe(); err == nil {
+		go logFFmpegStderr("ffmpeg-video", verr)
+	}
+	if aerr, err := acmd.StderrPipe(); err == nil {
+		go logFFmpegStderr("ffmpeg-audio", aerr)
+	}
+	if err := vcmd.Start(); err != nil {
+		return nil, err
+	}
+	d.vcmd = vcmd
+	if err := acmd.Start(); err != nil {
+		_ = vcmd.Process.Kill()
+		_ = vcmd.Wait()
+		return nil, err
+	}
+	d.acmd = acmd
+	go a.videoReader(vout, d.done, w, h)
+	d.sink = startAudio(a)
+	go audioReader(aout, d.sink, d.done)
+	// Tee queues: bounded by bytes (teeQueueLimit), not chunk
+	// count, so bursts are absorbed instead of reconnecting;
+	// sustained overload trips the bound and the session loop
+	// auto-degrades instead of buffering unbounded latency.
+	d.vq = make(chan []byte, 1024)
+	d.aq = make(chan []byte, 128)
+	go pipeWriter(vin, d.vq, d.done, func(n int) { d.vQueued.Add(-int64(n)) })
+	go pipeWriter(ain, d.aq, d.done, nil)
+	a.mu.Lock()
+	a.sessionW, a.sessionH = w, h
+	a.decoding = true
+	a.mu.Unlock()
+	logf("decoders started: decode %dx%d native=%v", w, h, native)
+	return d, nil
+}
+
+func (d *decoderSet) stop() {
+	logf("video tee queue peak %.1f MiB (limit %d MiB)",
+		float64(d.vPeak.Load())/1048576, teeQueueLimit>>20)
+	close(d.done)
+	if d.sink != nil {
+		d.sink.Close()
+	}
+	for _, cmd := range []*exec.Cmd{d.vcmd, d.acmd} {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}
+}
+
+// enqueue tees one TS chunk to both decoders. It returns
+// false when the video queue is over its byte bound (the
+// decoder cannot keep up; the session ends and degrades).
+func (d *decoderSet) enqueue(chunk []byte) bool {
+	if teeStalled(d.vQueued.Load(), len(chunk)) {
+		return false
+	}
+	q := d.vQueued.Add(int64(len(chunk)))
+	for {
+		p := d.vPeak.Load()
+		if q <= p || d.vPeak.CompareAndSwap(p, q) {
+			break
+		}
+	}
+	select {
+	case d.vq <- chunk:
+	default:
+		return false
+	}
+	select {
+	case d.aq <- chunk:
+	default:
+		// Audio decoder lagging: drop for audio only,
+		// it resyncs on the next PES.
+	}
+	return true
+}
+
+// Native pre-roll bounds: wait for the SPS before starting
+// the decoders, but never hold the stream hostage -- no SPS
+// in 2 s / 2 MiB (air unit not linked yet) starts scaled
+// 720p, and a later SPS restarts once at the native size.
+const (
+	preRollTimeout = 2 * time.Second
+	preRollLimit   = 2 << 20
+)
+
 // session runs one connection: HTTP TS in, ffmpeg video+audio out.
 func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.setStatus(msgConnecting)
@@ -799,6 +955,14 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.lastRx.Store(0)
 	a.lastFrm.Store(0)
 	framesBefore := a.frames.Load()
+	a.mu.Lock()
+	a.decoding = false
+	a.sessionW, a.sessionH = 0, 0
+	// Source size is per-session truth: a stale size from a
+	// previous connection (mode changed while disconnected)
+	// must not size this session's native decode.
+	a.srcW, a.srcH = 0, 0
+	a.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
 	a.cancel = cancel
@@ -807,6 +971,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 		cancel()
 		a.mu.Lock()
 		a.cancel = nil
+		a.decoding = false
 		a.mu.Unlock()
 	}()
 	// Watchdog: a session that yields no bytes / no frames must
@@ -871,70 +1036,47 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.dirty = true
 	a.mu.Unlock()
 	a.setStatus(msgLive)
-	w, h := a.resolution()
-
-	videoArgs := videoFFmpegArgs(w, h, a.fpsCap(), hwaccel)
-	audioArgs := audioFFmpegArgs()
-
-	vcmd := exec.Command(ffmpeg, videoArgs...)
-	acmd := exec.Command(ffmpeg, audioArgs...)
-	hideConsole(vcmd)
-	hideConsole(acmd)
-	vin, err := vcmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	vout, err := vcmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	ain, err := acmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	aout, err := acmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	// ffmpeg stderr was discarded before v3, so a decoder that
-	// failed at startup left no trace. Log it (capped per session).
-	if verr, err := vcmd.StderrPipe(); err == nil {
-		go logFFmpegStderr("ffmpeg-video", verr)
-	}
-	if aerr, err := acmd.StderrPipe(); err == nil {
-		go logFFmpegStderr("ffmpeg-audio", aerr)
-	}
-	if err := vcmd.Start(); err != nil {
-		return err
-	}
-	defer func() { _ = vcmd.Process.Kill(); _ = vcmd.Wait() }()
-	if err := acmd.Start(); err != nil {
-		return err
-	}
-	defer func() { _ = acmd.Process.Kill(); _ = acmd.Wait() }()
-
-	done := make(chan struct{})
-	defer close(done)
-	go a.videoReader(vout, done, w, h)
-	sink := startAudio(a)
-	go audioReader(aout, sink, done)
-	defer sink.Close()
-
-	// Tee queues: bounded by bytes (teeQueueLimit), not chunk
-	// count, so bursts are absorbed instead of reconnecting;
-	// sustained overload trips the bound and the session loop
-	// auto-degrades instead of buffering unbounded latency.
-	vq := make(chan []byte, 1024)
-	aq := make(chan []byte, 128)
-	var vQueued, vPeak atomic.Int64
-	go pipeWriter(vin, vq, done, func(n int) { vQueued.Add(-int64(n)) })
-	go pipeWriter(ain, aq, done, nil)
-	defer func() {
-		logf("video tee queue peak %.1f MiB (limit %d MiB)",
-			float64(vPeak.Load())/1048576, teeQueueLimit>>20)
-	}()
 
 	scanner := newTSScanner(a.onHudPayload, a.onSourceSize)
+	var dec *decoderSet
+	defer func() {
+		if dec != nil {
+			dec.stop()
+		}
+	}()
+	// startNow starts the decoders at the current mode's size
+	// and flushes the pre-roll buffer into them as one chunk
+	// (no keyframe is lost to the SPS wait).
+	var preRoll []byte
+	startNow := func() error {
+		a.mu.Lock()
+		w, h, known := a.decodeSizeLocked()
+		native := a.resMode == resNative && known
+		a.mu.Unlock()
+		d, err := a.startDecoders(ffmpeg, hwaccel, w, h, native)
+		if err != nil {
+			return err
+		}
+		dec = d
+		if len(preRoll) > 0 {
+			chunk := preRoll
+			preRoll = nil
+			if !dec.enqueue(chunk) {
+				return &sessionError{reason: "decoder-stalled", msg: msgStalled}
+			}
+		}
+		return nil
+	}
+	// Manual modes know their size up front: no pre-roll.
+	a.mu.Lock()
+	manual := a.resMode != resNative
+	a.mu.Unlock()
+	if manual {
+		if err := startNow(); err != nil {
+			return err
+		}
+	}
+	preRollDeadline := time.Now().Add(preRollTimeout)
 	buf := make([]byte, 0, 188*512)
 	tmp := make([]byte, 65536)
 	for {
@@ -963,38 +1105,42 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 					}
 				}
 				scanner.feed(chunk)
-				if teeStalled(vQueued.Load(), len(chunk)) {
+				if dec == nil {
+					preRoll = append(preRoll, chunk...)
+					// Start as soon as THIS session's SPS is
+					// known (not a stale size from before),
+					// or when the pre-roll bounds hit.
+					if scanner.srcW > 0 || len(preRoll) >= preRollLimit ||
+						time.Now().After(preRollDeadline) {
+						if scanner.srcW == 0 {
+							logf("native pre-roll: no SPS in %d bytes, starting scaled 720p fallback",
+								len(preRoll))
+						}
+						if err := startNow(); err != nil {
+							return err
+						}
+					}
+				} else if !dec.enqueue(chunk) {
 					return &sessionError{
 						reason: "decoder-stalled",
 						msg:    msgStalled,
 					}
-				}
-				q := vQueued.Add(int64(len(chunk)))
-				for {
-					p := vPeak.Load()
-					if q <= p || vPeak.CompareAndSwap(p, q) {
-						break
-					}
-				}
-				select {
-				case vq <- chunk:
-				default:
-					return &sessionError{
-						reason: "decoder-stalled",
-						msg:    msgStalled,
-					}
-				}
-				select {
-				case aq <- chunk:
-				default:
-					// Audio decoder lagging: drop for audio only,
-					// it resyncs on the next PES.
 				}
 			}
 		}
 		if rerr != nil {
 			scanner.flush()
 			return fail(rerr)
+		}
+		// A silent stream (bytes stopped during pre-roll)
+		// still starts the fallback decoders at the deadline
+		// if reads keep returning; a fully silent stream is
+		// ended by the nodata watchdog instead.
+		if dec == nil && time.Now().After(preRollDeadline) && a.rxBytes.Load() > 0 {
+			logf("native pre-roll: deadline, starting scaled 720p fallback")
+			if err := startNow(); err != nil {
+				return err
+			}
 		}
 	}
 }

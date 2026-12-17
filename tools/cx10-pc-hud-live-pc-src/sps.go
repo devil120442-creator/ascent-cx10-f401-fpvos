@@ -2,11 +2,12 @@ package main
 
 // Minimal HEVC SPS dimension parser, ported from the Android
 // app's HevcSps.java (same fields, same conformance-window
-// handling). v8 AUTO resolution needs the source size before
-// choosing the display size; the TS scanner finds the SPS in
+// handling). v9 native decode needs the source size before
+// starting ffmpeg (raw BGRA frames carry no header, so Go
+// must know the frame size); the TS scanner finds the SPS in
 // the video PID and this parses width/height out of it.
-// Anything malformed returns ok=false and AUTO falls back to
-// the screen size alone.
+// Anything malformed returns ok=false and native mode falls
+// back to 1280x720 after a short pre-roll wait.
 
 type spsBits struct {
 	data []byte
@@ -101,8 +102,13 @@ func spsDimensions(nal []byte) (int, int, bool) {
 		subProfile[i] = b.u(1) != 0
 		subLevel[i] = b.u(1) != 0
 	}
-	if maxSubLayers < 8 {
-		b.u(2 * (8 - maxSubLayers)) // reserved_zero_2bits
+	// reserved_zero_2bits[i] exists only when
+	// maxNumSubLayersMinus1 > 0 (Dot v8 review: skipping
+	// 16 bits for a single-layer SPS shifted every later
+	// field, and the synthetic test builder made the same
+	// mistake so the test false-passed).
+	if maxSubLayers > 0 && maxSubLayers < 8 {
+		b.u(2 * (8 - maxSubLayers))
 	}
 	for i := 0; i < maxSubLayers; i++ {
 		if subProfile[i] {
