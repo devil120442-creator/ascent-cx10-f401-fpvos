@@ -65,15 +65,22 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * CX10 USB live stream viewer for Android, v18 (composite
- * recording: the REC button records the picture the tablet
- * is showing with the drawn HUD on it, 1280x720@30 H.264
- * plus AAC microphone audio into Movies/CX10, starting on
- * the button press -- no waiting for the aircraft to arm,
- * no stream keyframe, no forced reconnect; disarmed or
- * no-signal time records the black picture with whatever
- * HUD is on screen, and recording continues across
- * reconnects/mode changes. v15-v17 muxed the raw received
+ * CX10 USB live stream viewer for Android, v19 (composite
+ * recording at native resolution: the REC button records
+ * the picture the tablet is showing with the drawn HUD on
+ * it at the received stream's native size -- 1536x864 in
+ * 864p mode, 1920x1080 in 1080p, 1280x720 in 720p, still
+ * 30 fps H.264 plus AAC microphone audio into Movies/CX10,
+ * starting on the button press -- no waiting for the
+ * aircraft to arm, no stream keyframe, no forced
+ * reconnect; disarmed or no-signal time records the black
+ * picture with whatever HUD is on screen, and recording
+ * continues across reconnects/mode changes (a mid-recording
+ * mode change is scaled into the file size, the next
+ * recording uses the new native size; REC before any link
+ * uses 1920x1080 because the size is not known yet and one
+ * MP4 cannot change dimensions mid-file). v18 was the same
+ * recording fixed at 1280x720. v15-v17 muxed the raw received
  * H.265 without HUD and needed a keyframe to start, which
  * the intra-refresh stream rarely provides mid-stream.
  * v14 (canopy-font
@@ -500,8 +507,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 });
             }
         }, new Mp4Recorder.FrameSource() {
-            @Override public boolean capture(Bitmap target) {
-                return captureRecordFrame(target);
+            @Override public Bitmap capture(int width, int height) {
+                return captureRecordFrame(width, height);
+            }
+            @Override public void release(Bitmap bitmap) {
+                releaseRecordBitmap(bitmap);
             }
         });
         recButton = pillButton(new View.OnClickListener() {
@@ -512,8 +522,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // Known microphone format (if audio already
                     // arrived) lets the MP4 carry sound from
                     // frame 0; unknown is fine too.
+                    // Native size snapshot: current stream
+                    // dimensions from SPS/decoder format
+                    // (0x0 before any link -> recorder uses
+                    // its 1920x1080 fallback).
                     recorder.start(audioSampleRate, audioChannels,
-                            audioCsd);
+                            audioCsd, videoWidth, videoHeight);
                 }
                 updateRecButton();
                 pokeControls();
@@ -589,7 +603,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         setStatus("等待畫面 Surface…\n眼鏡 r83+ 有聲音（Lite 無麥克風沒聲正常）、r113+ 平板繪製 HUD、天空端連線有畫面、SYSTEM > USB 直播 ON\n"
-                + "USB-C 資料線直連，USB 權限對話框請點允許；點膠囊開控制列，● 錄影直接錄畫面+HUD 存 Movies/CX10（不用等飛機解鎖）");
+                + "USB-C 資料線直連，USB 權限對話框請點允許；點膠囊開控制列，● 錄影以原生解析度直接錄畫面+HUD 存 Movies/CX10（不用等飛機解鎖）");
     }
 
     @Override
@@ -724,8 +738,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String text = null;
         if (recorder.isRecording()) {
             long sec = recorder.durationMs() / 1000;
-            text = String.format(Locale.US, "●REC %d:%02d  %.1fMB",
+            text = String.format(Locale.US,
+                    "●REC %d:%02d %dx%d %.1fMB",
                     sec / 60, sec % 60,
+                    recorder.recordWidth(),
+                    recorder.recordHeight(),
                     recorder.bytesWritten() / 1048576.0);
         } else if (recorder.isFinalizing()) {
             text = "●錄影存檔中…";
@@ -740,41 +757,114 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    // ---- Composite recording frame source (v18) --------------------------
+    // ---- Composite recording frame source (v18/v19) ----------------------
     //
     // The recorder asks for one composited bitmap per output
-    // frame: the SurfaceView picture scaled into the bitmap
-    // by PixelCopy, then the same HudOverlayView (and alarm
-    // banner) drawn over it. No arm state or keyframe is
-    // consulted: with no picture yet the frame is black plus
-    // whatever HUD is on screen, which is what the spectator
-    // sees. UI chrome (pill, control bar, REC banner) is not
-    // recorded.
+    // frame at the native stream size: the SurfaceView
+    // picture captured by PixelCopy, then the same
+    // HudOverlayView (and alarm banner) drawn over it. No
+    // arm state or keyframe is consulted: with no picture
+    // yet the frame is black plus whatever HUD is on screen,
+    // which is what the spectator sees. UI chrome (pill,
+    // control bar, REC banner) is not recorded.
+    //
+    // Bitmap ownership (Dot v18 review): every in-flight
+    // PixelCopy owns its own pooled bitmap. A capture that
+    // times out is marked abandoned; its late callback then
+    // returns that bitmap to the pool without touching any
+    // bitmap another frame is using, and nothing is recycled
+    // while a callback may still write into it. Outstanding
+    // bitmaps are capped so a stuck PixelCopy cannot leak
+    // unbounded native-size buffers.
 
     private final Object recordCaptureLock = new Object();
-    private boolean recordCaptureInFlight;
-    private long recordCaptureStartedMs;
-    private int recordCaptureGeneration;
+    private final ArrayDeque<Bitmap> recordBitmapPool =
+            new ArrayDeque<>();
+    private int recordBitmapOutstanding;
     private volatile long recordCaptureFailures;
 
-    /** Capture thread: fill target with picture + HUD. */
-    private boolean captureRecordFrame(final Bitmap target) {
-        final int gen;
-        synchronized (recordCaptureLock) {
-            long now = System.currentTimeMillis();
-            if (recordCaptureInFlight
-                    && now - recordCaptureStartedMs < 2000) {
-                // Previous PixelCopy still running: skip this
-                // output frame (timestamps preserve duration)
-                // rather than racing its write into a bitmap.
-                return false;
-            }
-            recordCaptureInFlight = true;
-            recordCaptureStartedMs = now;
-            gen = ++recordCaptureGeneration;
-        }
+    private static final class RecordCaptureRequest {
+        final Bitmap bitmap;
         final CountDownLatch done = new CountDownLatch(1);
-        final boolean[] ok = new boolean[1];
+        boolean finished;
+        boolean abandoned;
+        boolean ok;
+        RecordCaptureRequest(Bitmap bitmap) {
+            this.bitmap = bitmap;
+        }
+    }
+
+    /** Capture thread: acquire a pooled bitmap of this size. */
+    private Bitmap acquireRecordBitmap(int width, int height) {
+        synchronized (recordCaptureLock) {
+            while (!recordBitmapPool.isEmpty()) {
+                Bitmap pooled = recordBitmapPool.poll();
+                if (pooled.getWidth() == width
+                        && pooled.getHeight() == height
+                        && !pooled.isRecycled()) {
+                    recordBitmapOutstanding++;
+                    return pooled;
+                }
+                pooled.recycle(); // size changed between sessions
+            }
+            if (recordBitmapOutstanding >= 4) return null;
+            recordBitmapOutstanding++;
+        }
+        try {
+            return Bitmap.createBitmap(width, height,
+                    Bitmap.Config.ARGB_8888);
+        } catch (OutOfMemoryError e) {
+            synchronized (recordCaptureLock) {
+                recordBitmapOutstanding--;
+            }
+            return null;
+        }
+    }
+
+    /** Return a bitmap to the pool (recorder after GL upload,
+     *  or a late/abandoned capture callback). */
+    private void releaseRecordBitmap(Bitmap bitmap) {
+        if (bitmap == null) return;
+        synchronized (recordCaptureLock) {
+            recordBitmapOutstanding--;
+            if (recordBitmapPool.size() < 3
+                    && !bitmap.isRecycled()) {
+                recordBitmapPool.add(bitmap);
+            } else {
+                bitmap.recycle();
+            }
+        }
+    }
+
+    /** UI thread: a capture finished rendering into its own
+     *  bitmap. If the capture thread already gave up on it
+     *  (abandoned), the bitmap goes straight back to the
+     *  pool and no other frame's bitmap is touched. */
+    private void finishRecordCapture(RecordCaptureRequest req,
+                                     boolean ok) {
+        boolean recycleToPool = false;
+        synchronized (recordCaptureLock) {
+            if (req.abandoned) {
+                recycleToPool = true;
+            } else if (!req.finished) {
+                req.finished = true;
+                req.ok = ok;
+                req.done.countDown();
+            }
+        }
+        if (recycleToPool) releaseRecordBitmap(req.bitmap);
+    }
+
+    /** Capture thread: picture + HUD at native size, or null
+     *  to skip this output frame. */
+    private Bitmap captureRecordFrame(int width, int height) {
+        Bitmap bitmap = acquireRecordBitmap(width, height);
+        if (bitmap == null) {
+            recordCaptureFailures++;
+            return null;
+        }
+        final RecordCaptureRequest req =
+                new RecordCaptureRequest(bitmap);
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 try {
@@ -783,18 +873,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             || (blackOverlay != null
                                     && blackOverlay.getVisibility()
                                             == View.VISIBLE)) {
-                        target.eraseColor(0xff000000);
-                        drawRecordHud(target);
-                        ok[0] = true;
-                        finishRecordCapture(gen);
-                        done.countDown();
+                        req.bitmap.eraseColor(0xff000000);
+                        drawRecordHud(req.bitmap);
+                        finishRecordCapture(req, true);
                         return;
                     }
-                    PixelCopy.request(surfaceView, target,
+                    PixelCopy.request(surfaceView, req.bitmap,
                             new PixelCopy.OnPixelCopyFinishedListener() {
                                 @Override
                                 public void onPixelCopyFinished(
                                         int result) {
+                                    boolean ok = true;
                                     try {
                                         if (result
                                                 != PixelCopy.SUCCESS) {
@@ -804,48 +893,48 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                             // black + HUD, which
                                             // is what is on screen.
                                             recordCaptureFailures++;
-                                            target.eraseColor(
+                                            req.bitmap.eraseColor(
                                                     0xff000000);
                                         }
-                                        drawRecordHud(target);
-                                        ok[0] = true;
+                                        drawRecordHud(req.bitmap);
                                     } catch (Exception ignored) {
-                                        ok[0] = false;
+                                        ok = false;
                                     }
-                                    finishRecordCapture(gen);
-                                    done.countDown();
+                                    finishRecordCapture(req, ok);
                                 }
                             }, uiHandler);
                 } catch (Exception e) {
                     try {
-                        target.eraseColor(0xff000000);
-                        drawRecordHud(target);
+                        req.bitmap.eraseColor(0xff000000);
+                        drawRecordHud(req.bitmap);
                     } catch (Exception ignored) { }
-                    ok[0] = false;
-                    finishRecordCapture(gen);
-                    done.countDown();
+                    finishRecordCapture(req, false);
                 }
             }
         });
         try {
-            if (!done.await(150, TimeUnit.MILLISECONDS)) {
-                // PixelCopy is late; the recorder skips this
-                // frame and the in-flight guard above keeps
-                // the next request from racing the late write.
-                return false;
-            }
-        } catch (InterruptedException e) {
-            return false;
+            req.done.await(150, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            // Fall through to the abandon check below.
         }
-        return ok[0];
-    }
-
-    private void finishRecordCapture(int gen) {
         synchronized (recordCaptureLock) {
-            if (gen == recordCaptureGeneration) {
-                recordCaptureInFlight = false;
+            if (req.finished) {
+                if (req.ok) return req.bitmap;
+                // Render failed: hand the bitmap back here;
+                // the recorder never saw it.
+                // (release outside the lock below)
+            } else {
+                // PixelCopy is late (or interrupted): abandon
+                // this request. Its callback owns the bitmap
+                // and returns it to the pool when it lands;
+                // the next frame uses a different bitmap.
+                req.abandoned = true;
+                recordCaptureFailures++;
+                return null;
             }
         }
+        releaseRecordBitmap(req.bitmap);
+        return null;
     }
 
     /** UI thread: draw HUD overlay + alarm banner onto the

@@ -39,18 +39,27 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * v18 tablet recorder: records what the tablet is actually
+ * v19 tablet recorder: records what the tablet is actually
  * showing -- the received picture with the HUD drawn on it --
  * instead of muxing the raw received H.265 (v15-v17, no HUD,
  * keyframe-gated start, forced reconnect to obtain one).
  *
  * User direction 2026-12-18: record the received picture plus
  * the drawn HUD directly, without waiting for the aircraft to
- * arm/unlock. So the button press starts the file clock
- * immediately: MainActivity captures the SurfaceView picture
- * (PixelCopy, scaled) and draws the same HudOverlayView (plus
- * the alarm banner) onto a 1280x720 bitmap; this class
- * encodes that bitmap at 30 fps through an OpenGL-rendered
+ * arm/unlock, and (v19, same day) at the received stream's
+ * native resolution instead of v18's fixed 1280x720. So the
+ * button press starts the file clock immediately and
+ * snapshots the current stream size (1536x864 in 864p mode,
+ * 1920x1080 in 1080p, 1280x720 in 720p; 1920x1080 if REC is
+ * pressed before any link, when the size is not known yet --
+ * one MP4 cannot change dimensions mid-file, so a mode
+ * change during recording is scaled into the file size and
+ * the next recording picks up the new native size).
+ * MainActivity captures the SurfaceView picture (PixelCopy)
+ * and draws the same HudOverlayView (plus the alarm banner)
+ * onto a native-size bitmap; this class encodes that bitmap
+ * at 30 fps (native size, not native frame rate, to bound
+ * the Pad 5 load) through an OpenGL-rendered
  * MediaCodec input surface (Canvas lockCanvas on an encoder
  * surface is documented to possibly fail, and Xiaomi devices
  * are reported to have hardware-canvas problems, so GL is the
@@ -63,12 +72,20 @@ import java.util.Locale;
  * whatever HUD is on screen, and it keeps recording across
  * reconnects, mode changes and arm/disarm -- exactly what the
  * spectator saw. The trade-off versus v15-v17 is deliberate:
- * the file is a 720p30 H.264 composite (HUD burned in), not
- * the full-rate raw H.265; the goggles recording remains the
- * full-quality original. 720p30 caps the PixelCopy + GL
- * upload + encode load so recording does not compete with the
- * low-latency decoder that already runs near the Pad 5 limit
- * (v11/v12 queue-overflow history).
+ * the file is a native-size 30 fps H.264 composite (HUD
+ * burned in, bit rate scaled by pixel count: ~11.5 Mbps at
+ * 1536x864, ~18 Mbps at 1920x1080), not the full-rate raw
+ * H.265; the goggles recording remains the full-quality
+ * original. Native size costs more PixelCopy + GL upload +
+ * encode load than v18's 720p on the tablet only (the
+ * goggles see no extra load: same stream, same single
+ * viewer); if the encoder refuses the native size the
+ * recording falls back to 1280x720 and the state line says
+ * so, instead of losing the file. Dot v18 review items
+ * also fixed here: video/audio share the button-press
+ * zero point (encoder PTS rebased by epoch, not first
+ * frame) and close() no longer joins threads on the UI
+ * thread.
  *
  * Threading: a capture thread paces frames, asks the
  * FrameSource for a composited bitmap, renders it to the
@@ -85,16 +102,24 @@ public final class Mp4Recorder {
         void onRecordState(String message);
     }
 
-    /** MainActivity: fill target with picture + HUD. Called on
-     *  the capture thread; must return false (frame skipped,
-     *  duration preserved by timestamps) rather than block. */
+    /** MainActivity: return a bitmap of the given size filled
+     *  with picture + HUD, or null to skip this frame
+     *  (duration preserved by timestamps). Called on the
+     *  capture thread; must not block. Ownership of a
+     *  returned bitmap passes to the recorder, which hands
+     *  it back through release() after GL upload -- each
+     *  in-flight PixelCopy owns its own bitmap, so a late
+     *  callback can never write into a bitmap another frame
+     *  is using (Dot v18 review). */
     public interface FrameSource {
-        boolean capture(Bitmap target);
+        Bitmap capture(int width, int height);
+        void release(Bitmap bitmap);
     }
 
-    static final int WIDTH = 1280;
-    static final int HEIGHT = 720;
-    private static final int BIT_RATE = 8000000;
+    // Encoder-refusal fallback only; normal recordings use
+    // the native stream size (ScreenRecordClock.recordSize).
+    private static final int FALLBACK_ENC_WIDTH = 1280;
+    private static final int FALLBACK_ENC_HEIGHT = 720;
     private static final long QUEUE_MAX_BYTES = 16L * 1024 * 1024;
     // How long the muxer waits for a microphone format that is
     // not known yet before starting video-only. The recording
@@ -122,6 +147,8 @@ public final class Mp4Recorder {
     private long lastAudioPtsUs = -1;
     private boolean audioLayoutNoAudio;
     private Thread captureThread;
+    private volatile int recordWidth;
+    private volatile int recordHeight;
 
     private volatile long bytesWritten;
     private volatile long framesEncoded;
@@ -137,14 +164,21 @@ public final class Mp4Recorder {
     private static final class StartEvent {
         final int gen;
         final String name;
+        final int width;
+        final int height;
+        final long videoEpochUs;
         final long audioDeadlineMs;
         final int audioRate;
         final int audioChannels;
         final byte[] audioCsd; // null = not known yet
-        StartEvent(int gen, String name, long deadline,
+        StartEvent(int gen, String name, int width, int height,
+                   long videoEpochUs, long deadline,
                    int rate, int ch, byte[] csd) {
             this.gen = gen;
             this.name = name;
+            this.width = width;
+            this.height = height;
+            this.videoEpochUs = videoEpochUs;
             this.audioDeadlineMs = deadline;
             this.audioRate = rate;
             this.audioChannels = ch;
@@ -254,6 +288,14 @@ public final class Mp4Recorder {
         }
     }
 
+    public int recordWidth() {
+        return recordWidth;
+    }
+
+    public int recordHeight() {
+        return recordHeight;
+    }
+
     public long bytesWritten() {
         return bytesWritten;
     }
@@ -283,7 +325,8 @@ public final class Mp4Recorder {
      * dropped for this file and the state line says 無聲.
      */
     public void start(int knownAudioRate, int knownAudioChannels,
-                      byte[] knownAudioCsd) {
+                      byte[] knownAudioCsd,
+                      int nativeWidth, int nativeHeight) {
         final int gen;
         final String name;
         final long startMs;
@@ -291,6 +334,8 @@ public final class Mp4Recorder {
         final int snapAudioRate;
         final int snapAudioChannels;
         final byte[] snapAudioCsd;
+        final int width;
+        final int height;
         synchronized (this) {
             if (wanted) return;
             if (finalizing) {
@@ -320,6 +365,12 @@ public final class Mp4Recorder {
                 sessionAudioChannels = 0;
                 sessionAudioCsd = null;
             }
+            int[] size = ScreenRecordClock.recordSize(
+                    nativeWidth, nativeHeight);
+            recordWidth = size[0];
+            recordHeight = size[1];
+            width = size[0];
+            height = size[1];
             currentName = makeName();
             name = currentName;
             snapAudioRate = sessionAudioRate;
@@ -327,17 +378,19 @@ public final class Mp4Recorder {
             snapAudioCsd = sessionAudioCsd != null
                     ? sessionAudioCsd.clone() : null;
         }
-        enqueue(new StartEvent(gen, name,
+        enqueue(new StartEvent(gen, name, width, height,
+                startNs / 1000,
                 startMs + AUDIO_WAIT_MS,
                 snapAudioRate, snapAudioChannels,
                 snapAudioCsd), 0);
         captureThread = new Thread(new Runnable() {
             @Override public void run() {
-                captureLoop(gen, startMs, startNs);
+                captureLoop(gen, startMs, startNs, width, height);
             }
         }, "cx10-recorder-capture");
         captureThread.start();
-        setState("錄影中（畫面+HUD）" + name
+        setState("錄影中（畫面+HUD " + width + "x" + height
+                + "@30）" + name
                 + (snapAudioCsd != null
                         ? "（含聲音）" : "（等聲音/無聲）"));
     }
@@ -354,22 +407,32 @@ public final class Mp4Recorder {
         setState("錄影存檔中…");
     }
 
-    /** Activity teardown: finalize, then end both threads. */
+    /** Activity teardown: finalize in the background. The
+     *  joins run on a closer thread, never the UI thread:
+     *  capture may be waiting on UI-thread PixelCopy work,
+     *  so joining it from onDestroy can deadlock/stall the
+     *  main thread (Dot v18 review). */
     public void close() {
         stop();
-        Thread cap;
+        final Thread cap;
         synchronized (this) { cap = captureThread; }
-        if (cap != null && cap != Thread.currentThread()) {
-            try { cap.join(4000); }
-            catch (InterruptedException ignored) { }
-        }
-        enqueue(POISON, 0);
-        writerRunning = false;
-        if (writerThread != null
-                && writerThread != Thread.currentThread()) {
-            try { writerThread.join(3000); }
-            catch (InterruptedException ignored) { }
-        }
+        Thread closer = new Thread(new Runnable() {
+            @Override public void run() {
+                if (cap != null
+                        && cap != Thread.currentThread()) {
+                    try { cap.join(4000); }
+                    catch (InterruptedException ignored) { }
+                }
+                enqueue(POISON, 0);
+                writerRunning = false;
+                if (writerThread != null
+                        && writerThread != Thread.currentThread()) {
+                    try { writerThread.join(3000); }
+                    catch (InterruptedException ignored) { }
+                }
+            }
+        }, "cx10-recorder-closer");
+        closer.start();
     }
 
     private boolean enqueue(Object item, long bytes) {
@@ -471,7 +534,9 @@ public final class Mp4Recorder {
             return;
         }
         if (formatEvent != null) {
-            setState("錄影中（畫面+HUD，含聲音）" + currentName());
+            setState("錄影中（畫面+HUD " + recordWidth + "x"
+                    + recordHeight + "@30，含聲音）"
+                    + currentName());
         }
     }
 
@@ -483,32 +548,84 @@ public final class Mp4Recorder {
 
     // ---- Capture thread: pace, composite, encode -------------------------
 
-    private void captureLoop(int gen, long startMs, long startNs) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
-        MediaCodec encoder = null;
-        Surface inputSurface = null;
-        GlSurface gl = null;
-        Bitmap bitmap = null;
-        String failReason = null;
+    /** Encoder + GL surface bundle for one size attempt. */
+    private static final class EncoderSetup {
+        MediaCodec encoder;
+        Surface inputSurface;
+        GlSurface gl;
+        int width;
+        int height;
+        void releaseAll() {
+            if (gl != null) { gl.release(); gl = null; }
+            if (inputSurface != null) {
+                inputSurface.release();
+                inputSurface = null;
+            }
+            if (encoder != null) {
+                try { encoder.stop(); } catch (Exception ignored) { }
+                try { encoder.release(); } catch (Exception ignored) { }
+                encoder = null;
+            }
+        }
+    }
+
+    private EncoderSetup setupEncoder(int width, int height)
+            throws Exception {
+        EncoderSetup setup = new EncoderSetup();
+        setup.width = width;
+        setup.height = height;
         try {
             MediaFormat format = MediaFormat.createVideoFormat(
-                    MediaFormat.MIMETYPE_VIDEO_AVC, WIDTH, HEIGHT);
+                    MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
+            format.setInteger(MediaFormat.KEY_BIT_RATE,
+                    ScreenRecordClock.recordBitRate(width, height));
             format.setInteger(MediaFormat.KEY_FRAME_RATE,
                     ScreenRecordClock.FPS);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-            encoder = MediaCodec.createEncoderByType(
+            setup.encoder = MediaCodec.createEncoderByType(
                     MediaFormat.MIMETYPE_VIDEO_AVC);
-            encoder.configure(format, null, null,
+            setup.encoder.configure(format, null, null,
                     MediaCodec.CONFIGURE_FLAG_ENCODE);
-            inputSurface = encoder.createInputSurface();
-            gl = new GlSurface(inputSurface);
-            encoder.start();
-            bitmap = Bitmap.createBitmap(WIDTH, HEIGHT,
-                    Bitmap.Config.ARGB_8888);
+            setup.inputSurface = setup.encoder.createInputSurface();
+            setup.gl = new GlSurface(setup.inputSurface);
+            setup.encoder.start();
+            return setup;
+        } catch (Exception e) {
+            setup.releaseAll();
+            throw e;
+        }
+    }
 
+    private void captureLoop(int gen, long startMs, long startNs,
+                             int width, int height) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+        EncoderSetup setup = null;
+        String failReason = null;
+        try {
+            try {
+                setup = setupEncoder(width, height);
+            } catch (Exception nativeFail) {
+                if (width == FALLBACK_ENC_WIDTH
+                        && height == FALLBACK_ENC_HEIGHT) {
+                    throw nativeFail;
+                }
+                // Encoder refused the native size: keep the
+                // recording at 720p and say so, rather than
+                // losing the file entirely.
+                setup = setupEncoder(FALLBACK_ENC_WIDTH,
+                        FALLBACK_ENC_HEIGHT);
+                recordWidth = FALLBACK_ENC_WIDTH;
+                recordHeight = FALLBACK_ENC_HEIGHT;
+                setState("錄影中（畫面+HUD "
+                        + FALLBACK_ENC_WIDTH + "x"
+                        + FALLBACK_ENC_HEIGHT
+                        + "@30，原生 " + width + "x" + height
+                        + " 編碼失敗降級）" + currentName());
+                width = FALLBACK_ENC_WIDTH;
+                height = FALLBACK_ENC_HEIGHT;
+            }
             long lastFrameIndex = -1;
             boolean firstFrame = true;
             while (firstFrame || isWanted()) {
@@ -520,43 +637,55 @@ public final class Mp4Recorder {
                 if (!firstFrame && frameIndex <= lastFrameIndex) {
                     // Pace to 30 fps; drain while waiting so
                     // encoder output never backs up.
-                    drainEncoder(gen, encoder, false);
+                    drainEncoder(gen, setup.encoder, false);
                     sleepQuietly(4);
                     continue;
                 }
-                if (!frameSource.capture(bitmap)) {
+                Bitmap bitmap = frameSource.capture(width, height);
+                if (bitmap == null) {
                     captureFailures++;
-                    drainEncoder(gen, encoder, false);
+                    drainEncoder(gen, setup.encoder, false);
                     if (!isWanted()) break;
                     sleepQuietly(4);
                     continue;
                 }
-                long ptsUs =
-                        ScreenRecordClock.framePtsUs(frameIndex);
-                gl.drawBitmap(bitmap, startNs + ptsUs * 1000);
-                framesEncoded++;
-                lastFrameIndex = frameIndex;
-                firstFrame = false;
-                drainEncoder(gen, encoder, false);
+                boolean sizeMismatch =
+                        bitmap.getWidth() != width
+                        || bitmap.getHeight() != height;
+                try {
+                    if (sizeMismatch) {
+                        captureFailures++;
+                    } else {
+                        long ptsUs = ScreenRecordClock
+                                .framePtsUs(frameIndex);
+                        setup.gl.drawBitmap(bitmap,
+                                startNs + ptsUs * 1000,
+                                width, height);
+                        framesEncoded++;
+                        lastFrameIndex = frameIndex;
+                        firstFrame = false;
+                    }
+                } finally {
+                    frameSource.release(bitmap);
+                }
+                drainEncoder(gen, setup.encoder, false);
+                if (sizeMismatch) {
+                    if (!isWanted()) break;
+                    sleepQuietly(4);
+                }
             }
             // End of stream: flush the encoder so the last
             // frames land in the file.
             try {
-                encoder.signalEndOfInputStream();
+                setup.encoder.signalEndOfInputStream();
             } catch (Exception ignored) { }
-            drainEncoder(gen, encoder, true);
+            drainEncoder(gen, setup.encoder, true);
         } catch (Exception e) {
             failReason = "編碼失敗：" + e.getClass().getSimpleName()
                     + (e.getMessage() != null
                             ? " " + e.getMessage() : "");
         } finally {
-            if (bitmap != null) bitmap.recycle();
-            if (gl != null) gl.release();
-            if (inputSurface != null) inputSurface.release();
-            if (encoder != null) {
-                try { encoder.stop(); } catch (Exception ignored) { }
-                try { encoder.release(); } catch (Exception ignored) { }
-            }
+            if (setup != null) setup.releaseAll();
             String reason = failReason;
             synchronized (this) {
                 if (reason == null && gen == generation) {
@@ -741,6 +870,9 @@ public final class Mp4Recorder {
     private final class WriterSession {
         final int gen;
         final String name;
+        final int width;
+        final int height;
+        final long videoEpochUs;
         final long audioDeadlineMs;
         MediaFormat videoFormat;
         int audioRate;
@@ -757,7 +889,6 @@ public final class Mp4Recorder {
         boolean finishSeen;
         long videoSamples;
         long audioSamples;
-        long firstVideoPtsUs = -1;
         long lastVideoPtsUs = -1;
         long lastAudioPtsUs = -1;
         final List<Sample> buffered = new ArrayList<>();
@@ -766,6 +897,9 @@ public final class Mp4Recorder {
         WriterSession(StartEvent e) {
             gen = e.gen;
             name = e.name;
+            width = e.width;
+            height = e.height;
+            videoEpochUs = e.videoEpochUs;
             audioDeadlineMs = e.audioDeadlineMs;
             audioRate = e.audioRate;
             audioChannels = e.audioChannels;
@@ -797,7 +931,8 @@ public final class Mp4Recorder {
             bufferedBytes = 0;
             for (Sample s : flush) write(s);
             if (audioCsd == null && isWanted()) {
-                setState("錄影中（畫面+HUD，無聲）" + name);
+                setState("錄影中（畫面+HUD " + recordWidth + "x"
+                        + recordHeight + "@30，無聲）" + name);
             }
         }
 
@@ -857,13 +992,14 @@ public final class Mp4Recorder {
                 audioSamples++;
             } else {
                 // Encoder PTS are on the nanoTime epoch (GL
-                // presentation time); rebase to the file clock.
-                if (firstVideoPtsUs < 0) firstVideoPtsUs = pts;
-                pts -= firstVideoPtsUs;
-                if (pts < 0) pts = 0;
-                if (pts <= lastVideoPtsUs && videoSamples > 0) {
-                    pts = lastVideoPtsUs + 1;
-                }
+                // presentation time); rebase by the recording
+                // epoch (button press), the same zero audio
+                // uses -- not by the first frame, which would
+                // trim encoder-setup time off video only and
+                // shift sound ahead of picture.
+                pts = ScreenRecordClock.videoPtsUs(pts,
+                        videoEpochUs, lastVideoPtsUs,
+                        videoSamples > 0);
                 lastVideoPtsUs = pts;
                 videoSamples++;
             }
@@ -898,7 +1034,9 @@ public final class Mp4Recorder {
                         ? reason + "（已存部分 Movies/CX10/"
                                 + name + "）"
                         : "錄影已存 Movies/CX10/" + name
-                                + "（畫面+HUD"
+                                + "（畫面+HUD "
+                                + recordWidth + "x" + recordHeight
+                                + "@30"
                                 + (audioSamples > 0
                                         ? "，含聲音" : "，無聲")
                                 + "）");
@@ -1080,9 +1218,10 @@ public final class Mp4Recorder {
             }
         }
 
-        void drawBitmap(Bitmap bitmap, long presentationNs)
+        void drawBitmap(Bitmap bitmap, long presentationNs,
+                        int width, int height)
                 throws IOException {
-            GLES20.glViewport(0, 0, WIDTH, HEIGHT);
+            GLES20.glViewport(0, 0, width, height);
             GLES20.glClearColor(0f, 0f, 0f, 1f);
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
             GLES20.glUseProgram(program);
