@@ -11,12 +11,14 @@ r102 / r90 / r67.
 ### 原因（事實判讀）
 
 - 使用者 2026-12-17 21:47 回報：r109 Pad 5 一樣（無磁碟）。
-- log `cx10-usb-gallery-test-v18-20261217-214639.log` 證明
-  Pad 有枚舉並讀取：TEST UNIT READY（UNIT ATTENTION）、
-  REQUEST SENSE、INQUIRY、PREVENT ALLOW、READ CAPACITY、
-  MODE SENSE(6) 之後約 1000 筆 CBW（取樣到 READ
-  lba=5600，FAT 區），才 host gone。所以是「已讀但未
-  掛載」，不是未枚舉、也不是 MBR/cluster 幾何。
+- 更正（Dot 21:53，依使用者補充順序：r109 電腦 OK →
+  iPhone OK → Pad 5 失敗）：test-v18 log 中 CBW
+  #1144–2140（含取樣 READ lba=5600）是第一段重插，
+  對應 iPhone，不能當 Pad 5 證據。Pad 5 是第二段重插
+  （#2846 起）：已 configured，容量與 MODE SENSE 回
+  成功，後續 READ 抽樣有缺號；不能證明讀完分割表、
+  fsck 判錯或曾因 DATA PROTECT 被拒。之後重開相簿的
+  Windows MODE SENSE(6) fail 也不是 Pad 首個失敗點。
 - 已先讀 DOT-STATUS（`faf40ea8`，Dot 21:40 核對 Muse
   `ca7b5756`）：診斷會漏資料（MSC-OPS 只取末 120 行、
   前 200 CBW 後取樣、混歷史/主機、daemon 持有 FD 時
@@ -25,10 +27,12 @@ r102 / r90 / r67.
   舊 `make_alias` 取檔名前 6 字（`FPVOS_`）加 `~<idx>`
   但截斷到剩 2 字，223 個錄影只剩 9 個 alias
   （`FPVOS_~1` 重複 111 次）。Windows/iOS 用 LFN 瀏覽、
-  容忍重複短名；Android vold 掛載前先跑
-  `fsck_msdos -p -f -y`，重複短名屬目錄損壞，嘗試修復
-  時寫入被唯讀拒絕（DATA PROTECT），vold 標記
-  unmountable，Pad 就不顯示磁碟。
+  容忍重複短名；Android vold 掛載前先跑 fsck，
+  重複短名是目錄一致性缺陷，是否正是 Pad 不掛載原因、
+  在哪一步判錯仍待 Android 日誌或 r110 實測，
+  未觀察到修復寫入被拒。不要改為可寫以規避拒絕。
+  r110 同時改多項，即使 Pad 成功也只能確認整體解決；
+  唯一歸因需 alias-only 對照或唯讀離線檢查。
 
 ### 改了什麼、為什麼改（r110）
 
@@ -37,7 +41,7 @@ runtime/kernel/DTB/MAC 同 r109；只換 gallery daemon＋
 
 1. **8.3 短名唯一化**：2 字前綴 + `~` + 5 位補零索引
    （如 `FP~00001`），4096 檔內唯一。為什麼：見上，
-   這是 Pad 已讀未掛載的首要嫌疑。
+   這是已確認的短名缺陷，Pad 因果仍待實測。
 2. **保留區簽名 sector 2/8** 補常規 FAT32 簽名
    （mkfs.fat 有寫，原本是零），**free clusters
    16 → 1024**（原卷近乎全滿）。為什麼：讓虛擬卷更接近
@@ -99,11 +103,14 @@ runtime/kernel/DTB/MAC 同 r109；只換 gallery daemon＋
 ### Cause
 
 User report 2026-12-17 21:47 Taipei: r109 Pad 5 still shows
-no disk. The test-v18 log (21:46) proves the Pad enumerated
-and read (TEST UNIT READY with UNIT ATTENTION, REQUEST
-SENSE, INQUIRY, PREVENT ALLOW, READ CAPACITY, MODE SENSE(6),
-then ~1000 CBWs, sampled READ lba=5600 in the FAT), so this
-is read-but-not-mounted, not enumeration or geometry.
+no disk. Correction (Dot 21:53, user-supplied order: r109
+PC OK, then iPhone OK, then Pad 5 failed): CBWs #1144-2140
+in the test-v18 log, including sampled READ lba=5600, are
+the first replug (iPhone), not Pad evidence. The Pad is the
+second replug (from #2846): configured, capacity and MODE
+SENSE succeeded, later READ sampling has gaps; this does
+not prove a full partition read, an fsck verdict, or a
+DATA PROTECT refusal.
 DOT-STATUS `faf40ea8` (Dot 21:40, checked Muse `ca7b5756`)
 read first: diagnostics can lose this data (MSC-OPS tail
 120, sampling after 200 CBWs, mixed hosts/history, rotation
@@ -112,9 +119,13 @@ duplicate FAT 8.3 short names. The old alias scheme took 6
 chars ("FPVOS_") plus "~<idx>" truncated to 2 chars, so 223
 recordings collapsed to 9 aliases (FPVOS_~1 x111).
 Windows/iOS browse by LFN and tolerate duplicates; Android
-vold runs `fsck_msdos -p -f -y` first, duplicate short names
-are directory corruption, repair writes get DATA PROTECT
-(read-only), and vold marks the volume unmountable.
+vold fscks first, so duplicate short names are a real
+directory defect, but whether they cause the Pad failure
+is unproven pending Android logs or the r110 hardware test.
+Do not make the volume writable to evade refusals. r110
+changes several things at once, so Pad success would only
+prove the whole build; unique attribution needs an
+alias-only control or a read-only offline check.
 
 ### What changed and why (r110)
 
