@@ -1,10 +1,23 @@
 #!/bin/sh
-# CX10 USB gallery (r96 candidate): switch the USB gadget from
+# CX10 USB gallery (r97 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
 #
-# r96: daemon GetDeviceStatus/ext-prop fixes only; script unchanged
-# from r95 apart from this header. r91 was flashed and switched ON but no device appeared in
+# r97: fresh USB identity for the MTP gadget (PID 0x0107, serial
+# CX10-GALLERY-R97, bcdDevice 0x0107; originals saved and restored
+# on OFF). r96 hardware (test-v5 log 2026-12-17 19:05 Taipei):
+# PID_0106 enumerated status=OK class=WPD (WUDFWpdMtp,
+# ProblemCode 0), GetDeviceStatus reply wrote 4 bytes OK, yet
+# still zero MTP ops and no Explorer device. PID 0106 first
+# enumerated under r95, whose DeviceInterfaceGUID ext-prop was
+# garbled (UTF-16); Windows caches MS OS descriptor results per
+# VID/PID/bcdDevice/serial and does not re-query a device it has
+# already seen, so the r96 GUID fix may never have been read.
+# A never-seen identity forces a fresh MS OS descriptor query
+# with the fixed GUID + status reply. Dot 19:04 verified the r96
+# 0x67 fix and asked to record 0x67 write result / first
+# GetDeviceInfo / Explorer copy / read-only / OFF SSH separately;
+# this identity change is the next variable, candidate only. r91 was flashed and switched ON but no device appeared in
 # Windows Explorer. Its start() ran every step in one { } group
 # and only the final bind decided success (Dot flagged this
 # before the hardware test), so a failed FunctionFS mount /
@@ -52,6 +65,7 @@ log=/run/cx10-usb-gallery.log
 plog=/persist/cx10-usb-gallery.log
 failfile=/run/cx10-usb-gallery.fail
 daemon=/usr/sbin/cx10-gallery-mtp
+saved=/run/cx10-usb-gallery.saved
 
 say() {
     echo "cx10-usb-gallery: $*" >> "$log"
@@ -144,6 +158,18 @@ restore_network() {
     mountpoint -q "$ffs_dir" && umount "$ffs_dir" 2>/dev/null
     rmdir "$g/functions/ffs.mtp" 2>/dev/null || true
     echo 0x0104 > "$g/idProduct" 2>/dev/null || true
+    # Restore the pre-gallery USB identity saved by start()
+    # (r97 changed serial/bcdDevice so Windows would re-query
+    # MS OS descriptors; the network gadget must come back with
+    # its original identity or Windows treats it as new too).
+    if [ -s "$saved" ]; then
+        . "$saved"
+        [ -n "${SAVED_SERIAL:-}" ] && echo "$SAVED_SERIAL" > "$g/strings/0x409/serialnumber" 2>/dev/null || true
+        [ -n "${SAVED_BCD:-}" ] && echo "$SAVED_BCD" > "$g/bcdDevice" 2>/dev/null || true
+        rm -f "$saved"
+    else
+        echo FPVOS-AR9311 > "$g/strings/0x409/serialnumber" 2>/dev/null || true
+    fi
     echo 0xef > "$g/bDeviceClass" 2>/dev/null || true
     echo 0x02 > "$g/bDeviceSubClass" 2>/dev/null || true
     echo 0x01 > "$g/bDeviceProtocol" 2>/dev/null || true
@@ -255,7 +281,12 @@ start() {
     if ! step "link ffs.mtp into config" ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/ffs.mtp"; then
         fail_at "link-ffs.mtp"; return 1
     fi
-    echo 0x0106 > "$g/idProduct"  # fresh PID: Windows may cache the failed r91-r94 0105 WPD instance || say "FAIL: idProduct write"
+    # Fresh identity (r97, see header): save originals for OFF.
+    { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
+      echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
+    echo 0x0107 > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R97 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x0107 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -280,8 +311,8 @@ start() {
     [ -e "$g/configs/c.1/ffs.mtp" ] || { say "verify FAIL: ffs.mtp link missing"; ok=0; }
     [ ! -e "$g/configs/c.1/ncm.usb0" ] || { say "verify FAIL: ncm still linked"; ok=0; }
     pid=$(cat "$g/idProduct" 2>/dev/null)
-    say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null)"
-    case "$pid" in *0106*) ;; *) say "verify FAIL: idProduct not 0x0106"; ok=0 ;; esac
+    say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null) serial=$(cat "$g/strings/0x409/serialnumber" 2>/dev/null) bcdDevice=$(cat "$g/bcdDevice" 2>/dev/null)"
+    case "$pid" in *0107*) ;; *) say "verify FAIL: idProduct not 0x0107"; ok=0 ;; esac
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     udc_state
     if [ "$ok" != 1 ]; then

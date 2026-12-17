@@ -387,8 +387,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r96");
-    buf_str(b, "CX10-GALLERY-R96"); /* DeviceInfo serial only (not the USB descriptor serial) */
+    buf_str(b, "fpvOS r97");
+    buf_str(b, "CX10-GALLERY-R97"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
