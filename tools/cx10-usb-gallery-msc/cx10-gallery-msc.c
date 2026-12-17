@@ -1,4 +1,12 @@
-/* CX10 USB gallery mass-storage responder (r103 candidate).
+/* CX10 USB gallery mass-storage responder (r104 candidate).
+ * r104: r103 auto-OFF, FAIL_STEP=msc-daemon-ready (user photo +
+ * test log 2026-12-17 20:32 Taipei). Root cause: write_descriptors
+ * wrote header/FS/HS in three write() calls; FunctionFS parses
+ * the descriptors from ONE ep0 write (the MTP daemon writes a
+ * single buffer), so the MSC daemon exited before ready and
+ * start() rolled back. r104 writes one buffer. Also Dot 20:18:
+ * short/error pread no longer silently zero-fills (SCSI medium
+ * error), and scan fstats the opened fd.
  *
  * Why: iPhone/iPad Files cannot speak MTP (no MTP host in iOS),
  * but it mounts USB mass-storage volumes (FAT32/exFAT). The
@@ -172,6 +180,12 @@ static bool scan_gallery(void) {
         f->mtime = (int64_t)st.st_mtime;
         f->fd = open(path, O_RDONLY | O_CLOEXEC);
         if (f->fd < 0) continue;
+        /* Dot 20:18: verify the opened fd, not just pre-open stat. */
+        struct stat fst;
+        if (fstat(f->fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+            (uint64_t)fst.st_size >= 0xFFFFFFFFull) { close(f->fd); continue; }
+        f->size = (uint64_t)fst.st_size;
+        f->mtime = (int64_t)fst.st_mtime;
         g_nfiles++;
     }
     closedir(d);
@@ -352,11 +366,13 @@ static void fsinfo_sector(uint8_t *s) {
 }
 
 /* Fill one 512-byte sector of the virtual volume. */
-static void read_sector(uint32_t lba, uint8_t *out) {
+/* Returns false on real-file short read / error (Dot 20:18:
+ * never silently zero-fill file data; caller fails the READ). */
+static bool read_sector(uint32_t lba, uint8_t *out) {
     memset(out, 0, SECTOR);
-    if (lba == 0 || lba == 6) { boot_sector(out); return; }
-    if (lba == 1 || lba == 7) { fsinfo_sector(out); return; }
-    if (lba < RESERVED) return;
+    if (lba == 0 || lba == 6) { boot_sector(out); return true; }
+    if (lba == 1 || lba == 7) { fsinfo_sector(out); return true; }
+    if (lba < RESERVED) return true;
     uint32_t fat_start = RESERVED;
     uint32_t data_start = RESERVED + NFATS * g_fat_sectors;
     if (lba < data_start) {
@@ -368,17 +384,17 @@ static void read_sector(uint32_t lba, uint8_t *out) {
             if (n > SECTOR) n = SECTOR;
             memcpy(out, fat + off, n);
         }
-        return;
+        return true;
     }
     uint32_t cluster = 2 + (lba - data_start) / SPC;
     uint32_t within = ((lba - data_start) % SPC) * SECTOR;
     if (cluster == g_root_cluster) {
         memcpy(out, g_root_dir + within, SECTOR);
-        return;
+        return true;
     }
     if (cluster >= g_dir_cluster && cluster < g_dir_cluster + g_dir_clusters) {
         memcpy(out, g_gallery_dir + (cluster - g_dir_cluster) * CLUSTER_BYTES + within, SECTOR);
-        return;
+        return true;
     }
     for (int i = 0; i < g_nfiles; i++) {
         FileEnt *f = &g_files[i];
@@ -388,13 +404,25 @@ static void read_sector(uint32_t lba, uint8_t *out) {
             if (foff < f->size) {
                 size_t want = SECTOR;
                 if (foff + want > f->size) want = (size_t)(f->size - foff);
-                ssize_t r = pread(f->fd, out, want, (off_t)foff);
-                if (r < 0) memset(out, 0, SECTOR);
+                size_t got = 0;
+                while (got < want) {
+                    ssize_t r = pread(f->fd, out + got, want - got,
+                                      (off_t)(foff + got));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) {
+                        fprintf(stderr, "cx10-gallery-msc: pread %s off=%llu want=%zu got=%zu errno=%d\n",
+                                f->name, (unsigned long long)foff, want, got,
+                                r < 0 ? errno : 0);
+                        return false;
+                    }
+                    got += (size_t)r;
+                }
             }
-            return;
+            return true;
         }
     }
     /* free cluster: zeros */
+    return true;
 }
 
 /* ---------- SCSI / BOT ---------- */
@@ -447,7 +475,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
                 *residue = xfer - n;
                 return 0;
             } else if (cb[2] == 0x80) {
-                const char *serial = "CX10-GALLERY-R103";
+                const char *serial = "CX10-GALLERY-R104";
                 size_t sl = strlen(serial);
                 buf[3] = (uint8_t)sl;
                 memcpy(buf + 4, serial, sl);
@@ -460,7 +488,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             } else if (cb[2] == 0x83) {
                 buf[3] = 20;
                 buf[4] = 0x02; buf[5] = 0x01; buf[7] = 16;
-                memcpy(buf + 8, "CX10-GALLERY-R103", 16);
+                memcpy(buf + 8, "CX10-GALLERY-R104", 16);
                 uint32_t n = 24;
                 if (n > alloc) n = alloc;
                 if (n > xfer) n = xfer;
@@ -614,8 +642,13 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             uint32_t n = want - sent;
             if (n > BULK_CHUNK) n = BULK_CHUNK;
             for (uint32_t o = 0; o < n; o += SECTOR) {
-                read_sector(lba + (sent + o) / SECTOR, sec);
-                memcpy(chunk + o, sec, SECTOR);
+                if (!read_sector(lba + (sent + o) / SECTOR, sec)) {
+                    set_sense(0x03, 0x11, 0x00); /* MEDIUM ERROR */
+                    *residue = xfer - sent;
+                    return 1;
+                }
+                uint32_t c = n - o > SECTOR ? SECTOR : n - o;
+                memcpy(chunk + o, sec, c);
             }
             if (!write_all(g_out, chunk, n)) return 1;
             sent += n;
@@ -745,16 +778,19 @@ static bool write_descriptors(int ep0) {
         7, 5, 0x84, 2, 0, 2, 0,
         7, 5, 0x05, 2, 0, 2, 0,
     };
-    uint8_t hdr[4 * 5];
-    uint32_t total = sizeof hdr + sizeof fs_desc + sizeof hs_desc;
-    put32(hdr + 0, FUNCTIONFS_DESCRIPTORS_MAGIC_V2);
-    put32(hdr + 4, total);
-    put32(hdr + 8, FUNCTIONFS_HAS_FS_DESC | FUNCTIONFS_HAS_HS_DESC);
-    put32(hdr + 12, 3);
-    put32(hdr + 16, 3);
-    if (!write_all(ep0, hdr, sizeof hdr)) return false;
-    if (!write_all(ep0, fs_desc, sizeof fs_desc)) return false;
-    if (!write_all(ep0, hs_desc, sizeof hs_desc)) return false;
+    /* FunctionFS parses descriptors from ONE ep0 write (r103
+     * wrote header/FS/HS separately, daemon died before ready,
+     * auto-OFF). Assemble a single buffer like the MTP daemon. */
+    uint8_t desc[4 * 5 + sizeof fs_desc + sizeof hs_desc];
+    uint32_t total = sizeof desc;
+    put32(desc + 0, FUNCTIONFS_DESCRIPTORS_MAGIC_V2);
+    put32(desc + 4, total);
+    put32(desc + 8, FUNCTIONFS_HAS_FS_DESC | FUNCTIONFS_HAS_HS_DESC);
+    put32(desc + 12, 3);
+    put32(desc + 16, 3);
+    memcpy(desc + 20, fs_desc, sizeof fs_desc);
+    memcpy(desc + 20 + sizeof fs_desc, hs_desc, sizeof hs_desc);
+    if (!write_all(ep0, desc, sizeof desc)) return false;
     uint8_t str[4 * 4 + 2 + 13];
     memset(str, 0, sizeof str);
     put32(str + 0, FUNCTIONFS_STRINGS_MAGIC);
@@ -787,7 +823,7 @@ int main(int argc, char **argv) {
         int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
     }
-    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r103)\n", g_gallery, ffs_dir);
+    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r104)\n", g_gallery, ffs_dir);
     if (!scan_gallery() || !build_volume()) {
         fprintf(stderr, "cx10-gallery-msc: gallery scan/volume build failed\n");
         return 1;
@@ -869,7 +905,7 @@ int main(void) {
         FILE *df = fopen(dump, "wb");
         uint8_t sec[SECTOR];
         for (uint32_t lba = 0; lba < g_total_sectors; lba++) {
-            read_sector(lba, sec);
+            CHECK(read_sector(lba, sec), "read_sector ok");
             fwrite(sec, 1, SECTOR, df);
         }
         fclose(df);

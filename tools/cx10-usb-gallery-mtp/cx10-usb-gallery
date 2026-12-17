@@ -1,8 +1,15 @@
 #!/bin/sh
-# CX10 USB gallery (r103 candidate): switch the USB gadget from
+# CX10 USB gallery (r104 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP+MSC composite,
 # exposing ONLY the gallery (recordings) folder read-only, and back.
 #
+# r104: r103 auto-OFF, FAIL_STEP=msc-daemon-ready (photo + test
+# log 20:32): MSC write_descriptors used three ep0 writes,
+# FunctionFS needs one; daemon exited before ready, rollback.
+# r104 single-buffer descriptors + Dot 20:18 short-read fix.
+# Identity PID 0x010E / CX10-GALLERY-R104 / bcdDevice 0x0104.
+# MSC ready wait 5s -> 15s (scan opens every recording) and the
+# FAIL line now says whether the daemon is still alive.
 # r103: iPhone support. iOS has no MTP host, but Files mounts USB
 # mass-storage volumes. The kernel has no mass-storage function
 # and exporting the SD block device would expose the whole card,
@@ -10,7 +17,7 @@
 # Bulk-Only Transport/SCSI serving a virtual read-only FAT32
 # volume containing only Gallery recordings. Windows sees both
 # MTP (proven r102) and the disk; iPhone ignores MTP and mounts
-# the disk. Identity PID 0x010D / CX10-GALLERY-R103 / bcdDevice
+# the disk. Identity PID 0x010D / CX10-GALLERY-R104 / bcdDevice
 # 0x0103 (valid BCD). MSC failure rolls back like MTP failure.
 # r102 user-confirmed working 2026-12-17 20:11 Taipei.
 #
@@ -296,7 +303,7 @@ start() {
     if ! step "link ffs.mtp into config" ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/ffs.mtp"; then
         fail_at "link-ffs.mtp"; return 1
     fi
-    # MSC function for iPhone Files (r103): second FunctionFS
+    # MSC function for iPhone Files (r103/r104): second FunctionFS
     # daemon, virtual FAT32 read-only volume, Gallery only.
     mkdir -p "$ffs_msc_dir" || { fail_at "mkdir-ffs-msc-dir"; return 1; }
     if ! step "mkdir ffs.msc" mkdir "$g/functions/ffs.msc"; then
@@ -312,9 +319,9 @@ start() {
     echo $! > "$msc_pidfile"
     say "msc daemon pid $(cat "$msc_pidfile")"
     i=0
-    while [ ! -e "$msc_ready" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    while [ ! -e "$msc_ready" ] && [ "$i" -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
     if [ ! -e "$msc_ready" ] || ! kill -0 "$(cat "$msc_pidfile")" 2>/dev/null; then
-        say "FAIL: msc daemon not ready (ready=$([ -e "$msc_ready" ] && echo yes || echo no))"
+        say "FAIL: msc daemon not ready (ready=$([ -e "$msc_ready" ] && echo yes || echo no) alive=$(kill -0 "$(cat "$msc_pidfile")" 2>/dev/null && echo yes || echo no))"
         fail_at "msc-daemon-ready"; return 1
     fi
     say "ok: msc daemon ready"
@@ -331,11 +338,11 @@ start() {
         { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
           echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
     fi
-    echo 0x010d > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R103 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x010e > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R104 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
     # bcdDevice must be valid BCD (nibbles 0-9); 0x010A/0x010B
     # writes are refused by the kernel (r100/r101 auto-OFF).
-    echo 0x0103 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x0104 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -362,16 +369,16 @@ start() {
     [ ! -e "$g/configs/c.1/ncm.usb0" ] || { say "verify FAIL: ncm still linked"; ok=0; }
     pid=$(cat "$g/idProduct" 2>/dev/null)
     say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null) serial=$(cat "$g/strings/0x409/serialnumber" 2>/dev/null) bcdDevice=$(cat "$g/bcdDevice" 2>/dev/null)"
-    # configfs readback is lowercase hex (0x010d); normalise case
+    # configfs readback is lowercase hex (0x010e); normalise case
     # before comparing (r100 matched *010A* and always rolled back).
     pid_lc=$(printf %s "$pid" | tr 'A-F' 'a-f')
-    [ "$pid_lc" = "0x010d" ] || { say "verify FAIL: idProduct not 0x010d (read $pid)"; ok=0; }
+    [ "$pid_lc" = "0x010e" ] || { say "verify FAIL: idProduct not 0x010e (read $pid)"; ok=0; }
     # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
     # write would silently reuse a cached Windows identity.
-    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R103" ] || { say "verify FAIL: serial not CX10-GALLERY-R103"; ok=0; }
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R104" ] || { say "verify FAIL: serial not CX10-GALLERY-R104"; ok=0; }
     bcd=$(cat "$g/bcdDevice" 2>/dev/null)
     bcd_lc=$(printf %s "$bcd" | tr 'A-F' 'a-f')
-    [ "$bcd_lc" = "0x0103" ] || { say "verify FAIL: bcdDevice not 0x0103 (read $bcd)"; ok=0; }
+    [ "$bcd_lc" = "0x0104" ] || { say "verify FAIL: bcdDevice not 0x0104 (read $bcd)"; ok=0; }
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     kill -0 "$(cat "$msc_pidfile")" 2>/dev/null || { say "verify FAIL: msc daemon died after bind"; ok=0; }
     udc_state
