@@ -1,6 +1,6 @@
-/* CX10 USB gallery MTP responder (r98 candidate; r97 finally
- * showed an Explorer device node but it was empty and the daemon
- * still logged zero bulk MTP ops, see UPDATE r98).
+/* CX10 USB gallery MTP responder (r99 candidate; r98 finally
+ * enumerated in Explorer and listed files, but copying a file
+ * out failed, see UPDATE r99).
  *
  * Exposes ONLY the gallery (recordings) folder, read-only, as an MTP
  * device over FunctionFS (the lou-base kernel has
@@ -59,7 +59,12 @@
 #define STORAGE_ID 0x00010001u
 #define FOLDER_HANDLE 1u
 #define MAX_OBJECTS 4096
-#define BULK_CHUNK 65536
+/* 8 KiB bulk writes: uMTP-Responder's proven default max USB write
+ * buffer. r91-r98 wrote file data in 64 KiB write()s to FunctionFS
+ * on the DWC2 gadget; enumeration datasets (<300 B) worked, but a
+ * GetObject data phase is the first large write and Explorer copy
+ * failed on r98. Keep writes small and packet-multiple. */
+#define BULK_CHUNK 8192
 
 /* Response codes */
 enum {
@@ -349,12 +354,19 @@ static bool send_response(uint16_t code, uint32_t txn, const uint32_t *params, i
  * in a second read can discard the rest of the host's packet
  * (commands with params are 16-32 bytes in one packet). Returns
  * bytes in buf, or -1. buf must hold at least 12. */
+static uint8_t g_pend[8192];
+static size_t g_pend_len = 0;
+static void clear_pushback(void) { g_pend_len = 0; }
 static ssize_t read_container(uint8_t *buf, size_t cap) {
     /* Pushback for bytes read past one container (a stream socket
      * in the host test coalesces command + data phase; FunctionFS
-     * packets do not, but the pushback keeps both correct). */
-    static uint8_t pend[8192];
-    static size_t pend_len = 0;
+     * packets do not, but the pushback keeps both correct).
+     * Dot 19:28: a pending next command must not survive a session
+     * reset, and serve() must not wait for POLLIN while one is
+     * already buffered. */
+    uint8_t *pend = g_pend;
+    size_t *pend_lenp = &g_pend_len;
+    #define pend_len (*pend_lenp)
     size_t have = 0;
     if (pend_len) {
         size_t take = pend_len < cap ? pend_len : cap;
@@ -381,13 +393,15 @@ static ssize_t read_container(uint8_t *buf, size_t cap) {
     }
     if (have > total) {
         size_t excess = have - total;
-        if (excess > sizeof pend) excess = sizeof pend;
+        if (excess > sizeof g_pend) excess = sizeof g_pend;
         memcpy(pend, buf + total, excess);
         pend_len = excess;
         have = total;
     }
     return (ssize_t)have;
 }
+
+#undef pend_len
 
 /* Drain a host->device data phase we are refusing, keeping sync. */
 static bool drain_data_phase(void) {
@@ -409,7 +423,7 @@ static bool drain_data_phase(void) {
 /* ---------- datasets ---------- */
 static const uint16_t kOps[] = {
     0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008,
-    0x1009, 0x1014, 0x1015, 0x1016, 0x101B,
+    0x1009, 0x1014, 0x1015, 0x1016, 0x101B, 0x95C1,
     0x9801, 0x9802, 0x9803, 0x9805, 0x9810,
 };
 static const uint16_t kProps[] = {
@@ -434,8 +448,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r98");
-    buf_str(b, "CX10-GALLERY-R98"); /* DeviceInfo serial only (not the USB descriptor serial) */
+    buf_str(b, "fpvOS r99");
+    buf_str(b, "CX10-GALLERY-R99"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
@@ -549,20 +563,43 @@ static int64_t send_file_data(uint16_t code, uint32_t txn, const Object *o,
     hdr[4] = 2; hdr[5] = 0;
     hdr[6] = code; hdr[7] = code >> 8;
     hdr[8] = txn; hdr[9] = txn >> 8; hdr[10] = txn >> 16; hdr[11] = txn >> 24;
-    if (!write_all(g_out, hdr, 12)) { close(fd); return -1; }
-    uint8_t *chunk = malloc(BULK_CHUNK);
+    uint8_t *chunk = malloc(12 + BULK_CHUNK);
+    if (!chunk) { close(fd); return -1; }
     uint64_t left = avail, sent = 0;
     g_cancel = false;
-    while (left) {
+    fprintf(stderr, "cx10-gallery-mtp: send %s offset=%llu bytes=%llu\n",
+            o->name, (unsigned long long)offset,
+            (unsigned long long)avail);
+    bool first = true;
+    while (left || first) {
         poll_ep0(0);
         if (g_cancel || g_stop) break;
         size_t want = left > BULK_CHUNK ? BULK_CHUNK : (size_t)left;
-        ssize_t r = read(fd, chunk, want);
-        if (r <= 0) break;
-        if (!write_all(g_out, chunk, (size_t)r)) { free(chunk); close(fd); return -1; }
+        ssize_t r = want ? read(fd, chunk + (first ? 12 : 0), want) : 0;
+        if (r < 0) {
+            fprintf(stderr, "cx10-gallery-mtp: file read failed %s (%s)\n",
+                    o->name, strerror(errno));
+            free(chunk); close(fd); return -1;
+        }
+        if (want && r == 0) break; /* file shrank under us */
+        size_t out_len = (size_t)r;
+        if (first) { memcpy(chunk, hdr, 12); out_len += 12; first = false; }
+        /* Header rides with the first data chunk in ONE write (r94
+         * lesson for datasets): a lone 12-byte short packet can be
+         * taken by a strict host as the end of the data phase. */
+        if (!write_all(g_out, chunk, out_len)) {
+            fprintf(stderr, "cx10-gallery-mtp: bulk write failed %s "
+                    "sent=%llu/%llu (%s)\n", o->name,
+                    (unsigned long long)sent, (unsigned long long)avail,
+                    strerror(errno));
+            free(chunk); close(fd); return -1;
+        }
         sent += (uint64_t)r;
         left -= (uint64_t)r;
+        if (r == 0) break;
     }
+    fprintf(stderr, "cx10-gallery-mtp: sent %s %llu bytes cancel=%d\n",
+            o->name, (unsigned long long)sent, g_cancel ? 1 : 0);
     free(chunk);
     close(fd);
     /* Unknown-length data phase (file > 4 GiB) ends with a ZLP when it
@@ -651,10 +688,14 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
             if (sent < 0) return false;
             return send_response(g_cancel ? RC_TXN_CANCELLED : RC_OK, txn, NULL, 0);
         }
-        case 0x101B: { /* GetPartialObject: handle, offset, maxBytes */
+        case 0x101B:   /* GetPartialObject: handle, offset, maxBytes */
+        case 0x95C1: { /* GetPartialObject64: handle, off_lo, off_hi, maxBytes */
             Object *o = find_object(par[0]);
             if (!o || o->is_folder) { rc = RC_INVALID_HANDLE; break; }
-            int64_t sent = send_file_data(code, txn, o, par[1], par[2]);
+            uint64_t off = code == 0x95C1
+                ? ((uint64_t)par[2] << 32) | par[1] : par[1];
+            uint32_t maxb = code == 0x95C1 ? par[3] : par[2];
+            int64_t sent = send_file_data(code, txn, o, off, maxb);
             free(b.p);
             if (sent < 0) return false;
             resp_par[0] = (uint32_t)sent;
@@ -777,8 +818,13 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
         }
         break;
     }
-    fprintf(stderr, "cx10-gallery-mtp: op %04x -> rc %04x data=%zu\n",
-            code, rc, have_data ? b.len : (size_t)0);
+    /* Enumeration ops fire per object (224 files = ~1500 lines) and
+     * flooded the 20 KB persistent-log tail the test tool fetches,
+     * hiding the r98 copy attempt entirely. Log only failures for
+     * those; copy/session ops always log. */
+    if (rc != RC_OK || (code != 0x9805 && code != 0x1008 && code != 0x9810))
+        fprintf(stderr, "cx10-gallery-mtp: op %04x -> rc %04x data=%zu\n",
+                code, rc, have_data ? b.len : (size_t)0);
     bool ok = true;
     if (have_data && rc == RC_OK) ok = send_data(code, txn, &b);
     free(b.p);
@@ -797,14 +843,14 @@ static bool serve(void) {
          * Stay alive until SIGTERM; a lost host only resets the
          * session. (HOST_TEST keeps EOF = exit for the test child.) */
         struct pollfd pfds[2] = {
-            { .fd = g_in, .events = POLLIN },
-            { .fd = g_ep0, .events = POLLIN },
+            { .fd = g_in, .events = POLLIN, .revents = 0 },
+            { .fd = g_ep0, .events = POLLIN, .revents = 0 },
         };
         int nfds = g_ep0 >= 0 ? 2 : 1;
-        int r = poll(pfds, nfds, 1000);
+        int r = g_pend_len >= 12 ? 1 : poll(pfds, nfds, 1000);
         if (r < 0) { if (errno == EINTR) continue; return false; }
         if (nfds == 2 && (pfds[1].revents & POLLIN)) poll_ep0(0);
-        if (!(pfds[0].revents & POLLIN)) {
+        if (g_pend_len < 12 && !(pfds[0].revents & POLLIN)) {
             if (pfds[0].revents & (POLLHUP | POLLERR)) {
 #ifdef HOST_TEST
                 return true;
@@ -812,6 +858,7 @@ static bool serve(void) {
                 if (g_session_open)
                     fprintf(stderr, "cx10-gallery-mtp: host gone, session reset\n");
                 g_session_open = false;
+                clear_pushback();
                 poll_ep0(200);
                 continue;
 #endif
@@ -827,6 +874,7 @@ static bool serve(void) {
             fprintf(stderr, "cx10-gallery-mtp: bulk read failed (%s), session reset\n",
                     strerror(errno));
             g_session_open = false;
+            clear_pushback();
             poll_ep0(200);
             continue;
 #endif
@@ -841,6 +889,7 @@ static bool serve(void) {
             return true;
 #else
             g_session_open = false;
+            clear_pushback();
             poll_ep0(200);
             continue;
 #endif
@@ -849,14 +898,16 @@ static bool serve(void) {
         int npar = (int)((total - 12) / 4);
         if (npar > 5) npar = 5;
         for (int i = 0; i < npar; i++) par[i] = rd32(hdr + 12 + i * 4);
-        fprintf(stderr, "cx10-gallery-mtp: op %04x txn=%u par=%08x %08x %08x %08x %08x\n",
-                code, txn, par[0], par[1], par[2], par[3], par[4]);
+        if (code != 0x9805 && code != 0x1008 && code != 0x9810)
+            fprintf(stderr, "cx10-gallery-mtp: op %04x txn=%u par=%08x %08x %08x %08x %08x\n",
+                    code, txn, par[0], par[1], par[2], par[3], par[4]);
         if (!handle_op(code, txn, par, npar)) {
 #ifdef HOST_TEST
             return true;
 #else
             fprintf(stderr, "cx10-gallery-mtp: transport failed on op %04x, session reset\n", code);
             g_session_open = false;
+            clear_pushback();
             poll_ep0(200);
             continue;
 #endif
@@ -1100,6 +1151,12 @@ int main(void) {
     const char *video = "FAKE-MP4-CONTENT-0123456789";
     snprintf(path, sizeof path, "%s/fpvOS_0001.mp4", dir);
     FILE *f = fopen(path, "w"); fputs(video, f); fclose(f);
+    /* Big file (>8 KiB chunk, >64 KiB old chunk): r98 Explorer
+     * copy failed on the first large data phase. */
+    snprintf(path, sizeof path, "%s/fpvOS_0002.mp4", dir);
+    f = fopen(path, "wb");
+    for (int i = 0; i < 200000; i++) fputc(i * 31 + 7, f);
+    fclose(f);
     snprintf(path, sizeof path, "%s/fpvOS_0001.mp4.telemetry.jsonl", dir);
     f = fopen(path, "w"); fputs("{}\n", f); fclose(f);
     snprintf(path, sizeof path, "%s/secret.txt", dir);
@@ -1173,9 +1230,10 @@ int main(void) {
     uint32_t par_handles[] = {STORAGE_ID, 0, FOLDER_HANDLE};
     test_send(0x1007, 3, par_handles, 3); /* GetObjectHandles in folder */
     type = test_recv(&code, &pl, &plen);
-    CHECK(type == 2 && plen == 12 && rd32(pl) == 2,
-          "only mp4+telemetry visible (txt/thumbs/symlink hidden)");
+    CHECK(type == 2 && plen == 16 && rd32(pl) == 3,
+          "only mp4s+telemetry visible (txt/thumbs/symlink hidden)");
     uint32_t mp4_handle = rd32(pl + 4);
+    uint32_t big_handle = rd32(pl + 12); /* sorted: 0001.mp4, telemetry, 0002.mp4 */
     free(pl);
     type = test_recv(&code, &pl, &plen); free(pl);
 
@@ -1197,10 +1255,33 @@ int main(void) {
     CHECK(code == RC_OK && plen == 4 && rd32(pl) == 4, "partial count param");
     free(pl);
 
+    test_send(0x1009, 23, &big_handle, 1); /* GetObject big file */
+    type = test_recv(&code, &pl, &plen);
+    { bool bytes_ok = type == 2 && plen == 200000;
+      if (bytes_ok) for (size_t i = 0; i < plen; i++)
+          if (pl[i] != (uint8_t)(i * 31 + 7)) { bytes_ok = false; break; }
+      CHECK(bytes_ok, "big object 200000 bytes exact (8 KiB chunks)"); }
+    free(pl);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK, "big get object OK");
+    free(pl);
+
+    uint32_t par_p64[] = {big_handle, 199990, 0, 100};
+    test_send(0x95C1, 24, par_p64, 4); /* GetPartialObject64 */
+    type = test_recv(&code, &pl, &plen);
+    { bool ok64 = type == 2 && plen == 10;
+      if (ok64) for (size_t i = 0; i < plen; i++)
+          if (pl[i] != (uint8_t)((199990 + i) * 31 + 7)) { ok64 = false; break; }
+      CHECK(ok64, "partial object 64 tail bytes"); }
+    free(pl);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK && plen == 4 && rd32(pl) == 10, "partial64 count param");
+    free(pl);
+
     uint32_t par_list[] = {FOLDER_HANDLE, 0, 0xFFFFFFFFu, 0, 1};
     test_send(0x9805, 6, par_list, 5); /* GetObjectPropList */
     type = test_recv(&code, &pl, &plen);
-    CHECK(type == 2 && plen > 4 && rd32(pl) == 3 * 12, "prop list folder+2 files x12 props");
+    CHECK(type == 2 && plen > 4 && rd32(pl) == 4 * 12, "prop list folder+3 files x12 props");
     free(pl);
     type = test_recv(&code, &pl, &plen); free(pl);
 
@@ -1274,7 +1355,7 @@ int main(void) {
     uint32_t par_root1[] = {0, 0, 0xFFFFFFFFu, 0, 1};
     test_send(0x9805, 22, par_root1, 5); /* root prop list depth 1 */
     type = test_recv(&code, &pl, &plen);
-    CHECK(type == 2 && plen > 4 && rd32(pl) == 3 * 12,
+    CHECK(type == 2 && plen > 4 && rd32(pl) == 4 * 12,
           "prop list root depth1 = folder+files");
     free(pl);
     type = test_recv(&code, &pl, &plen); free(pl);
