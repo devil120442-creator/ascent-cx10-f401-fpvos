@@ -1,0 +1,63 @@
+# CX10 r117: USB live option rollback fix (user 2026-12-17 23:40).
+# r116 gated every live/PC turn-ON on net-ensure; any readiness
+# check failing rolled the option back OFF even when gallery had
+# never been on. Gate only when gallery was on or its restore is
+# pending. Gallery script changes (light repair, identity 0x0104,
+# live-udhcpd check, netreason file):
+# tools/cx10-usb-gallery-mtp/cx10-usb-gallery
+# See docs/updates/UPDATE-2026-12-17-lou-base-r117-usb-live-rollback.md
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -3,23 +3,44 @@
+                     // network readiness. Gallery stop always
+                     // succeeds (anti-trap, r94) even when usb0/DHCP
+                     // are not verified back, so gate live/PC on the
+-                    // script's independent net-ensure result:
+-                    // already-ready is instant, otherwise one
+-                    // repair pass, still-not-ready refuses the
+-                    // turn-ON with gallery left OFF (not trapped)
+-                    // and the S41 watchdog finishing the restore.
+-                    if(settings.get(web::setting::usb_gallery)) {
++                    // script's independent net-ensure result when a
++                    // gallery restore is actually in play.
++                    // r117 (user 23:40: USB live option rolls back):
++                    // r116 ran that gate on EVERY live/PC turn-ON,
++                    // so any single readiness check failing (DHCP
++                    // pid, usb0 address timing, watchdog rebind
++                    // race) rolled the option back OFF even when
++                    // gallery had never been on and live worked in
++                    // that state before r116. Only gate when
++                    // gallery was on, or its restore is still
++                    // pending (netstate restoring/failed/gallery);
++                    // otherwise live/PC open as before and bind
++                    // when the host appears.
++                    const bool was_on=settings.get(web::setting::usb_gallery);
++                    if(was_on) {
+                         std::system(
+                             "/usr/sbin/cx10-usb-gallery stop >>/run/cx10-usb-gallery.log 2>&1");
+                         settings.set(web::setting::usb_gallery,false);
+                         settings.flush();
+                         printf("menu: usb gallery OFF (interlock)\n");
+                     }
++                    std::string netstate;
++                    { std::ifstream in("/run/cx10-usb-gallery.netstate");
++                      std::getline(in,netstate); }
++                    const bool gate=was_on || netstate=="restoring" ||
++                        netstate=="failed" || netstate=="gallery";
++                    if(!gate) return;
+                     const int rc=std::system(
+                         "/usr/sbin/cx10-usb-gallery net-ensure >>/run/cx10-usb-gallery.log 2>&1");
+                     if(rc!=0) {
+-                        printf("menu: USB network not ready, refusing live/PC ON (interlock)\n");
++                        std::string reason;
++                        { std::ifstream in("/run/cx10-usb-gallery.netreason");
++                          std::getline(in,reason); }
++                        printf("menu: USB network not ready (%s), refusing live/PC ON (interlock)\n",
++                               reason.c_str());
+                         throw std::runtime_error(
+-                            "USB network still restoring; try again in a few seconds");
++                            "USB network still restoring (" +
++                            (reason.empty()?std::string("unknown"):reason) +
++                            "); try again in a few seconds");
+                     }
+                 };

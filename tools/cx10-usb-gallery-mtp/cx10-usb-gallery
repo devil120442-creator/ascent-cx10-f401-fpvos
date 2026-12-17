@@ -1,5 +1,19 @@
 #!/bin/sh
-# CX10 USB gallery (r116 candidate): network-readiness state is
+# CX10 USB gallery (r117 candidate): fix USB live option rollback.
+# r116 gated EVERY live/PC turn-ON on net-ensure, so any single
+# readiness check failing (DHCP pid, usb0 address timing, a
+# watchdog rebind race) rolled the menu option back OFF even when
+# gallery had never been on and live worked in that state before
+# r116. r117: the handler only gates when gallery was on or a
+# gallery restore is still pending (netstate restoring/failed/
+# gallery); net-ensure repairs address/DHCP lightly (no gadget
+# teardown) when only those are missing, and only does the full
+# restore when the gadget structure is wrong. Identity must read
+# back the approved restore PID 0x0104 (Dot 23:22: empty/other
+# values no longer pass) and DHCP must be a live udhcpd process,
+# not just a live pid. Refusals write the reason to
+# /run/cx10-usb-gallery.netreason for the menu toast.
+# r116: network-readiness state is
 # separate from gallery OFF (Dot 2026-12-17 23:08). stop() still
 # always returns 0 so the menu can never trap in MTP (r94), but
 # restore_network now records restoring/ready/failed in
@@ -133,6 +147,7 @@ daemon=/usr/sbin/cx10-gallery-mtp
 msc_daemon=/usr/sbin/cx10-gallery-mtp
 saved=/run/cx10-usb-gallery.saved
 netstate=/run/cx10-usb-gallery.netstate
+netreason=/run/cx10-usb-gallery.netreason
 
 say() {
     echo "cx10-usb-gallery: $*" >> "$log"
@@ -270,10 +285,27 @@ set_netstate() {
     say "netstate=$1"
 }
 
-# Live readiness check (r116): gallery fully off AND the network
-# gadget actually back -- links, UDC bound, non-gallery identity,
-# usb0 addressed, DHCP alive. Menu OFF alone is not readiness.
-# Quiet (pollable); sets net_reason for the caller's log line.
+# DHCP alive means a live udhcpd process (Dot 23:22: a live pid
+# alone is not service identity). Accept the pidfile process when
+# its cmdline says udhcpd, or any udhcpd found by pidof (pidfile
+# can be stale/missing while the server still runs).
+dhcp_alive() {
+    if [ -s /run/ar9311-usb-udhcpd/pid ]; then
+        dpid=$(cat /run/ar9311-usb-udhcpd/pid 2>/dev/null)
+        if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null && \
+           tr '\0' ' ' < "/proc/$dpid/cmdline" 2>/dev/null | grep -q udhcpd; then
+            return 0
+        fi
+    fi
+    pidof udhcpd >/dev/null 2>&1
+}
+
+# Live readiness check (r116, tightened r117): gallery fully off
+# AND the network gadget actually back -- links, UDC bound,
+# identity read back as the approved restore PID 0x0104 (empty or
+# gallery values fail, Dot 23:22), usb0 addressed, DHCP serving.
+# Menu OFF alone is not readiness. Quiet (pollable); sets
+# net_reason for the caller's log line / menu toast.
 net_ready_check() {
     net_reason=""
     [ ! -e "$marker" ] || { net_reason="gallery-on"; return 1; }
@@ -283,11 +315,31 @@ net_ready_check() {
     [ -e "$g/configs/c.1/acm.usb0" ] || { net_reason="acm-unlinked"; return 1; }
     [ "$(cat "$g/UDC" 2>/dev/null)" = "8000000.usb" ] || { net_reason="udc-unbound"; return 1; }
     pid_lc=$(cat "$g/idProduct" 2>/dev/null | tr 'A-F' 'a-f')
-    [ "$pid_lc" != "0x0115" ] || { net_reason="gallery-identity"; return 1; }
-    ip address show dev usb0 2>/dev/null | grep -q "192.168.3.1/24" || { net_reason="usb0-no-addr"; return 1; }
-    [ -s /run/ar9311-usb-udhcpd/pid ] && \
-        kill -0 "$(cat /run/ar9311-usb-udhcpd/pid 2>/dev/null)" 2>/dev/null || { net_reason="dhcp-dead"; return 1; }
+    [ "$pid_lc" = "0x0104" ] || { net_reason="identity-${pid_lc:-empty}"; return 1; }
+    ip address show dev usb0 2>/dev/null | grep -q "inet 192.168.3.1/" || { net_reason="usb0-no-addr"; return 1; }
+    dhcp_alive || { net_reason="dhcp-dead"; return 1; }
     return 0
+}
+
+# Light repair (r117): gadget structure is right, only the usb0
+# address and/or DHCP are missing (e.g. wiped by a watchdog
+# rebind after restore verified, or udhcpd died with the old
+# netdev). Fix those in place -- no unbind, no host teardown, no
+# race with the S41 watchdog -- and re-check for up to 5 s.
+light_repair() {
+    say "light repair: usb0 address + DHCP only (no gadget teardown)"
+    i=0
+    while [ "$i" -lt 5 ]; do
+        ip address replace 192.168.3.1/24 dev usb0 2>/dev/null || true
+        ip link set usb0 up 2>/dev/null || true
+        if ! dhcp_alive; then
+            [ -f /run/ar9311-usb-udhcpd/conf ] && \
+                udhcpd /run/ar9311-usb-udhcpd/conf 2>>"$log" || true
+        fi
+        net_ready_check && return 0
+        sleep 1; i=$((i + 1))
+    done
+    net_ready_check
 }
 
 restore_network() {
@@ -357,21 +409,25 @@ restore_network() {
     while [ "$i" -lt 10 ]; do
         ip address replace 192.168.3.1/24 dev usb0 2>/dev/null || true
         ip link set usb0 up 2>/dev/null || true
-        if [ ! -s /run/ar9311-usb-udhcpd/pid ] || \
-           ! kill -0 "$(cat /run/ar9311-usb-udhcpd/pid 2>/dev/null)" 2>/dev/null; then
-            [ -f /run/ar9311-usb-udhcpd/conf ] && \
-                udhcpd /run/ar9311-usb-udhcpd/conf 2>>"$log" || true
-        fi
-        if ip address show dev usb0 2>/dev/null | grep -q "192.168.3.1/24" && \
-           [ -s /run/ar9311-usb-udhcpd/pid ] && \
-           kill -0 "$(cat /run/ar9311-usb-udhcpd/pid)" 2>/dev/null; then
+        dhcp_alive || { [ -f /run/ar9311-usb-udhcpd/conf ] && \
+            udhcpd /run/ar9311-usb-udhcpd/conf 2>>"$log" || true; }
+        if ip address show dev usb0 2>/dev/null | grep -q "inet 192.168.3.1/" && \
+           dhcp_alive; then
             ok=1; break
         fi
         sleep 1; i=$((i + 1))
     done
     udc_state
     # Final gate is the full live check, not only usb0+DHCP:
-    # links/UDC/identity must be back too (r116).
+    # links/UDC/identity must be back too (r116). r117: if only
+    # address/DHCP slipped again (watchdog rebind race after the
+    # wait loop), light-repair once instead of failing the whole
+    # restore -- that failure is what rolled live back OFF.
+    if [ "$ok" = 1 ] && ! net_ready_check; then
+        case "$net_reason" in
+            usb0-no-addr|dhcp-dead) light_repair || true ;;
+        esac
+    fi
     if [ "$ok" = 1 ] && net_ready_check; then
         say "USB network restored (NCM+ACM, verified usb0+DHCP)"
         set_netstate ready
@@ -591,17 +647,31 @@ net_ready() {
 net_ensure() {
     if net_ready_check; then
         [ "$(cat "$netstate" 2>/dev/null)" = "ready" ] || set_netstate ready
+        rm -f "$netreason"
         say "net-ensure: already ready"; return 0
     fi
     if [ -e "$marker" ]; then
+        echo "gallery-on" > "$netreason" 2>/dev/null || true
         say "net-ensure: gallery still on, refusing"; return 1
     fi
-    say "net-ensure: not ready (reason=$net_reason), repairing"
-    restore_network
+    # r117: only address/DHCP missing -> light repair, no gadget
+    # teardown (the full restore unbind/rebind raced the S41
+    # watchdog and could fail its own final check, rolling the
+    # live option back). Structure wrong -> full restore.
+    case "$net_reason" in
+        usb0-no-addr|dhcp-dead)
+            say "net-ensure: not ready (reason=$net_reason), light repair"
+            light_repair || true ;;
+        *)
+            say "net-ensure: not ready (reason=$net_reason), repairing"
+            restore_network ;;
+    esac
     if net_ready_check; then
         set_netstate ready
+        rm -f "$netreason"
         say "net-ensure: ready after repair"; return 0
     fi
+    echo "$net_reason" > "$netreason" 2>/dev/null || true
     say "net-ensure: still not ready (reason=$net_reason), refusing"
     set_netstate failed
     return 1
