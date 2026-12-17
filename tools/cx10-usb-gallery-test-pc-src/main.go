@@ -3,11 +3,11 @@
 // device appeared in Windows Explorer (2026-12-17). This tool
 // splits the failure without manual Device Manager digging:
 //   1. Windows PnP snapshot of VID_1D6B devices (0104 = USB
-//      network NCM+ACM, 0105/0106/0107/0108/0109/010A/010B = MTP gallery).
+//      network NCM+ACM, 0105/0106/0107/0108/0109/010A/010B/010C = MTP gallery).
 //   2. SSH (gallery OFF) fetch of /run/cx10-usb-gallery.log plus
 //      gadget state, with sentinel + re-read on truncation.
 //   3. 90 s PnP watch while the user toggles USB gallery ON,
-//      detecting whether PID_0105/0106/0107/0108/0109/010A/010B ever enumerates. r92 fell back
+//      detecting whether PID_0105/0106/0107/0108/0109/010A/010B/010C ever enumerates. r92 fell back
 //      to OFF by itself (start failed and rolled back), so after
 //      the watch it SSHes again: if the switch rolled back, the
 //      network is back and /run/cx10-usb-gallery.fail names the
@@ -83,7 +83,7 @@ func queryPnP() ([]pnpDevice, string, error) {
 }
 
 func hasMTP(devs []pnpDevice) bool {
-	return hasPID(devs, "0105") || hasPID(devs, "0106") || hasPID(devs, "0107") || hasPID(devs, "0108") || hasPID(devs, "0109") || hasPID(devs, "010A") || hasPID(devs, "010B")
+	return hasPID(devs, "0105") || hasPID(devs, "0106") || hasPID(devs, "0107") || hasPID(devs, "0108") || hasPID(devs, "0109") || hasPID(devs, "010A") || hasPID(devs, "010B") || hasPID(devs, "010C")
 }
 
 func hasPID(devs []pnpDevice, pid string) bool {
@@ -113,7 +113,7 @@ func verdict(devs []pnpDevice, sawMTP bool) string {
 // 1d6b device: status=OK class=WPD with no Explorer entry (r93/r94)
 // needs the problem code and driver binding, not just presence.
 // v6 (Dot): PresentOnly, and called again while gallery is ON --
-// the v4 detail ran before the ON watch, so its 0105/0106/0107/0108/0109/010A/010B rows
+// the v4 detail ran before the ON watch, so its 0105/0106/0107/0108/0109/010A/010B/010C rows
 // were history, not the live driver state.
 func queryPnPDetail() string {
 	script := `Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_1D6B' } | ForEach-Object { $d=$_; "== $($d.InstanceId) name=$($d.FriendlyName) status=$($d.Status) class=$($d.Class) present=$($d.Present)"; Get-PnpDeviceProperty -InstanceId $d.InstanceId -ErrorAction SilentlyContinue | Where-Object { $_.KeyName -match 'ProblemCode|ProblemStatus|Driver|Service|Manufacturer|BusReportedDeviceDesc|DeviceDesc|LocationInfo|ContainerId' } | ForEach-Object { "   $($_.KeyName) = $($_.Data)" } }`

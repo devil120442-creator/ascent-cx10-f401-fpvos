@@ -1,95 +1,38 @@
 #!/bin/sh
-# CX10 USB gallery (r101 candidate): switch the USB gadget from
+# CX10 USB gallery (r102 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
 #
-# r101: r100 hardware (2026-12-17 19:58 Taipei) switched ON then
-# fell back OFF by itself. Cause: r100 was the first identity
-# whose PID/bcdDevice contain a hex letter (0x010A); configfs
-# reads idProduct/bcdDevice back lowercase ("0x010a"), but the
-# verify gate matched case-sensitively for *010A*, so verify
-# always failed and start() rolled back to OFF. r101 normalises
-# readbacks to lowercase and compares exactly (0x010b), and uses
-# a fresh lettered identity PID 0x010B / CX10-GALLERY-R101 /
-# bcdDevice 0x010B so the fix is exercised, not bypassed.
-# r100: Dot 19:47 review of r99 (first write 8192+12, small-file
-# 0%, early-EOF OK) fixed in daemon; fresh identity below.
-# r99: r98 hardware (test-v7 log 2026-12-17 19:40 Taipei) finally
-# enumerated PID_0108 WPD and Explorer listed the gallery files,
-# but copying a file out failed. The daemon fix is in
-# cx10-gallery-mtp.c (8 KiB bulk writes, header with first chunk,
-# advertised GetPartialObject/64, copy logging). Script: fresh
-# identity PID 0x010A / CX10-GALLERY-R100 / bcdDevice 0x010A so
-# Windows does not reuse the r98 instance, and never overwrite an
-# existing identity backup on ON (Dot 19:28: a second ON could
-# save the unrestored gallery identity as the "original").
-#
-# r98: endpoint layout back to the proven MTP one in the daemon
-# (bulk OUT 0x02, interrupt 0x83) + fresh identity PID 0x0108 /
-# serial CX10-GALLERY-R98 / bcdDevice 0x0108, so Windows does not
-# reuse the cached empty r97 WPD device instance. r97 hardware
-# (test-v6 log 2026-12-17 19:22 Taipei): PID_0107 enumerated WPD,
-# DeviceInterfaceGUIDs present in the registry, Explorer showed
-# an "MTP USB device" node, but opening it was empty and the
-# daemon still logged ZERO bulk MTP ops (only GetDeviceStatus
-# control requests). The GUID/identity path is proven; the bulk
-# path is not. r92-r97 bulk OUT 0x01 + interrupt 0x82 was a
-# mistaken Android alignment (Android f_mtp and uMTP-Responder
-# use 0x81/0x02/0x83). Dot 19:10 also flagged: ON verify gated
-# only on PID (serial/bcdDevice write failures were log-only)
-# and OFF identity restore could fail silently and delete the
-# backup; r98 gates ON on all three readbacks and keeps the
-# backup + warns if OFF restore readback mismatches (OFF still
-# never returns failure to the menu).
-# r97 was: fresh USB identity for the MTP gadget (PID 0x0107, serial
-# CX10-GALLERY-R97, bcdDevice 0x0107; originals saved and restored
-# on OFF). r96 hardware (test-v5 log 2026-12-17 19:05 Taipei):
-# PID_0106 enumerated status=OK class=WPD (WUDFWpdMtp,
-# ProblemCode 0), GetDeviceStatus reply wrote 4 bytes OK, yet
-# still zero MTP ops and no Explorer device. PID 0106 first
-# enumerated under r95, whose DeviceInterfaceGUID ext-prop was
-# garbled (UTF-16); Windows caches MS OS descriptor results per
-# VID/PID/bcdDevice/serial and does not re-query a device it has
-# already seen, so the r96 GUID fix may never have been read.
-# A never-seen identity forces a fresh MS OS descriptor query
-# with the fixed GUID + status reply. Dot 19:04 verified the r96
-# 0x67 fix and asked to record 0x67 write result / first
-# GetDeviceInfo / Explorer copy / read-only / OFF SSH separately;
-# this identity change is the next variable, candidate only. r91 was flashed and switched ON but no device appeared in
-# Windows Explorer. Its start() ran every step in one { } group
-# and only the final bind decided success (Dot flagged this
-# before the hardware test), so a failed FunctionFS mount /
-# descriptor write / daemon start could still report ON with an
-# empty or dead gadget bound. r92 checks every step, verifies
-# the resulting gadget state by reading it back, logs each step
-# to /run/cx10-usb-gallery.log, and toggles the UDC soft-connect
-# after binding so a host that stayed plugged in during the
-# switch re-enumerates (the known CX10 replug weakness). Any
-# failure rolls back to NCM+ACM and returns nonzero; restore
-# likewise verifies usb0/DHCP/links before claiming success.
-#
-# r92 hardware result (2026-12-17 18:09 Taipei): switching ON
-# fell back to OFF by itself, i.e. start() returned nonzero and
-# rolled back. Prime suspect: the daemon exited when the bulk
-# endpoints reported HUP/ERR around bind/soft-connect (it starts
-# before bind), so verify saw it dead. r93 daemon survives host
-# loss (session reset only, exits on SIGTERM); this script also
-# cleans stale state from a previous attempt before starting,
-# records the failing step in /run/cx10-usb-gallery.fail for the
-# PC test tool, and logs os_desc/soft_connect write results
-# instead of ignoring them (Dot, 18:06).
-#
-# Why MTP-only instead of adding MTP beside NCM+ACM: Windows binds
-# its MTP driver by the MS OS extended-compatibility descriptor;
-# a single-function device with its own product id enumerates
-# cleanly and cannot be confused with the cached NCM composite.
-# The cost is explicit in the menu help: while USB gallery is ON
-# there is no USB network. OFF (or a reboot; the setting is
-# session-only) restores NCM+ACM.
-#
-# The S41 replug watchdog must not rebind the gadget while MTP is
-# up (usb0 carrier is gone by design), so start() drops a marker
-# file it checks, before touching the gadget.
+# r102: r101 still fell back OFF by itself (user 2026-12-17
+# 20:03 Taipei). Root cause found in the r100 test-v8 log
+# (19:58): "FAIL: bcdDevice write" and verify readback
+# bcdDevice=0x0618 (the untouched original). bcdDevice must be
+# valid BCD -- every nibble 0-9 -- so the kernel refuses
+# 0x010A/0x010B; r101 fixed only the idProduct case compare and
+# kept an unwritable bcdDevice, so verify still failed and
+# start() rolled back. r102: PID 0x010C (letter kept, exercises
+# the lowercase-normalised compare), serial CX10-GALLERY-R102,
+# bcdDevice 0x0102 (valid BCD, fresh combination). Copy logic
+# unchanged from r100/r101.
+# r101: r100 switched ON then fell back OFF. configfs reads
+# idProduct back lowercase ("0x010a"); the old verify matched
+# *010A* case-sensitively. r101 normalises to lowercase and
+# compares exactly -- necessary but not sufficient (see r102).
+# r100: Dot 19:47 review of r99 copy transport (first write
+# <=8192 incl. header, short send never OK, per-transaction
+# evidence); fresh identity. r98 endpoints 0x81/0x02/0x83 proved
+# bulk works and Explorer listed files; copy still failed.
+# r97 fresh identity forced Windows to re-query MS OS
+# descriptors (DeviceInterfaceGUIDs registered, Explorer node
+# appeared but empty). r94 OFF never traps the user in MTP
+# (marker cleared first, restore best-effort, always returns 0).
+# r92 every start() step checked + readback verify + soft
+# reconnect; any failure rolls back to NCM+ACM, nonzero return,
+# failing step in /run/cx10-usb-gallery.fail, persistent log in
+# /persist. MTP-only (not beside NCM+ACM) so Windows binds MTP
+# cleanly; while ON there is no USB network. Session-only:
+# OFF or reboot restores NCM+ACM. The S41 replug watchdog skips
+# rebinding while the marker file exists.
 set -u
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
 
@@ -339,9 +282,11 @@ start() {
         { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
           echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
     fi
-    echo 0x010b > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R101 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
-    echo 0x010b > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x010c > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R102 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    # bcdDevice must be valid BCD (nibbles 0-9); 0x010A/0x010B
+    # writes are refused by the kernel (r100/r101 auto-OFF).
+    echo 0x0102 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -367,16 +312,16 @@ start() {
     [ ! -e "$g/configs/c.1/ncm.usb0" ] || { say "verify FAIL: ncm still linked"; ok=0; }
     pid=$(cat "$g/idProduct" 2>/dev/null)
     say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null) serial=$(cat "$g/strings/0x409/serialnumber" 2>/dev/null) bcdDevice=$(cat "$g/bcdDevice" 2>/dev/null)"
-    # configfs readback is lowercase hex (0x010b); normalise case
+    # configfs readback is lowercase hex (0x010c); normalise case
     # before comparing (r100 matched *010A* and always rolled back).
     pid_lc=$(printf %s "$pid" | tr 'A-F' 'a-f')
-    [ "$pid_lc" = "0x010b" ] || { say "verify FAIL: idProduct not 0x010b (read $pid)"; ok=0; }
+    [ "$pid_lc" = "0x010c" ] || { say "verify FAIL: idProduct not 0x010c (read $pid)"; ok=0; }
     # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
     # write would silently reuse a cached Windows identity.
-    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R101" ] || { say "verify FAIL: serial not CX10-GALLERY-R101"; ok=0; }
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R102" ] || { say "verify FAIL: serial not CX10-GALLERY-R102"; ok=0; }
     bcd=$(cat "$g/bcdDevice" 2>/dev/null)
     bcd_lc=$(printf %s "$bcd" | tr 'A-F' 'a-f')
-    [ "$bcd_lc" = "0x010b" ] || { say "verify FAIL: bcdDevice not 0x010b (read $bcd)"; ok=0; }
+    [ "$bcd_lc" = "0x0102" ] || { say "verify FAIL: bcdDevice not 0x0102 (read $bcd)"; ok=0; }
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     udc_state
     if [ "$ok" != 1 ]; then
