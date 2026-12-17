@@ -54,7 +54,7 @@ import java.util.Locale;
 
 /**
  * CX10 USB live stream viewer for Android, v15 (tablet
- * recording: control-bar REC button muxes the received H.265
+ * recording (v15, fixed v16): control-bar REC button muxes the received H.265
  * access units + AAC frames into MP4 under Movies/CX10
  * without re-encoding, HUD not burned in; starts at a
  * keyframe, waits up to 2 s for the microphone track before
@@ -241,6 +241,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile String lastError = "-";
     private TextView statusView;
     private TextView pillView;
+    // v16: always-visible recording state (top-right). v15
+    // showed it only in the hidden debug panel and the
+    // auto-hiding control bar, so waiting/failed/saved were
+    // invisible and "pressed REC, nothing saved" had no
+    // on-screen explanation.
+    private TextView recStatusView;
+    private volatile long recResultUntilMs;
     private LinearLayout controlBar;
     private Button debugButton;
     private boolean debugVisible;
@@ -417,6 +424,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         pp.setMargins(dp(14), dp(12), 0, 0);
         root.addView(pillView, pp);
 
+        recStatusView = new TextView(this);
+        recStatusView.setTextColor(0xffffffff);
+        recStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        recStatusView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        recStatusView.setBackground(pillBackground(0xb34a0d12, 0xccff5252));
+        recStatusView.setPadding(dp(16), dp(8), dp(16), dp(8));
+        recStatusView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        rp.setMargins(0, dp(12), dp(14), 0);
+        root.addView(recStatusView, rp);
+
         controlBar = new LinearLayout(this);
         controlBar.setOrientation(LinearLayout.HORIZONTAL);
         controlBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -427,8 +448,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         recorder = new Mp4Recorder(this, new Mp4Recorder.Listener() {
             @Override public void onRecordState(String message) {
                 statRecord = message;
+                // Keep saved/failed/cancelled visible for a
+                // while even after recording disarms.
+                if (!recorder.isWanted()) {
+                    recResultUntilMs =
+                            System.currentTimeMillis() + 15000;
+                }
                 runOnUiThread(new Runnable() {
-                    @Override public void run() { updateRecButton(); }
+                    @Override public void run() {
+                        updateRecButton();
+                        updateRecStatus();
+                    }
                 });
             }
         });
@@ -492,6 +522,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         updateHudButtons();
 
         setContentView(root);
+        uiHandler.postDelayed(recTick, 500);
 
         IntentFilter filter = new IntentFilter();
         filter.addAction(ACTION_USB_PERMISSION);
@@ -606,6 +637,50 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     "■ %d:%02d", s / 60, s % 60));
         } else {
             recButton.setText("■ 待命");
+        }
+    }
+
+    // v16: 500 ms UI tick driving the always-visible
+    // recording banner and the keyframe-reconnect decision.
+    private final Runnable recTick = new Runnable() {
+        @Override public void run() {
+            if (recorder != null) {
+                if (recorder.shouldForceReconnect() && surface != null) {
+                    recorder.noteForcedReconnect();
+                    // restartWorker joins the worker (up to 2 s);
+                    // keep that off the UI thread.
+                    new Thread(new Runnable() {
+                        @Override public void run() { restartWorker(); }
+                    }, "cx10-rec-reconnect").start();
+                }
+                updateRecStatus();
+                if (recorder.isWanted()) updateRecButton();
+            }
+            uiHandler.postDelayed(this, 500);
+        }
+    };
+
+    private void updateRecStatus() {
+        if (recStatusView == null || recorder == null) return;
+        long now = System.currentTimeMillis();
+        String text = null;
+        if (recorder.isRecording()) {
+            long sec = recorder.durationMs() / 1000;
+            text = String.format(Locale.US, "●REC %d:%02d  %.1fMB",
+                    sec / 60, sec % 60,
+                    recorder.bytesWritten() / 1048576.0);
+        } else if (recorder.isWaiting()) {
+            text = String.format(Locale.US,
+                    "●錄影待命 等keyframe %ds",
+                    recorder.waitingMs() / 1000);
+        } else if (now < recResultUntilMs) {
+            text = statRecord;
+        }
+        if (text == null) {
+            recStatusView.setVisibility(View.GONE);
+        } else {
+            recStatusView.setText(text);
+            recStatusView.setVisibility(View.VISIBLE);
         }
     }
 
@@ -2119,6 +2194,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     pillView.setText(String.format(Locale.US,
                             "●REC %d:%02d ", s / 60, s % 60) + first);
                     updateRecButton();
+                } else if (recorder != null && recorder.isWaiting()) {
+                    pillView.setText("●錄影待命 " + first);
                 } else {
                     pillView.setText("● " + first);
                 }

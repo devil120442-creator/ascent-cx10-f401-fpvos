@@ -59,7 +59,12 @@ public final class Mp4Recorder {
     // Guarded by this.
     private boolean wanted;
     private boolean segmentActive;
-    private long audioWaitStartMs;
+    // v16: when the current wait-for-keyframe began (arm or
+    // segment rollover) and when we last forced a reconnect
+    // to obtain one. Intra-refresh streams rarely emit a
+    // mid-stream keyframe, so waiting alone never starts.
+    private long waitStartMs;
+    private long lastForceReconnectMs;
     private byte[] videoCsd;
     private int videoWidth;
     private int videoHeight;
@@ -141,8 +146,36 @@ public final class Mp4Recorder {
         return currentName;
     }
 
+    /** Armed but no segment yet (waiting for a keyframe). */
+    public synchronized boolean isWaiting() {
+        return wanted && !segmentActive;
+    }
+
+    public synchronized long waitingMs() {
+        return isWaiting() && waitStartMs > 0
+                ? Math.max(0, System.currentTimeMillis() - waitStartMs)
+                : 0;
+    }
+
+    /** UI tick: true when a reconnect should be forced to get
+     *  a fresh keyframe (see RecordTimeline). */
+    public synchronized boolean shouldForceReconnect() {
+        long now = System.currentTimeMillis();
+        return RecordTimeline.shouldForceReconnect(wanted,
+                segmentActive, waitingMs(),
+                lastForceReconnectMs == 0
+                        ? Long.MAX_VALUE : now - lastForceReconnectMs);
+    }
+
+    public void noteForcedReconnect() {
+        synchronized (this) {
+            lastForceReconnectMs = System.currentTimeMillis();
+        }
+        setState("錄影待命：重連取 keyframe…");
+    }
+
     public long durationMs() {
-        return timeline.durationUs() / 1000;
+        return Math.max(0, timeline.durationUs() / 1000);
     }
 
     public long bytesWritten() {
@@ -161,7 +194,7 @@ public final class Mp4Recorder {
         synchronized (this) {
             if (wanted) return;
             wanted = true;
-            audioWaitStartMs = 0;
+            waitStartMs = System.currentTimeMillis();
             segmentCount = 0;
         }
         setState("錄影待命（等 keyframe）");
@@ -176,13 +209,15 @@ public final class Mp4Recorder {
             wasActive = segmentActive;
             segmentActive = false;
             timeline.reset();
-            audioWaitStartMs = 0;
+            waitStartMs = 0;
         }
         if (wasActive) {
             enqueue(STOP_SEGMENT, 0);
             setState("錄影存檔中…");
         } else {
-            setState("未錄影");
+            // v15 said just "未錄影" here, hiding that the
+            // recording never started and nothing was saved.
+            setState("錄影取消（未等到 keyframe，未存檔）");
         }
     }
 
@@ -249,22 +284,24 @@ public final class Mp4Recorder {
                 // roll into a new segment at the next keyframe.
                 segmentActive = false;
                 timeline.reset();
-                audioWaitStartMs = 0;
+                waitStartMs = System.currentTimeMillis();
                 finalizeFirst = true;
             }
             if (!segmentActive) {
                 if (!keyframe || videoCsd == null) return;
-                if (audioCsd == null) {
+                if (audioCsd == null
+                        && System.currentTimeMillis() - waitStartMs
+                                < AUDIO_WAIT_MS) {
                     // Give the microphone track a short chance to
                     // appear so the MP4 has sound; after the wait
                     // record video-only (Lite has no microphone
                     // and must not block recording forever).
-                    long now = System.currentTimeMillis();
-                    if (audioWaitStartMs == 0) {
-                        audioWaitStartMs = now;
-                        return;
-                    }
-                    if (now - audioWaitStartMs < AUDIO_WAIT_MS) return;
+                    // v16: measured from arming, not from the
+                    // first keyframe: v15 restarted the wait at
+                    // every keyframe check, so a keyframe could
+                    // be skipped and the next one might be a
+                    // whole intra-refresh cycle away (or never).
+                    return;
                 }
                 segmentCount++;
                 currentName = makeName(segmentCount);
@@ -278,7 +315,9 @@ public final class Mp4Recorder {
             }
             long pts = timeline.videoPts(rawPtsUs, keyframe);
             if (pts < 0) return;
-            sample = new Sample(false, au, pts, keyframe);
+            sample = new Sample(false,
+                    HevcAu.forMuxer(au, videoCsd, keyframe),
+                    pts, keyframe);
         }
         if (finalizeFirst) enqueue(STOP_SEGMENT, 0);
         if (start != null) {
@@ -313,7 +352,7 @@ public final class Mp4Recorder {
             if (formatChanged) {
                 segmentActive = false;
                 timeline.reset();
-                audioWaitStartMs = 0;
+                waitStartMs = System.currentTimeMillis();
                 finalizeFirst = true;
             } else {
                 long pts = timeline.audioPts(rawPtsUs);

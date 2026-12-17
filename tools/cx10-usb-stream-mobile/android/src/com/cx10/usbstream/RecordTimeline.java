@@ -25,6 +25,28 @@ public final class RecordTimeline {
 
     public static final long RESTART_BACKWARD_US = 1000000L;
 
+    // v16: the air encoder uses intra refresh, so mid-stream
+    // keyframes are rare (viewer connect / mode change). v15
+    // armed recording and waited for a keyframe that might
+    // never come: nothing was ever saved and the waiting state
+    // was only in the hidden debug panel. If no keyframe has
+    // started the segment after this grace period, reconnect
+    // once: a fresh viewer makes the goggles start on a fresh
+    // keyframe (same mechanism the decoder watchdog uses).
+    public static final long KEYFRAME_WAIT_MS = 1200;
+    public static final long FORCE_RECONNECT_COOLDOWN_MS = 8000;
+
+    /** Pure decision, host-tested: force a reconnect to get a
+     *  keyframe only while armed-but-not-recording, after the
+     *  grace period, and not more often than the cooldown. */
+    public static boolean shouldForceReconnect(boolean wanted,
+            boolean segmentActive, long waitingMs,
+            long sinceLastForceMs) {
+        return wanted && !segmentActive
+                && waitingMs >= KEYFRAME_WAIT_MS
+                && sinceLastForceMs >= FORCE_RECONNECT_COOLDOWN_MS;
+    }
+
     private boolean started;
     private long basePtsUs;
     private long lastVideoPtsUs = -1;

@@ -42,6 +42,10 @@ mkdir -p "$WORK/test"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
   src/com/cx10/usbstream/HevcSps.java test/HevcSpsTest.java
 "$JAVA_HOME/bin/java" -cp "$WORK/test" HevcSpsTest
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
+  src/com/cx10/usbstream/HevcAu.java \
+  src/com/cx10/usbstream/RecordTimeline.java test/HevcAuTest.java
+"$JAVA_HOME/bin/java" -cp "$WORK/test" HevcAuTest
 
 mkdir -p "$WORK/classes" "$WORK/dex"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
