@@ -1,0 +1,59 @@
+# CX10 r116: USB network readiness gate (Dot 2026-12-17 23:08).
+# Gallery OFF != network ready; live/PC ON requires net-ensure.
+# Gallery script: tools/cx10-usb-gallery-mtp/cx10-usb-gallery
+# See docs/updates/UPDATE-2026-12-17-lou-base-r116-usb-net-ready.md
+diff --git a/app/ascent_main.cpp b/app/ascent_main.cpp
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -775,15 +775,29 @@
+                     printf("menu: pc screen OFF (interlock)\n");
+                 };
+                 auto gallery_off=[&]{
+-                    if(!settings.get(web::setting::usb_gallery)) return;
++                    // r116 (Dot 2026-12-17 23:08): menu OFF is not
++                    // network readiness. Gallery stop always
++                    // succeeds (anti-trap, r94) even when usb0/DHCP
++                    // are not verified back, so gate live/PC on the
++                    // script's independent net-ensure result:
++                    // already-ready is instant, otherwise one
++                    // repair pass, still-not-ready refuses the
++                    // turn-ON with gallery left OFF (not trapped)
++                    // and the S41 watchdog finishing the restore.
++                    if(settings.get(web::setting::usb_gallery)) {
++                        std::system(
++                            "/usr/sbin/cx10-usb-gallery stop >>/run/cx10-usb-gallery.log 2>&1");
++                        settings.set(web::setting::usb_gallery,false);
++                        settings.flush();
++                        printf("menu: usb gallery OFF (interlock)\n");
++                    }
+                     const int rc=std::system(
+-                        "/usr/sbin/cx10-usb-gallery stop >>/run/cx10-usb-gallery.log 2>&1");
+-                    if(rc!=0)
++                        "/usr/sbin/cx10-usb-gallery net-ensure >>/run/cx10-usb-gallery.log 2>&1");
++                    if(rc!=0) {
++                        printf("menu: USB network not ready, refusing live/PC ON (interlock)\n");
+                         throw std::runtime_error(
+-                            "USB gallery stop failed; reboot restores USB network");
+-                    settings.set(web::setting::usb_gallery,false);
+-                    printf("menu: usb gallery OFF (interlock)
+-");
++                            "USB network still restoring; try again in a few seconds");
++                    }
+                 };
+                 if(id=="usb_stream") {
+                     if(value!=0) { gallery_off(); pc_off(); }
+@@ -823,7 +837,13 @@
+                 settings.set(web::setting::usb_gallery,value!=0);
+                 settings.flush();
+                 printf("menu: usb gallery %s\n",value?"ON":"OFF");
+-                return std::string(value?"USB 相簿 ON":"USB 相簿 OFF");
++                if(value!=0) return std::string("USB 相簿 ON");
++                // r116: OFF != network ready; say which it is.
++                const int net_rc=std::system(
++                    "/usr/sbin/cx10-usb-gallery net-ready >>/run/cx10-usb-gallery.log 2>&1");
++                return std::string(net_rc==0
++                    ? "USB 相簿 OFF"
++                    : "USB 相簿 OFF (net restoring)");
+             }
+             if(id=="format_card") {
+                 const uint64_t t=kestrel_ui::monotonic_us();

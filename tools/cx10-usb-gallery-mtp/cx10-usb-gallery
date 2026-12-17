@@ -1,5 +1,14 @@
 #!/bin/sh
-# CX10 USB gallery (r111 candidate): MSC Gallery/.. cluster
+# CX10 USB gallery (r116 candidate): network-readiness state is
+# separate from gallery OFF (Dot 2026-12-17 23:08). stop() still
+# always returns 0 so the menu can never trap in MTP (r94), but
+# restore_network now records restoring/ready/failed in
+# /run/cx10-usb-gallery.netstate and returns its verified result;
+# `net-ready` re-checks live state, `net-ensure` repairs once if
+# gallery is off and the network is not verified. The interlock
+# refuses USB live / PC screen until net-ensure succeeds.
+# Identity unchanged (PID 0x0115 / CX10-GALLERY-R111 / 0x0111).
+# r111: MSC Gallery/.. cluster
 # 2 -> 0 (Dot 22:02 offline FAT contrast, same 223 files,
 # one-byte image diff; Pad 5 cause unproven). Identity PID
 # 0x0115 / CX10-GALLERY-R111 / bcdDevice 0x0111 (valid BCD).
@@ -123,6 +132,7 @@ failfile=/run/cx10-usb-gallery.fail
 daemon=/usr/sbin/cx10-gallery-mtp
 msc_daemon=/usr/sbin/cx10-gallery-mtp
 saved=/run/cx10-usb-gallery.saved
+netstate=/run/cx10-usb-gallery.netstate
 
 say() {
     echo "cx10-usb-gallery: $*" >> "$log"
@@ -255,6 +265,31 @@ ensure_os_desc() {
     say "os_desc use=$(cat "$g/os_desc/use" 2>/dev/null) qw_sign=$(cat "$g/os_desc/qw_sign" 2>/dev/null) vendor=$(cat "$g/os_desc/b_vendor_code" 2>/dev/null)"
 }
 
+set_netstate() {
+    echo "$1" > "$netstate" 2>/dev/null || true
+    say "netstate=$1"
+}
+
+# Live readiness check (r116): gallery fully off AND the network
+# gadget actually back -- links, UDC bound, non-gallery identity,
+# usb0 addressed, DHCP alive. Menu OFF alone is not readiness.
+# Quiet (pollable); sets net_reason for the caller's log line.
+net_ready_check() {
+    net_reason=""
+    [ ! -e "$marker" ] || { net_reason="gallery-on"; return 1; }
+    [ ! -e "$g/configs/c.1/ffs.mtp" ] || { net_reason="ffs.mtp-linked"; return 1; }
+    [ ! -e "$g/configs/c.1/ffs.msc" ] || { net_reason="ffs.msc-linked"; return 1; }
+    [ -e "$g/configs/c.1/ncm.usb0" ] || { net_reason="ncm-unlinked"; return 1; }
+    [ -e "$g/configs/c.1/acm.usb0" ] || { net_reason="acm-unlinked"; return 1; }
+    [ "$(cat "$g/UDC" 2>/dev/null)" = "8000000.usb" ] || { net_reason="udc-unbound"; return 1; }
+    pid_lc=$(cat "$g/idProduct" 2>/dev/null | tr 'A-F' 'a-f')
+    [ "$pid_lc" != "0x0115" ] || { net_reason="gallery-identity"; return 1; }
+    ip address show dev usb0 2>/dev/null | grep -q "192.168.3.1/24" || { net_reason="usb0-no-addr"; return 1; }
+    [ -s /run/ar9311-usb-udhcpd/pid ] && \
+        kill -0 "$(cat /run/ar9311-usb-udhcpd/pid 2>/dev/null)" 2>/dev/null || { net_reason="dhcp-dead"; return 1; }
+    return 0
+}
+
 restore_network() {
     # Back to the S40 state: NCM+ACM, composite class, product id
     # 0x0104, usb0 addressed, DHCP alive.
@@ -266,8 +301,12 @@ restore_network() {
     # failed the same way -- "cannot switch back OFF" with the
     # reboot as the only escape. Now: clear the marker FIRST so
     # the watchdog can help, kill the daemon before unbind, wait
-    # for usb0 with retries, log the verify result, and always
-    # return 0 (best-effort rescue; watchdog + replug finish it).
+    # for usb0 with retries, log the verify result.
+    # r116 (Dot 23:08): return the VERIFIED result and record
+    # restoring/ready/failed, instead of always returning 0.
+    # stop() still swallows it for the menu (anti-trap); the
+    # interlock gates live/PC on net-ensure, not on stop's rc.
+    set_netstate restoring
     kill_pidfile "$watch_pidfile"
     rm -f "$marker" "$ready" "$msc_ready"
     kill_pidfile "$pidfile"
@@ -331,12 +370,16 @@ restore_network() {
         sleep 1; i=$((i + 1))
     done
     udc_state
-    if [ "$ok" = 1 ]; then
+    # Final gate is the full live check, not only usb0+DHCP:
+    # links/UDC/identity must be back too (r116).
+    if [ "$ok" = 1 ] && net_ready_check; then
         say "USB network restored (NCM+ACM, verified usb0+DHCP)"
-    else
-        say "WARN: USB network restore not verified after 10s (usb0/DHCP); marker cleared, watchdog/replug will finish it"
+        set_netstate ready
+        return 0
     fi
-    return 0
+    say "WARN: USB network restore not verified after 10s (reason=${net_reason:-usb0/DHCP}); marker cleared, watchdog/replug will finish it"
+    set_netstate failed
+    return 1
 }
 
 fail_at() {
@@ -387,6 +430,7 @@ start() {
     udc_state
     # Marker first: the replug watchdog skips rebinding while it exists.
     : > "$marker"
+    set_netstate gallery
     rm -f "$ready"
     # Every step checked; any failure rolls back (r92, Dot).
     if ! step "unbind" unbind; then :; fi
@@ -508,24 +552,70 @@ start() {
 
 stop() {
     # OFF always works (r94): attempt restore whenever any MTP
-    # state is present, not only when the marker survived, and
-    # restore_network itself never returns failure to the menu.
+    # state is present, not only when the marker survived.
+    # r116: stop still returns 0 to the menu even when the
+    # network is not verified yet (anti-trap); readiness lives
+    # in $netstate and net-ready/net-ensure, which the
+    # interlock checks before opening live/PC.
     if [ ! -e "$marker" ] && [ ! -e "$g/configs/c.1/ffs.mtp" ] && \
        [ ! -e "$g/configs/c.1/ffs.msc" ] && \
        [ ! -s "$pidfile" ] && [ ! -s "$msc_pidfile" ]; then
+        if net_ready_check; then set_netstate ready
+        else say "already off, network not ready (reason=$net_reason)"; set_netstate failed; fi
         say "already off"; return 0
     fi
     say "stopping MTP+MSC gallery"
-    restore_network
+    restore_network || say "gallery OFF, network still restoring/failed (see netstate)"
     return 0
+}
+
+# net-ready: exit 0 only if the network gadget is verified back
+# right now. Updates netstate (ready/failed) unless gallery is on.
+net_ready() {
+    if [ -e "$marker" ]; then
+        say "net-ready: gallery on"; return 1
+    fi
+    if net_ready_check; then
+        [ "$(cat "$netstate" 2>/dev/null)" = "ready" ] || set_netstate ready
+        say "net-ready: yes"; return 0
+    fi
+    say "net-ready: no (reason=$net_reason)"
+    set_netstate failed
+    return 1
+}
+
+# net-ensure: the interlock gate. Already ready -> instant 0.
+# Gallery off but not ready -> one repair pass (restore_network,
+# incl. its 10s usb0/DHCP retry), then re-check. Gallery on ->
+# refuse (caller must stop first). Nonzero = do not open live/PC.
+net_ensure() {
+    if net_ready_check; then
+        [ "$(cat "$netstate" 2>/dev/null)" = "ready" ] || set_netstate ready
+        say "net-ensure: already ready"; return 0
+    fi
+    if [ -e "$marker" ]; then
+        say "net-ensure: gallery still on, refusing"; return 1
+    fi
+    say "net-ensure: not ready (reason=$net_reason), repairing"
+    restore_network
+    if net_ready_check; then
+        set_netstate ready
+        say "net-ensure: ready after repair"; return 0
+    fi
+    say "net-ensure: still not ready (reason=$net_reason), refusing"
+    set_netstate failed
+    return 1
 }
 
 case "${1:-}" in
     start) start ;;
     stop) stop ;;
+    net-ready) net_ready ;;
+    net-ensure) net_ensure ;;
     status)
         [ -e "$marker" ] && echo on || echo off
+        echo "netstate=$(cat "$netstate" 2>/dev/null || echo unknown)"
         udc_state
         ;;
-    *) echo "Usage: $0 {start|stop|status}" >&2; exit 1 ;;
+    *) echo "Usage: $0 {start|stop|status|net-ready|net-ensure}" >&2; exit 1 ;;
 esac
