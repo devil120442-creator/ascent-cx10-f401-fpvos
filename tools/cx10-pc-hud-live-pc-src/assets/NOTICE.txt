@@ -1,0 +1,17 @@
+Embedded assets, copied from the kestrel-gnd zh runtime build
+(work-zh/build/ui-assets/1536x864, KG_REV ac54934-zh-r39):
+
+- betaflight.kui  Betaflight OSD glyph atlas (KBF1, 28x43, 512 glyphs),
+  baked by kestrel-gnd tools/ui_bf_bake from the Betaflight OSD font.
+- canopy-font.kuf Canopy HUD font atlas (KUIF v1), baked by
+  kestrel-gnd tools/ui_font_bake.py from Chakra Petch SemiBold
+  (see canopy-font-OFL.txt) plus a Noto Sans CJK TC subset.
+
+SHA-256:
+ff34abc356bbae08dd1e6bd235c0c042a48f905732002c26bc4fee05df30c1f3  betaflight.kui
+2dbbaa3b7189964810a950ab3a3bbba5364113258aa304b2fb4fd9a5c25955ad  canopy-font.kuf
+
+ffmpeg.exe (embedded, assets/ffmpeg.exe.zip): gyan.dev ffmpeg 9.1
+essentials build (https://www.gyan.dev/ffmpeg/builds/), GPLv3.
+ffmpeg.exe SHA-256 ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07
+Source: https://ffmpeg.org/download.html / https://www.gyan.dev/ffmpeg/builds/
