@@ -32,6 +32,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.PixelCopy;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -43,6 +44,8 @@ import android.widget.ScrollView;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 
@@ -58,16 +61,21 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
- * CX10 USB live stream viewer for Android, v15 (tablet
- * recording (v15, fixed v16): control-bar REC button muxes the received H.265
- * access units + AAC frames into MP4 under Movies/CX10
- * without re-encoding, HUD not burned in; starts at a
- * keyframe, waits up to 2 s for the microphone track before
- * recording video-only, rolls to a new segment file on
- * reconnect/format change, and stops with a visible error if
- * storage falls behind instead of stalling the live picture.
+ * CX10 USB live stream viewer for Android, v18 (composite
+ * recording: the REC button records the picture the tablet
+ * is showing with the drawn HUD on it, 1280x720@30 H.264
+ * plus AAC microphone audio into Movies/CX10, starting on
+ * the button press -- no waiting for the aircraft to arm,
+ * no stream keyframe, no forced reconnect; disarmed or
+ * no-signal time records the black picture with whatever
+ * HUD is on screen, and recording continues across
+ * reconnects/mode changes. v15-v17 muxed the raw received
+ * H.265 without HUD and needed a keyframe to start, which
+ * the intra-refresh stream rarely provides mid-stream.
  * v14 (canopy-font
  * perspective HUD matching the goggles, Trick Score drawing
  * from packet v2/r115, hidden debug panel + auto-hiding
@@ -491,13 +499,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     }
                 });
             }
+        }, new Mp4Recorder.FrameSource() {
+            @Override public boolean capture(Bitmap target) {
+                return captureRecordFrame(target);
+            }
         });
         recButton = pillButton(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (recorder.isWanted()) {
                     recorder.stop();
                 } else {
-                    recorder.start();
+                    // Known microphone format (if audio already
+                    // arrived) lets the MP4 carry sound from
+                    // frame 0; unknown is fine too.
+                    recorder.start(audioSampleRate, audioChannels,
+                            audioCsd);
                 }
                 updateRecButton();
                 pokeControls();
@@ -573,11 +589,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         setStatus("等待畫面 Surface…\n眼鏡 r83+ 有聲音（Lite 無麥克風沒聲正常）、r113+ 平板繪製 HUD、天空端連線有畫面、SYSTEM > USB 直播 ON\n"
-                + "USB-C 資料線直連，USB 權限對話框請點允許；點膠囊開控制列，● 錄影存 Movies/CX10（不燒 HUD）");
+                + "USB-C 資料線直連，USB 權限對話框請點允許；點膠囊開控制列，● 錄影直接錄畫面+HUD 存 Movies/CX10（不用等飛機解鎖）");
     }
 
     @Override
     protected void onDestroy() {
+        uiHandler.removeCallbacks(recTick);
+        uiHandler.removeCallbacks(hideControls);
+        hudHandler.removeCallbacks(hudTick);
         if (recorder != null) recorder.close();
         if (alarmTone != null) { alarmTone.release(); alarmTone = null; }
         wantConnect = false;
@@ -674,27 +693,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             long s = recorder.durationMs() / 1000;
             recButton.setText(String.format(Locale.US,
                     "■ %d:%02d", s / 60, s % 60));
+        } else if (recorder.isFinalizing()) {
+            recButton.setText("存檔中");
         } else {
-            recButton.setText("■ 待命");
+            recButton.setText("● 錄影");
         }
     }
 
-    // v16: 500 ms UI tick driving the always-visible
-    // recording banner and the keyframe-reconnect decision.
+    // 500 ms UI tick driving the always-visible recording
+    // banner. v18 recording needs no keyframe, so the v16
+    // forced-reconnect-for-keyframe path is gone: pressing
+    // REC must never disturb the live link.
     private final Runnable recTick = new Runnable() {
         @Override public void run() {
             if (recorder != null) {
-                if (recorder.shouldForceReconnect() && surface != null) {
-                    recorder.noteForcedReconnect();
-                    // restartWorker joins the worker (up to 2 s);
-                    // keep that off the UI thread.
-                    new Thread(new Runnable() {
-                        @Override public void run() { restartWorker(); }
-                    }, "cx10-rec-reconnect").start();
-                }
                 updateRecStatus();
                 updateAlarmBanner();
-                if (recorder.isWanted()) updateRecButton();
+                if (recorder.isWanted()
+                        || recorder.isFinalizing()) {
+                    updateRecButton();
+                }
             }
             uiHandler.postDelayed(this, 500);
         }
@@ -709,10 +727,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             text = String.format(Locale.US, "●REC %d:%02d  %.1fMB",
                     sec / 60, sec % 60,
                     recorder.bytesWritten() / 1048576.0);
-        } else if (recorder.isWaiting()) {
-            text = String.format(Locale.US,
-                    "●錄影待命 等keyframe %ds",
-                    recorder.waitingMs() / 1000);
+        } else if (recorder.isFinalizing()) {
+            text = "●錄影存檔中…";
         } else if (now < recResultUntilMs) {
             text = statRecord;
         }
@@ -721,6 +737,145 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } else {
             recStatusView.setText(text);
             recStatusView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    // ---- Composite recording frame source (v18) --------------------------
+    //
+    // The recorder asks for one composited bitmap per output
+    // frame: the SurfaceView picture scaled into the bitmap
+    // by PixelCopy, then the same HudOverlayView (and alarm
+    // banner) drawn over it. No arm state or keyframe is
+    // consulted: with no picture yet the frame is black plus
+    // whatever HUD is on screen, which is what the spectator
+    // sees. UI chrome (pill, control bar, REC banner) is not
+    // recorded.
+
+    private final Object recordCaptureLock = new Object();
+    private boolean recordCaptureInFlight;
+    private long recordCaptureStartedMs;
+    private int recordCaptureGeneration;
+    private volatile long recordCaptureFailures;
+
+    /** Capture thread: fill target with picture + HUD. */
+    private boolean captureRecordFrame(final Bitmap target) {
+        final int gen;
+        synchronized (recordCaptureLock) {
+            long now = System.currentTimeMillis();
+            if (recordCaptureInFlight
+                    && now - recordCaptureStartedMs < 2000) {
+                // Previous PixelCopy still running: skip this
+                // output frame (timestamps preserve duration)
+                // rather than racing its write into a bitmap.
+                return false;
+            }
+            recordCaptureInFlight = true;
+            recordCaptureStartedMs = now;
+            gen = ++recordCaptureGeneration;
+        }
+        final CountDownLatch done = new CountDownLatch(1);
+        final boolean[] ok = new boolean[1];
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (surface == null || surfaceView == null
+                            || surfaceView.getWidth() == 0
+                            || (blackOverlay != null
+                                    && blackOverlay.getVisibility()
+                                            == View.VISIBLE)) {
+                        target.eraseColor(0xff000000);
+                        drawRecordHud(target);
+                        ok[0] = true;
+                        finishRecordCapture(gen);
+                        done.countDown();
+                        return;
+                    }
+                    PixelCopy.request(surfaceView, target,
+                            new PixelCopy.OnPixelCopyFinishedListener() {
+                                @Override
+                                public void onPixelCopyFinished(
+                                        int result) {
+                                    try {
+                                        if (result
+                                                != PixelCopy.SUCCESS) {
+                                            // No queued picture
+                                            // buffer (not linked /
+                                            // disarmed): record
+                                            // black + HUD, which
+                                            // is what is on screen.
+                                            recordCaptureFailures++;
+                                            target.eraseColor(
+                                                    0xff000000);
+                                        }
+                                        drawRecordHud(target);
+                                        ok[0] = true;
+                                    } catch (Exception ignored) {
+                                        ok[0] = false;
+                                    }
+                                    finishRecordCapture(gen);
+                                    done.countDown();
+                                }
+                            }, uiHandler);
+                } catch (Exception e) {
+                    try {
+                        target.eraseColor(0xff000000);
+                        drawRecordHud(target);
+                    } catch (Exception ignored) { }
+                    ok[0] = false;
+                    finishRecordCapture(gen);
+                    done.countDown();
+                }
+            }
+        });
+        try {
+            if (!done.await(150, TimeUnit.MILLISECONDS)) {
+                // PixelCopy is late; the recorder skips this
+                // frame and the in-flight guard above keeps
+                // the next request from racing the late write.
+                return false;
+            }
+        } catch (InterruptedException e) {
+            return false;
+        }
+        return ok[0];
+    }
+
+    private void finishRecordCapture(int gen) {
+        synchronized (recordCaptureLock) {
+            if (gen == recordCaptureGeneration) {
+                recordCaptureInFlight = false;
+            }
+        }
+    }
+
+    /** UI thread: draw HUD overlay + alarm banner onto the
+     *  captured picture, scaled from display to record size. */
+    private void drawRecordHud(Bitmap target) {
+        if (hudOverlay == null || hudOverlay.getWidth() == 0
+                || hudOverlay.getHeight() == 0) {
+            return;
+        }
+        Canvas canvas = new Canvas(target);
+        float scaleX = (float) target.getWidth()
+                / hudOverlay.getWidth();
+        float scaleY = (float) target.getHeight()
+                / hudOverlay.getHeight();
+        canvas.save();
+        canvas.scale(scaleX, scaleY);
+        hudOverlay.draw(canvas);
+        canvas.restore();
+        if (alarmView != null
+                && alarmView.getVisibility() == View.VISIBLE
+                && alarmView.getWidth() > 0) {
+            canvas.save();
+            canvas.translate(
+                    (alarmView.getLeft() - hudOverlay.getLeft())
+                            * scaleX,
+                    (alarmView.getTop() - hudOverlay.getTop())
+                            * scaleY);
+            canvas.scale(scaleX, scaleY);
+            alarmView.draw(canvas);
+            canvas.restore();
         }
     }
 
@@ -977,16 +1132,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         synchronized (pendingHud) {
             pendingHud.clear();
         }
-        currentHud = null;
         renderedPtsUs = 0;
         statHudPackets = 0;
         statHudErrors = 0;
         statHudSeq = 0;
         lastHudPacketMs = 0;
         statHud = "等待 HUD（眼鏡需 r113+）";
-        alarmBanner = hudAlarm.evaluate(null);
+        // Alarm state is UI-owned (Dot v17 review): evaluate
+        // and clear the drawn packet on the UI thread, not on
+        // the decoder thread that calls this.
         hudHandler.post(new Runnable() {
             @Override public void run() {
+                currentHud = null;
+                alarmBanner = hudAlarm.evaluate(null);
+                updateAlarmBanner();
                 if (hudOverlay != null) hudOverlay.clear();
             }
         });
@@ -1535,16 +1694,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (temporalId > statMaxTid) {
                         statMaxTid = temporalId;
                     }
-                    // v15 recording gets every received AU,
-                    // before temporal shedding / decoder-busy
-                    // drops: the file keeps full frame rate even
-                    // when the live view sheds render load.
-                    if (recorder != null) {
-                        recorder.offerVideo(data, keyframe,
-                                tsMode ? ptsUs
-                                        : System.nanoTime() / 1000,
-                                csd, videoWidth, videoHeight);
-                    }
+                    // v18 recording captures the displayed
+                    // picture + HUD (Mp4Recorder.FrameSource);
+                    // raw access units are no longer recorded,
+                    // so nothing here waits for a keyframe.
                     // Load shedding: temporal layers above the
                     // base can be dropped without breaking the
                     // base reference chain. LoadShedder latches
@@ -1941,7 +2094,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     recorder != null && recorder.isRecording()
                             ? statRecord + " " + (recorder.durationMs() / 1000)
                                     + "s " + (recorder.bytesWritten() / 1024)
-                                    + "KB"
+                                    + "KB 幀" + recorder.framesEncoded()
+                                    + " 擷取失敗"
+                                    + (recorder.captureFailures()
+                                            + recordCaptureFailures)
                             : statRecord,
                     lastError));
         }
@@ -2253,8 +2409,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // Recording first: a decoder-busy drop below must not
         // punch a hole in the recorded audio track.
         if (recorder != null) {
-            recorder.offerAudio(data, rawPtsUs, sampleRate, channels,
-                    csd0);
+            recorder.offerAudio(data, sampleRate, channels, csd0);
         }
         if (audioCodec == null || !audioCodecStarted
                 || sampleRate != audioSampleRate
@@ -2384,8 +2539,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     pillView.setText(String.format(Locale.US,
                             "●REC %d:%02d ", s / 60, s % 60) + first);
                     updateRecButton();
-                } else if (recorder != null && recorder.isWaiting()) {
-                    pillView.setText("●錄影待命 " + first);
+                } else if (recorder != null
+                        && recorder.isFinalizing()) {
+                    pillView.setText("●錄影存檔中 " + first);
                 } else {
                     pillView.setText("● " + first);
                 }

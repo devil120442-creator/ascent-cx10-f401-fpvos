@@ -37,15 +37,12 @@ mkdir -p "$WORK/test"
   test/HudPacketTest.java
 "$JAVA_HOME/bin/java" -cp "$WORK/test" HudPacketTest
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
-  src/com/cx10/usbstream/RecordTimeline.java test/RecordTimelineTest.java
-"$JAVA_HOME/bin/java" -cp "$WORK/test" RecordTimelineTest
+  src/com/cx10/usbstream/ScreenRecordClock.java \
+  test/ScreenRecordClockTest.java
+"$JAVA_HOME/bin/java" -cp "$WORK/test" ScreenRecordClockTest
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
   src/com/cx10/usbstream/HevcSps.java test/HevcSpsTest.java
 "$JAVA_HOME/bin/java" -cp "$WORK/test" HevcSpsTest
-"$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
-  src/com/cx10/usbstream/HevcAu.java \
-  src/com/cx10/usbstream/RecordTimeline.java test/HevcAuTest.java
-"$JAVA_HOME/bin/java" -cp "$WORK/test" HevcAuTest
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
   src/com/cx10/usbstream/HudData.java \
   src/com/cx10/usbstream/HudAlarm.java test/HudAlarmTest.java

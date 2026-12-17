@@ -2,45 +2,81 @@ package com.cx10.usbstream;
 
 import android.content.ContentValues;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.MediaMuxer;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLExt;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
+import android.opengl.GLUtils;
 import android.os.Build;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
+import android.os.SystemClock;
 import android.provider.MediaStore;
+import android.view.Surface;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * v15 tablet recorder: muxes the received H.265 access units
- * and AAC frames into an MP4 in Movies/CX10 without
- * re-encoding, so recording costs file I/O only and does not
- * compete with the low-latency decoder for CPU/GPU. HUD is not
- * burned in (same rule as the goggles: FPV picture only; HUD
- * state stays a live overlay). Trick/HUD post-composition is
- * the PC tool's job from the goggles recording.
+ * v18 tablet recorder: records what the tablet is actually
+ * showing -- the received picture with the HUD drawn on it --
+ * instead of muxing the raw received H.265 (v15-v17, no HUD,
+ * keyframe-gated start, forced reconnect to obtain one).
  *
- * Threading: samples are offered from the decoder thread and
- * must never block it (v11/v12 lesson: a stalled decoder
- * thread grows the receive queue to overflow). Offers only
- * enqueue; a writer thread owns MediaMuxer/MediaStore. If the
- * writer falls more than QUEUE_MAX_BYTES behind (slow storage),
- * recording stops with a visible error instead of stalling
- * the live picture: live view wins over the recording.
+ * User direction 2026-12-18: record the received picture plus
+ * the drawn HUD directly, without waiting for the aircraft to
+ * arm/unlock. So the button press starts the file clock
+ * immediately: MainActivity captures the SurfaceView picture
+ * (PixelCopy, scaled) and draws the same HudOverlayView (plus
+ * the alarm banner) onto a 1280x720 bitmap; this class
+ * encodes that bitmap at 30 fps through an OpenGL-rendered
+ * MediaCodec input surface (Canvas lockCanvas on an encoder
+ * surface is documented to possibly fail, and Xiaomi devices
+ * are reported to have hardware-canvas problems, so GL is the
+ * supported path) and muxes the received AAC microphone
+ * frames alongside when present.
  *
- * Segment rules (RecordTimeline): start at a keyframe, rebase
- * PTS, monotonic per track. A stream restart (reconnect /
- * replug, PTS epoch resets) or a format change finalizes the
- * current file and starts a new segment file at the next
- * keyframe while recording stays armed.
+ * No arm state, no stream keyframe and no reconnect are
+ * involved: before the air unit links (or while disarmed) the
+ * file simply contains the black/no-signal picture with
+ * whatever HUD is on screen, and it keeps recording across
+ * reconnects, mode changes and arm/disarm -- exactly what the
+ * spectator saw. The trade-off versus v15-v17 is deliberate:
+ * the file is a 720p30 H.264 composite (HUD burned in), not
+ * the full-rate raw H.265; the goggles recording remains the
+ * full-quality original. 720p30 caps the PixelCopy + GL
+ * upload + encode load so recording does not compete with the
+ * low-latency decoder that already runs near the Pad 5 limit
+ * (v11/v12 queue-overflow history).
+ *
+ * Threading: a capture thread paces frames, asks the
+ * FrameSource for a composited bitmap, renders it to the
+ * encoder and drains encoder output; a writer thread owns
+ * MediaMuxer/MediaStore; AAC is offered from the decoder
+ * thread. Offers only enqueue (bounded); if storage falls
+ * behind, recording stops with a visible reason instead of
+ * stalling the live picture.
  */
 public final class Mp4Recorder {
 
@@ -49,34 +85,47 @@ public final class Mp4Recorder {
         void onRecordState(String message);
     }
 
+    /** MainActivity: fill target with picture + HUD. Called on
+     *  the capture thread; must return false (frame skipped,
+     *  duration preserved by timestamps) rather than block. */
+    public interface FrameSource {
+        boolean capture(Bitmap target);
+    }
+
+    static final int WIDTH = 1280;
+    static final int HEIGHT = 720;
+    private static final int BIT_RATE = 8000000;
     private static final long QUEUE_MAX_BYTES = 16L * 1024 * 1024;
-    private static final long AUDIO_WAIT_MS = 2000;
+    // How long the muxer waits for a microphone format that is
+    // not known yet before starting video-only. The recording
+    // itself (frames, clock, REC banner) starts at once; only
+    // the MP4 track layout decision waits, and encoded samples
+    // are buffered meanwhile, so nothing is lost.
+    private static final long AUDIO_WAIT_MS = 700;
 
     private final Context context;
     private final Listener listener;
-    private final RecordTimeline timeline = new RecordTimeline();
+    private final FrameSource frameSource;
 
     // Guarded by this.
     private boolean wanted;
-    private boolean segmentActive;
-    // v16: when the current wait-for-keyframe began (arm or
-    // segment rollover) and when we last forced a reconnect
-    // to obtain one. Intra-refresh streams rarely emit a
-    // mid-stream keyframe, so waiting alone never starts.
-    private long waitStartMs;
-    private long lastForceReconnectMs;
-    private byte[] videoCsd;
-    private int videoWidth;
-    private int videoHeight;
-    private byte[] audioCsd;
-    private int audioRate;
-    private int audioChannels;
-    private int segmentCount;
+    private boolean finalizing;
+    private int generation;
+    private long startElapsedMs;
+    private long startNanoTime;
+    private long lastDurationMs;
     private String currentName = "-";
     private String state = "未錄影";
+    private int sessionAudioRate;
+    private int sessionAudioChannels;
+    private byte[] sessionAudioCsd;
+    private long lastAudioPtsUs = -1;
+    private boolean audioLayoutNoAudio;
+    private Thread captureThread;
 
     private volatile long bytesWritten;
-    private volatile long samplesWritten;
+    private volatile long framesEncoded;
+    private volatile long captureFailures;
 
     // Writer queue, guarded by queueLock.
     private final Object queueLock = new Object();
@@ -85,48 +134,81 @@ public final class Mp4Recorder {
     private Thread writerThread;
     private volatile boolean writerRunning = true;
 
+    private static final class StartEvent {
+        final int gen;
+        final String name;
+        final long audioDeadlineMs;
+        final int audioRate;
+        final int audioChannels;
+        final byte[] audioCsd; // null = not known yet
+        StartEvent(int gen, String name, long deadline,
+                   int rate, int ch, byte[] csd) {
+            this.gen = gen;
+            this.name = name;
+            this.audioDeadlineMs = deadline;
+            this.audioRate = rate;
+            this.audioChannels = ch;
+            this.audioCsd = csd;
+        }
+    }
+
+    private static final class AudioFormatEvent {
+        final int gen;
+        final int rate;
+        final int channels;
+        final byte[] csd;
+        AudioFormatEvent(int gen, int rate, int ch, byte[] csd) {
+            this.gen = gen;
+            this.rate = rate;
+            this.channels = ch;
+            this.csd = csd;
+        }
+    }
+
+    private static final class VideoFormatEvent {
+        final int gen;
+        final MediaFormat format;
+        VideoFormatEvent(int gen, MediaFormat format) {
+            this.gen = gen;
+            this.format = format;
+        }
+    }
+
     private static final class Sample {
+        final int gen;
         final boolean audio;
         final byte[] data;
         final long ptsUs;
-        final boolean keyframe;
-        Sample(boolean audio, byte[] data, long ptsUs, boolean key) {
+        final int flags;
+        Sample(int gen, boolean audio, byte[] data, long ptsUs,
+               int flags) {
+            this.gen = gen;
             this.audio = audio;
             this.data = data;
             this.ptsUs = ptsUs;
-            this.keyframe = key;
+            this.flags = flags;
         }
     }
 
-    private static final class StartSegment {
-        final String name;
-        final byte[] videoCsd;
-        final int width;
-        final int height;
-        final byte[] audioCsd; // null = video only
-        final int audioRate;
-        final int audioChannels;
-        StartSegment(String name, byte[] vCsd, int w, int h,
-                     byte[] aCsd, int rate, int ch) {
-            this.name = name;
-            this.videoCsd = vCsd;
-            this.width = w;
-            this.height = h;
-            this.audioCsd = aCsd;
-            this.audioRate = rate;
-            this.audioChannels = ch;
+    private static final class FinishEvent {
+        final int gen;
+        final String reason; // null = normal stop
+        FinishEvent(int gen, String reason) {
+            this.gen = gen;
+            this.reason = reason;
         }
     }
 
-    private static final Object STOP_SEGMENT = new Object();
     private static final Object POISON = new Object();
 
-    public Mp4Recorder(Context context, Listener listener) {
+    public Mp4Recorder(Context context, Listener listener,
+                       FrameSource frameSource) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+        this.frameSource = frameSource;
         writerThread = new Thread(new Runnable() {
             @Override public void run() { writerLoop(); }
-        }, "cx10-recorder");
+        }, "cx10-recorder-writer");
         writerThread.start();
     }
 
@@ -134,8 +216,24 @@ public final class Mp4Recorder {
         return wanted;
     }
 
+    /** True from the button press until stop/failure: the
+     *  file clock runs immediately, there is no armed/waiting
+     *  state any more. */
     public synchronized boolean isRecording() {
-        return segmentActive;
+        return wanted;
+    }
+
+    public synchronized boolean isFinalizing() {
+        return finalizing;
+    }
+
+    /** Kept for the status line: v18 never waits. */
+    public synchronized boolean isWaiting() {
+        return false;
+    }
+
+    public synchronized long waitingMs() {
+        return 0;
     }
 
     public synchronized String state() {
@@ -146,40 +244,26 @@ public final class Mp4Recorder {
         return currentName;
     }
 
-    /** Armed but no segment yet (waiting for a keyframe). */
-    public synchronized boolean isWaiting() {
-        return wanted && !segmentActive;
-    }
-
-    public synchronized long waitingMs() {
-        return isWaiting() && waitStartMs > 0
-                ? Math.max(0, System.currentTimeMillis() - waitStartMs)
-                : 0;
-    }
-
-    /** UI tick: true when a reconnect should be forced to get
-     *  a fresh keyframe (see RecordTimeline). */
-    public synchronized boolean shouldForceReconnect() {
-        long now = System.currentTimeMillis();
-        return RecordTimeline.shouldForceReconnect(wanted,
-                segmentActive, waitingMs(),
-                lastForceReconnectMs == 0
-                        ? Long.MAX_VALUE : now - lastForceReconnectMs);
-    }
-
-    public void noteForcedReconnect() {
-        synchronized (this) {
-            lastForceReconnectMs = System.currentTimeMillis();
-        }
-        setState("錄影待命：重連取 keyframe…");
-    }
-
     public long durationMs() {
-        return Math.max(0, timeline.durationUs() / 1000);
+        synchronized (this) {
+            if (wanted || finalizing) {
+                return Math.max(0, SystemClock.elapsedRealtime()
+                        - startElapsedMs);
+            }
+            return lastDurationMs;
+        }
     }
 
     public long bytesWritten() {
         return bytesWritten;
+    }
+
+    public long framesEncoded() {
+        return framesEncoded;
+    }
+
+    public long captureFailures() {
+        return captureFailures;
     }
 
     private void setState(String message) {
@@ -189,41 +273,96 @@ public final class Mp4Recorder {
         if (listener != null) listener.onRecordState(message);
     }
 
-    /** UI thread: arm recording; starts at the next keyframe. */
-    public void start() {
+    /**
+     * UI thread: start recording the displayed picture + HUD
+     * right now. knownAudio* describe the microphone format if
+     * audio has already been received (rate/channels/csd0), so
+     * the MP4 can carry the audio track from the first frame;
+     * pass 0/0/null when unknown -- audio arriving within
+     * AUDIO_WAIT_MS still joins the file, later audio is
+     * dropped for this file and the state line says 無聲.
+     */
+    public void start(int knownAudioRate, int knownAudioChannels,
+                      byte[] knownAudioCsd) {
+        final int gen;
+        final String name;
+        final long startMs;
+        final long startNs;
+        final int snapAudioRate;
+        final int snapAudioChannels;
+        final byte[] snapAudioCsd;
         synchronized (this) {
             if (wanted) return;
+            if (finalizing) {
+                setState("上一段錄影存檔中，稍後再按錄影");
+                return;
+            }
             wanted = true;
-            waitStartMs = System.currentTimeMillis();
-            segmentCount = 0;
+            generation++;
+            gen = generation;
+            startElapsedMs = SystemClock.elapsedRealtime();
+            startNanoTime = System.nanoTime();
+            startMs = startElapsedMs;
+            startNs = startNanoTime;
+            lastDurationMs = 0;
+            bytesWritten = 0;
+            framesEncoded = 0;
+            captureFailures = 0;
+            lastAudioPtsUs = -1;
+            audioLayoutNoAudio = false;
+            if (knownAudioRate > 0 && knownAudioChannels > 0
+                    && knownAudioCsd != null) {
+                sessionAudioRate = knownAudioRate;
+                sessionAudioChannels = knownAudioChannels;
+                sessionAudioCsd = knownAudioCsd.clone();
+            } else {
+                sessionAudioRate = 0;
+                sessionAudioChannels = 0;
+                sessionAudioCsd = null;
+            }
+            currentName = makeName();
+            name = currentName;
+            snapAudioRate = sessionAudioRate;
+            snapAudioChannels = sessionAudioChannels;
+            snapAudioCsd = sessionAudioCsd != null
+                    ? sessionAudioCsd.clone() : null;
         }
-        setState("錄影待命（等 keyframe）");
+        enqueue(new StartEvent(gen, name,
+                startMs + AUDIO_WAIT_MS,
+                snapAudioRate, snapAudioChannels,
+                snapAudioCsd), 0);
+        captureThread = new Thread(new Runnable() {
+            @Override public void run() {
+                captureLoop(gen, startMs, startNs);
+            }
+        }, "cx10-recorder-capture");
+        captureThread.start();
+        setState("錄影中（畫面+HUD）" + name
+                + (snapAudioCsd != null
+                        ? "（含聲音）" : "（等聲音/無聲）"));
     }
 
-    /** UI thread: stop and finalize the current file. */
+    /** UI thread: stop and finalize the file. */
     public void stop() {
-        boolean wasActive;
         synchronized (this) {
             if (!wanted) return;
             wanted = false;
-            wasActive = segmentActive;
-            segmentActive = false;
-            timeline.reset();
-            waitStartMs = 0;
+            finalizing = true;
+            lastDurationMs = Math.max(0,
+                    SystemClock.elapsedRealtime() - startElapsedMs);
         }
-        if (wasActive) {
-            enqueue(STOP_SEGMENT, 0);
-            setState("錄影存檔中…");
-        } else {
-            // v15 said just "未錄影" here, hiding that the
-            // recording never started and nothing was saved.
-            setState("錄影取消（未等到 keyframe，未存檔）");
-        }
+        setState("錄影存檔中…");
     }
 
-    /** Activity teardown: finalize, then end the writer. */
+    /** Activity teardown: finalize, then end both threads. */
     public void close() {
         stop();
+        Thread cap;
+        synchronized (this) { cap = captureThread; }
+        if (cap != null && cap != Thread.currentThread()) {
+            try { cap.join(4000); }
+            catch (InterruptedException ignored) { }
+        }
         enqueue(POISON, 0);
         writerRunning = false;
         if (writerThread != null
@@ -243,337 +382,826 @@ public final class Mp4Recorder {
         }
     }
 
-    private void failRecording(String reason) {
-        synchronized (this) {
-            wanted = false;
-            if (segmentActive) {
-                segmentActive = false;
-                enqueue(STOP_SEGMENT, 0);
+    private boolean enqueuePair(Object first, Object second,
+                                long secondBytes) {
+        synchronized (queueLock) {
+            if (queueBytes + secondBytes > QUEUE_MAX_BYTES) {
+                return false;
             }
-            timeline.reset();
+            if (first != null) queue.add(first);
+            queue.add(second);
+            queueBytes += secondBytes;
+            queueLock.notify();
+            return true;
+        }
+    }
+
+    /** Writer: MP4 track layout is fixed; late audio after a
+     *  video-only start is dropped instead of claiming sound. */
+    private void noteMuxerStarted(boolean hasAudio) {
+        synchronized (this) {
+            if (!hasAudio) audioLayoutNoAudio = true;
+        }
+    }
+
+    /** Stop recording because something failed; the capture
+     *  thread still finalizes whatever was encoded so a
+     *  partial file is saved when possible, and the reason
+     *  stays visible instead of a silent missing file. */
+    private void failRecording(int gen, String reason) {
+        synchronized (this) {
+            if (gen != generation) return;
+            if (!wanted && !finalizing) return;
+            wanted = false;
+            finalizing = true;
+            // The capture thread notices wanted=false, drains
+            // the encoder and enqueues FinishEvent with this
+            // reason attached.
+            pendingFailReason = reason;
+            lastDurationMs = Math.max(0,
+                    SystemClock.elapsedRealtime() - startElapsedMs);
         }
         setState("錄影停止：" + reason);
     }
 
-    /**
-     * Decoder thread: offer one video access unit. Format
-     * arguments may be null/0 until known; they are remembered
-     * so arming later can start without waiting for a change.
-     */
-    public void offerVideo(byte[] au, boolean keyframe, long rawPtsUs,
-                           byte[] csd, int width, int height) {
-        StartSegment start = null;
-        Sample sample = null;
-        boolean finalizeFirst = false;
-        synchronized (this) {
-            boolean formatChanged = false;
-            if (csd != null && width > 0 && height > 0) {
-                if (videoCsd == null
-                        || !java.util.Arrays.equals(videoCsd, csd)
-                        || videoWidth != width || videoHeight != height) {
-                    formatChanged = segmentActive;
-                    videoCsd = csd.clone();
-                    videoWidth = width;
-                    videoHeight = height;
-                }
-            }
-            if (!wanted) return;
-            if (segmentActive && (formatChanged
-                    || timeline.isRestart(rawPtsUs))) {
-                // Reconnect / mode change: close this file and
-                // roll into a new segment at the next keyframe.
-                segmentActive = false;
-                timeline.reset();
-                waitStartMs = System.currentTimeMillis();
-                finalizeFirst = true;
-            }
-            if (!segmentActive) {
-                if (!keyframe || videoCsd == null) return;
-                if (audioCsd == null
-                        && System.currentTimeMillis() - waitStartMs
-                                < AUDIO_WAIT_MS) {
-                    // Give the microphone track a short chance to
-                    // appear so the MP4 has sound; after the wait
-                    // record video-only (Lite has no microphone
-                    // and must not block recording forever).
-                    // v16: measured from arming, not from the
-                    // first keyframe: v15 restarted the wait at
-                    // every keyframe check, so a keyframe could
-                    // be skipped and the next one might be a
-                    // whole intra-refresh cycle away (or never).
-                    return;
-                }
-                segmentCount++;
-                currentName = makeName(segmentCount);
-                start = new StartSegment(currentName, videoCsd.clone(),
-                        videoWidth, videoHeight,
-                        audioCsd != null ? audioCsd.clone() : null,
-                        audioRate, audioChannels);
-                segmentActive = true;
-                bytesWritten = 0;
-                samplesWritten = 0;
-            }
-            long pts = timeline.videoPts(rawPtsUs, keyframe);
-            if (pts < 0) return;
-            sample = new Sample(false,
-                    HevcAu.forMuxer(au, videoCsd, keyframe),
-                    pts, keyframe);
-        }
-        if (finalizeFirst) enqueue(STOP_SEGMENT, 0);
-        if (start != null) {
-            enqueue(start, 0);
-            setState("錄影中 " + start.name
-                    + (start.audioCsd != null ? "（含聲音）" : "（無聲）"));
-        }
-        if (sample != null && !enqueue(sample, sample.data.length)) {
-            failRecording("儲存跟不上（佇列滿），直播優先");
-        }
-    }
+    private String pendingFailReason;
 
-    /** Decoder thread: offer one raw AAC frame. */
-    public void offerAudio(byte[] aac, long rawPtsUs, int sampleRate,
+    /**
+     * Decoder thread: offer one raw AAC frame. Stamped by
+     * arrival elapsed time on the recording clock -- the same
+     * clock the picture is captured on -- so sound stays with
+     * the displayed picture without depending on stream PTS
+     * epochs across reconnects.
+     */
+    public void offerAudio(byte[] aac, int sampleRate,
                            int channels, byte[] csd0) {
         Sample sample = null;
-        boolean finalizeFirst = false;
+        AudioFormatEvent formatEvent = null;
         synchronized (this) {
-            boolean formatChanged = false;
-            if (csd0 != null && sampleRate > 0 && channels > 0) {
-                if (audioCsd == null
-                        || !java.util.Arrays.equals(audioCsd, csd0)
-                        || audioRate != sampleRate
-                        || audioChannels != channels) {
-                    formatChanged = segmentActive;
-                    audioCsd = csd0.clone();
-                    audioRate = sampleRate;
-                    audioChannels = channels;
+            if (!wanted || audioLayoutNoAudio) return;
+            if (sessionAudioCsd == null) {
+                if (sampleRate <= 0 || channels <= 0
+                        || csd0 == null) {
+                    return;
                 }
+                sessionAudioRate = sampleRate;
+                sessionAudioChannels = channels;
+                sessionAudioCsd = csd0.clone();
+                formatEvent = new AudioFormatEvent(generation,
+                        sampleRate, channels, csd0.clone());
+            } else if (sampleRate != sessionAudioRate
+                    || channels != sessionAudioChannels
+                    || !Arrays.equals(sessionAudioCsd, csd0)) {
+                // Microphone format changed mid-file: the MP4
+                // track layout is fixed, so drop the new-format
+                // audio instead of segmenting the picture file.
+                return;
             }
-            if (!wanted || !segmentActive) return;
-            if (formatChanged) {
-                segmentActive = false;
-                timeline.reset();
-                waitStartMs = System.currentTimeMillis();
-                finalizeFirst = true;
-            } else {
-                long pts = timeline.audioPts(rawPtsUs);
-                if (pts < 0) return;
-                sample = new Sample(true, aac, pts, false);
-            }
+            long elapsedUs = (SystemClock.elapsedRealtime()
+                    - startElapsedMs) * 1000;
+            long pts = ScreenRecordClock.audioPtsUs(elapsedUs,
+                    lastAudioPtsUs, sessionAudioRate);
+            lastAudioPtsUs = pts;
+            sample = new Sample(generation, true, aac.clone(),
+                    pts, 0);
         }
-        if (finalizeFirst) {
-            enqueue(STOP_SEGMENT, 0);
-            setState("錄影分段（音訊格式變更，等 keyframe）");
+        if (!enqueuePair(formatEvent, sample,
+                sample.data.length)) {
+            failRecording(sample.gen, "儲存跟不上（佇列滿），直播優先");
+            return;
         }
-        if (sample != null && !enqueue(sample, sample.data.length)) {
-            failRecording("儲存跟不上（佇列滿），直播優先");
+        if (formatEvent != null) {
+            setState("錄影中（畫面+HUD，含聲音）" + currentName());
         }
     }
 
-    private String makeName(int segment) {
+    private String makeName() {
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss",
                 Locale.US).format(new Date());
-        return "CX10_" + stamp + (segment > 1 ? "_" + segment : "")
-                + ".mp4";
+        return "CX10_" + stamp + ".mp4";
+    }
+
+    // ---- Capture thread: pace, composite, encode -------------------------
+
+    private void captureLoop(int gen, long startMs, long startNs) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+        MediaCodec encoder = null;
+        Surface inputSurface = null;
+        GlSurface gl = null;
+        Bitmap bitmap = null;
+        String failReason = null;
+        try {
+            MediaFormat format = MediaFormat.createVideoFormat(
+                    MediaFormat.MIMETYPE_VIDEO_AVC, WIDTH, HEIGHT);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE,
+                    ScreenRecordClock.FPS);
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            encoder = MediaCodec.createEncoderByType(
+                    MediaFormat.MIMETYPE_VIDEO_AVC);
+            encoder.configure(format, null, null,
+                    MediaCodec.CONFIGURE_FLAG_ENCODE);
+            inputSurface = encoder.createInputSurface();
+            gl = new GlSurface(inputSurface);
+            encoder.start();
+            bitmap = Bitmap.createBitmap(WIDTH, HEIGHT,
+                    Bitmap.Config.ARGB_8888);
+
+            long lastFrameIndex = -1;
+            boolean firstFrame = true;
+            while (firstFrame || isWanted()) {
+                long elapsedMs = SystemClock.elapsedRealtime()
+                        - startMs;
+                long frameIndex =
+                        ScreenRecordClock.frameIndexForElapsedMs(
+                                elapsedMs);
+                if (!firstFrame && frameIndex <= lastFrameIndex) {
+                    // Pace to 30 fps; drain while waiting so
+                    // encoder output never backs up.
+                    drainEncoder(gen, encoder, false);
+                    sleepQuietly(4);
+                    continue;
+                }
+                if (!frameSource.capture(bitmap)) {
+                    captureFailures++;
+                    drainEncoder(gen, encoder, false);
+                    if (!isWanted()) break;
+                    sleepQuietly(4);
+                    continue;
+                }
+                long ptsUs =
+                        ScreenRecordClock.framePtsUs(frameIndex);
+                gl.drawBitmap(bitmap, startNs + ptsUs * 1000);
+                framesEncoded++;
+                lastFrameIndex = frameIndex;
+                firstFrame = false;
+                drainEncoder(gen, encoder, false);
+            }
+            // End of stream: flush the encoder so the last
+            // frames land in the file.
+            try {
+                encoder.signalEndOfInputStream();
+            } catch (Exception ignored) { }
+            drainEncoder(gen, encoder, true);
+        } catch (Exception e) {
+            failReason = "編碼失敗：" + e.getClass().getSimpleName()
+                    + (e.getMessage() != null
+                            ? " " + e.getMessage() : "");
+        } finally {
+            if (bitmap != null) bitmap.recycle();
+            if (gl != null) gl.release();
+            if (inputSurface != null) inputSurface.release();
+            if (encoder != null) {
+                try { encoder.stop(); } catch (Exception ignored) { }
+                try { encoder.release(); } catch (Exception ignored) { }
+            }
+            String reason = failReason;
+            synchronized (this) {
+                if (reason == null && gen == generation) {
+                    reason = pendingFailReason;
+                }
+                if (gen == generation) pendingFailReason = null;
+                if (gen == generation && wanted) {
+                    // Encoder died while still wanted (setup
+                    // failure): move to finalizing so the UI
+                    // does not sit in REC forever.
+                    wanted = false;
+                    finalizing = true;
+                    lastDurationMs = Math.max(0,
+                            SystemClock.elapsedRealtime()
+                                    - startElapsedMs);
+                }
+            }
+            enqueue(new FinishEvent(gen, reason), 0);
+        }
+    }
+
+    private void sleepQuietly(long ms) {
+        try { Thread.sleep(ms); }
+        catch (InterruptedException ignored) { }
+    }
+
+    /** Drain encoder output into the writer queue. With
+     *  endOfStream, wait (bounded) for the EOS sample. */
+    private void drainEncoder(int gen, MediaCodec encoder,
+                              boolean endOfStream) {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long deadline = SystemClock.elapsedRealtime() + 3000;
+        while (true) {
+            int idx;
+            try {
+                idx = encoder.dequeueOutputBuffer(info,
+                        endOfStream ? 10000 : 0);
+            } catch (Exception e) {
+                return;
+            }
+            if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                enqueue(new VideoFormatEvent(gen,
+                        encoder.getOutputFormat()), 0);
+                continue;
+            }
+            if (idx < 0) {
+                if (endOfStream
+                        && SystemClock.elapsedRealtime() < deadline) {
+                    continue;
+                }
+                return;
+            }
+            try {
+                if ((info.flags
+                        & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                        && info.size > 0) {
+                    ByteBuffer buf = encoder.getOutputBuffer(idx);
+                    if (buf != null) {
+                        buf.position(info.offset);
+                        buf.limit(info.offset + info.size);
+                        byte[] data = new byte[info.size];
+                        buf.get(data);
+                        Sample sample = new Sample(gen, false, data,
+                                info.presentationTimeUs, info.flags);
+                        if (!enqueue(sample, data.length)) {
+                            failRecording(gen,
+                                    "儲存跟不上（佇列滿），直播優先");
+                        }
+                    }
+                }
+            } finally {
+                try {
+                    encoder.releaseOutputBuffer(idx, false);
+                } catch (Exception ignored) { }
+            }
+            if ((info.flags
+                    & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                return;
+            }
+        }
     }
 
     // ---- Writer thread: owns MediaMuxer + output -------------------------
 
     private void writerLoop() {
-        MediaMuxer muxer = null;
-        ParcelFileDescriptor pfd = null;
-        Uri pendingUri = null;
-        File outFile = null;
-        String outName = null;
-        int videoTrack = -1;
-        int audioTrack = -1;
-        long segmentSamples = 0;
+        WriterSession session = null;
         while (true) {
-            Object item;
+            Object item = null;
             synchronized (queueLock) {
+                long waitUntil = SystemClock.elapsedRealtime() + 100;
                 while (queue.isEmpty()) {
                     if (!writerRunning) return;
-                    try { queueLock.wait(200); }
+                    long remain = waitUntil
+                            - SystemClock.elapsedRealtime();
+                    if (remain <= 0) break;
+                    try { queueLock.wait(remain); }
                     catch (InterruptedException ignored) { }
                 }
-                item = queue.poll();
-                if (item instanceof Sample) {
-                    queueBytes -= ((Sample) item).data.length;
+                if (!queue.isEmpty()) {
+                    item = queue.poll();
+                    if (item instanceof Sample) {
+                        queueBytes -= ((Sample) item).data.length;
+                    }
                 }
             }
             try {
                 if (item == POISON) {
-                    // Finalize anything still open, then exit.
-                    if (muxer != null) {
-                        finishSegment(muxer, pfd, pendingUri, outFile,
-                                outName, segmentSamples);
+                    if (session != null) {
+                        session.finish(null);
+                        session = null;
                     }
                     return;
-                } else if (item instanceof StartSegment) {
-                    if (muxer != null) { // safety: close previous
-                        finishSegment(muxer, pfd, pendingUri, outFile,
-                                outName, segmentSamples);
-                        muxer = null; pfd = null; pendingUri = null;
-                        outFile = null;
+                } else if (item instanceof StartEvent) {
+                    if (session != null) {
+                        // Safety: never leak a previous file.
+                        session.finish(null);
                     }
-                    StartSegment s = (StartSegment) item;
-                    outName = s.name;
-                    segmentSamples = 0;
-                    MediaFormat vf = MediaFormat.createVideoFormat(
-                            MediaFormat.MIMETYPE_VIDEO_HEVC,
-                            s.width, s.height);
-                    vf.setByteBuffer("csd-0", ByteBuffer.wrap(s.videoCsd));
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        ContentValues values = new ContentValues();
-                        values.put(MediaStore.Video.Media.DISPLAY_NAME,
-                                s.name);
-                        values.put(MediaStore.Video.Media.MIME_TYPE,
-                                "video/mp4");
-                        values.put(MediaStore.Video.Media.RELATIVE_PATH,
-                                Environment.DIRECTORY_MOVIES + "/CX10");
-                        values.put(MediaStore.Video.Media.IS_PENDING, 1);
-                        pendingUri = context.getContentResolver().insert(
-                                MediaStore.Video.Media
-                                        .EXTERNAL_CONTENT_URI, values);
-                        if (pendingUri == null) {
-                            throw new IllegalStateException(
-                                    "MediaStore 建立檔案失敗");
-                        }
-                        pfd = context.getContentResolver()
-                                .openFileDescriptor(pendingUri, "w");
-                        if (pfd == null) {
-                            throw new IllegalStateException(
-                                    "開啟錄影檔失敗");
-                        }
-                        muxer = new MediaMuxer(pfd.getFileDescriptor(),
-                                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-                    } else {
-                        File dir = new File(context.getExternalFilesDir(
-                                Environment.DIRECTORY_MOVIES), "CX10");
-                        if (!dir.exists()) dir.mkdirs();
-                        outFile = new File(dir, s.name);
-                        muxer = new MediaMuxer(outFile.getAbsolutePath(),
-                                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                    session = new WriterSession((StartEvent) item);
+                } else if (session == null) {
+                    // Stale event from a finished session.
+                    continue;
+                } else if (item instanceof VideoFormatEvent) {
+                    VideoFormatEvent e = (VideoFormatEvent) item;
+                    if (e.gen == session.gen) {
+                        session.videoFormat = e.format;
                     }
-                    videoTrack = muxer.addTrack(vf);
-                    audioTrack = -1;
-                    if (s.audioCsd != null) {
-                        MediaFormat af = MediaFormat.createAudioFormat(
-                                MediaFormat.MIMETYPE_AUDIO_AAC,
-                                s.audioRate, s.audioChannels);
-                        af.setByteBuffer("csd-0",
-                                ByteBuffer.wrap(s.audioCsd));
-                        af.setInteger(MediaFormat.KEY_AAC_PROFILE, 2);
-                        audioTrack = muxer.addTrack(af);
+                } else if (item instanceof AudioFormatEvent) {
+                    AudioFormatEvent e = (AudioFormatEvent) item;
+                    if (e.gen == session.gen
+                            && !session.muxerStarted) {
+                        session.audioRate = e.rate;
+                        session.audioChannels = e.channels;
+                        session.audioCsd = e.csd;
                     }
-                    muxer.start();
                 } else if (item instanceof Sample) {
-                    if (muxer == null) continue; // start failed/dropped
-                    Sample sample = (Sample) item;
-                    int track = sample.audio ? audioTrack : videoTrack;
-                    if (track < 0) continue;
-                    MediaCodec.BufferInfo info =
-                            new MediaCodec.BufferInfo();
-                    info.offset = 0;
-                    info.size = sample.data.length;
-                    info.presentationTimeUs = sample.ptsUs;
-                    info.flags = sample.keyframe
-                            ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                    muxer.writeSampleData(track,
-                            ByteBuffer.wrap(sample.data), info);
-                    segmentSamples++;
-                    samplesWritten++;
-                    bytesWritten += sample.data.length;
-                } else if (item == STOP_SEGMENT) {
-                    if (muxer != null) {
-                        finishSegment(muxer, pfd, pendingUri, outFile,
-                                outName, segmentSamples);
-                        muxer = null; pfd = null; pendingUri = null;
-                        outFile = null; outName = null;
-                        videoTrack = -1; audioTrack = -1;
-                        segmentSamples = 0;
+                    Sample s = (Sample) item;
+                    if (s.gen == session.gen && !session.failed) {
+                        session.offer(s);
                     }
+                } else if (item instanceof FinishEvent) {
+                    FinishEvent e = (FinishEvent) item;
+                    if (e.gen == session.gen) {
+                        session.finish(e.reason);
+                        session = null;
+                        noteFinished();
+                    }
+                }
+                if (session != null && !session.failed) {
+                    session.maybeStartMuxer(false);
                 }
             } catch (Exception e) {
-                // A muxer/storage failure stops this segment and
-                // disarms recording; the live picture is untouched
-                // and the reason is shown, never silent.
-                try {
-                    if (muxer != null) muxer.release();
-                } catch (Exception ignored) { }
-                try {
-                    if (pfd != null) pfd.close();
-                } catch (Exception ignored) { }
-                if (pendingUri != null) {
-                    try {
-                        context.getContentResolver().delete(
-                                pendingUri, null, null);
-                    } catch (Exception ignored) { }
-                }
-                muxer = null; pfd = null; pendingUri = null;
-                outFile = null;
-                synchronized (this) {
-                    wanted = false;
-                    segmentActive = false;
-                    timeline.reset();
-                }
-                setState("錄影失敗：" + e.getClass().getSimpleName()
+                String reason = "錄影失敗："
+                        + e.getClass().getSimpleName()
                         + (e.getMessage() != null
-                                ? " " + e.getMessage() : ""));
+                                ? " " + e.getMessage() : "");
+                if (session != null) {
+                    session.abort();
+                    if (!session.finishSeen) {
+                        // Keep the session shell so the coming
+                        // FinishEvent still resets the UI state;
+                        // samples are dropped meanwhile.
+                        session.failed = true;
+                        failRecording(session.gen, reason);
+                    } else {
+                        session = null;
+                        noteFinished();
+                    }
+                }
+                setState(reason);
             }
         }
     }
 
-    private void finishSegment(MediaMuxer muxer,
-                               ParcelFileDescriptor pfd, Uri pendingUri,
-                               File outFile, String outName,
-                               long segmentSamples) {
-        boolean ok = false;
-        try {
-            if (segmentSamples > 0) {
-                muxer.stop();
-                ok = true;
-            }
-        } catch (Exception ignored) {
-            ok = false;
+    private void noteFinished() {
+        synchronized (this) {
+            finalizing = false;
         }
-        try { muxer.release(); } catch (Exception ignored) { }
-        try {
-            if (pfd != null) pfd.close();
-        } catch (Exception ignored) { }
-        if (pendingUri != null) {
-            if (ok) {
+        if (listener != null) listener.onRecordState(state());
+    }
+
+    /** Writer-thread-only state for one recording file. */
+    private final class WriterSession {
+        final int gen;
+        final String name;
+        final long audioDeadlineMs;
+        MediaFormat videoFormat;
+        int audioRate;
+        int audioChannels;
+        byte[] audioCsd;
+        MediaMuxer muxer;
+        ParcelFileDescriptor pfd;
+        Uri pendingUri;
+        File outFile;
+        int videoTrack = -1;
+        int audioTrack = -1;
+        boolean muxerStarted;
+        boolean failed;
+        boolean finishSeen;
+        long videoSamples;
+        long audioSamples;
+        long firstVideoPtsUs = -1;
+        long lastVideoPtsUs = -1;
+        long lastAudioPtsUs = -1;
+        final List<Sample> buffered = new ArrayList<>();
+        long bufferedBytes;
+
+        WriterSession(StartEvent e) {
+            gen = e.gen;
+            name = e.name;
+            audioDeadlineMs = e.audioDeadlineMs;
+            audioRate = e.audioRate;
+            audioChannels = e.audioChannels;
+            audioCsd = e.audioCsd;
+        }
+
+        void offer(Sample s) throws IOException {
+            if (muxerStarted) {
+                write(s);
+                return;
+            }
+            buffered.add(s);
+            bufferedBytes += s.data.length;
+            if (bufferedBytes > QUEUE_MAX_BYTES) {
+                throw new IOException("儲存跟不上（緩衝滿），直播優先");
+            }
+        }
+
+        void maybeStartMuxer(boolean finishing) throws IOException {
+            if (muxerStarted || failed) return;
+            boolean ready = ScreenRecordClock.muxerReady(
+                    videoFormat != null, audioCsd != null,
+                    SystemClock.elapsedRealtime(),
+                    audioDeadlineMs, finishing);
+            if (!ready) return;
+            startMuxer();
+            List<Sample> flush = new ArrayList<>(buffered);
+            buffered.clear();
+            bufferedBytes = 0;
+            for (Sample s : flush) write(s);
+            if (audioCsd == null && isWanted()) {
+                setState("錄影中（畫面+HUD，無聲）" + name);
+            }
+        }
+
+        private void startMuxer() throws IOException {
+            if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues values = new ContentValues();
-                values.put(MediaStore.Video.Media.IS_PENDING, 0);
-                try {
-                    context.getContentResolver().update(
-                            pendingUri, values, null, null);
-                } catch (Exception ignored) { }
+                values.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+                values.put(MediaStore.Video.Media.MIME_TYPE,
+                        "video/mp4");
+                values.put(MediaStore.Video.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_MOVIES + "/CX10");
+                values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                pendingUri = context.getContentResolver().insert(
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        values);
+                if (pendingUri == null) {
+                    throw new IOException("MediaStore 建立檔案失敗");
+                }
+                pfd = context.getContentResolver()
+                        .openFileDescriptor(pendingUri, "w");
+                if (pfd == null) {
+                    throw new IOException("開啟錄影檔失敗");
+                }
+                muxer = new MediaMuxer(pfd.getFileDescriptor(),
+                        MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             } else {
-                try {
-                    context.getContentResolver().delete(
-                            pendingUri, null, null);
-                } catch (Exception ignored) { }
+                File dir = new File(context.getExternalFilesDir(
+                        Environment.DIRECTORY_MOVIES), "CX10");
+                if (!dir.exists()) dir.mkdirs();
+                outFile = new File(dir, name);
+                muxer = new MediaMuxer(outFile.getAbsolutePath(),
+                        MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             }
+            videoTrack = muxer.addTrack(videoFormat);
+            audioTrack = -1;
+            if (audioCsd != null) {
+                MediaFormat af = MediaFormat.createAudioFormat(
+                        MediaFormat.MIMETYPE_AUDIO_AAC,
+                        audioRate, audioChannels);
+                af.setByteBuffer("csd-0",
+                        ByteBuffer.wrap(audioCsd));
+                af.setInteger(MediaFormat.KEY_AAC_PROFILE, 2);
+                audioTrack = muxer.addTrack(af);
+            }
+            muxer.start();
+            muxerStarted = true;
+            noteMuxerStarted(audioTrack >= 0);
         }
-        if (outFile != null) {
+
+        private void write(Sample s) {
+            int track = s.audio ? audioTrack : videoTrack;
+            if (track < 0) return; // audio arrived after layout
+            long pts = s.ptsUs;
+            if (s.audio) {
+                if (pts <= lastAudioPtsUs) pts = lastAudioPtsUs + 1;
+                lastAudioPtsUs = pts;
+                audioSamples++;
+            } else {
+                // Encoder PTS are on the nanoTime epoch (GL
+                // presentation time); rebase to the file clock.
+                if (firstVideoPtsUs < 0) firstVideoPtsUs = pts;
+                pts -= firstVideoPtsUs;
+                if (pts < 0) pts = 0;
+                if (pts <= lastVideoPtsUs && videoSamples > 0) {
+                    pts = lastVideoPtsUs + 1;
+                }
+                lastVideoPtsUs = pts;
+                videoSamples++;
+            }
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            info.offset = 0;
+            info.size = s.data.length;
+            info.presentationTimeUs = pts;
+            info.flags = s.flags
+                    & ~MediaCodec.BUFFER_FLAG_END_OF_STREAM;
+            muxer.writeSampleData(track,
+                    ByteBuffer.wrap(s.data), info);
+            bytesWritten += s.data.length;
+        }
+
+        void finish(String reason) {
+            finishSeen = true;
+            boolean ok = false;
+            try {
+                if (!failed) {
+                    maybeStartMuxer(true);
+                }
+                if (muxerStarted && videoSamples > 0) {
+                    muxer.stop();
+                    ok = true;
+                }
+            } catch (Exception ignored) {
+                ok = false;
+            }
+            ok = cleanup(ok);
             if (ok) {
-                MediaScannerConnection.scanFile(context,
-                        new String[]{outFile.getAbsolutePath()},
-                        new String[]{"video/mp4"}, null);
+                setState(reason != null
+                        ? reason + "（已存部分 Movies/CX10/"
+                                + name + "）"
+                        : "錄影已存 Movies/CX10/" + name
+                                + "（畫面+HUD"
+                                + (audioSamples > 0
+                                        ? "，含聲音" : "，無聲")
+                                + "）");
+            } else if (reason != null) {
+                setState(reason + "（未存檔）");
+            } else if (videoSamples == 0) {
+                setState("錄影未存檔（無畫面樣本）");
             } else {
-                outFile.delete();
+                setState("錄影存檔失敗（檔案已移除）");
             }
         }
-        if (ok) {
-            // Segment rollover keeps recording armed; do not let
-            // the saved message hide that the next file is live.
-            setState(isWanted()
-                    ? "錄影已存 Movies/CX10/" + outName + "，續錄中"
-                    : "錄影已存 Movies/CX10/" + outName);
-        } else if (segmentSamples == 0) {
-            setState("錄影未存檔（無畫面樣本）");
-        } else {
-            setState("錄影存檔失敗（檔案已移除）");
+
+        void abort() {
+            cleanup(false);
+            buffered.clear();
+            bufferedBytes = 0;
+        }
+
+        private boolean cleanup(boolean ok) {
+            if (muxer != null) {
+                try { muxer.release(); } catch (Exception ignored) { }
+                muxer = null;
+            }
+            muxerStarted = false;
+            if (pfd != null) {
+                try { pfd.close(); } catch (Exception ignored) { }
+                pfd = null;
+            }
+            if (pendingUri != null) {
+                boolean published = false;
+                if (ok) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Video.Media.IS_PENDING, 0);
+                    try {
+                        published = context.getContentResolver()
+                                .update(pendingUri, values,
+                                        null, null) == 1;
+                    } catch (Exception ignored) { }
+                }
+                if (!published) {
+                    // A file stuck pending is invisible in the
+                    // gallery; delete it rather than reporting
+                    // a save the user cannot find. finish()
+                    // already chose its message from ok, so
+                    // correct it here when publish failed.
+                    try {
+                        context.getContentResolver().delete(
+                                pendingUri, null, null);
+                    } catch (Exception ignored) { }
+                    if (ok) ok = false; // publish failed
+                }
+                pendingUri = null;
+            }
+            if (outFile != null) {
+                if (ok) {
+                    MediaScannerConnection.scanFile(context,
+                            new String[]{outFile.getAbsolutePath()},
+                            new String[]{"video/mp4"}, null);
+                } else {
+                    outFile.delete();
+                }
+                outFile = null;
+            }
+            return ok;
+        }
+    }
+
+    // ---- OpenGL rendering into the encoder input surface -----------------
+    //
+    // The encoder surface must be rendered with a
+    // hardware-accelerated API (MediaCodec docs: lockCanvas
+    // may fail or produce unexpected results), so the
+    // composited bitmap is uploaded as a texture and drawn as
+    // a fullscreen quad with an explicit presentation time.
+
+    private static final class GlSurface {
+        private EGLDisplay display = EGL14.EGL_NO_DISPLAY;
+        private EGLContext context = EGL14.EGL_NO_CONTEXT;
+        private EGLSurface surface = EGL14.EGL_NO_SURFACE;
+        private int program;
+        private int texture;
+        private int positionLoc;
+        private int texCoordLoc;
+        private boolean textureAllocated;
+        private final FloatBuffer vertices;
+        private final FloatBuffer texCoords;
+
+        GlSurface(Surface inputSurface) throws IOException {
+            float[] verts = {
+                    -1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f};
+            // Bitmap row 0 is the top; GL v=0 samples it, so
+            // the bottom vertices take v=1.
+            float[] tex = {
+                    0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f};
+            vertices = ByteBuffer.allocateDirect(verts.length * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer();
+            vertices.put(verts).position(0);
+            texCoords = ByteBuffer.allocateDirect(tex.length * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer();
+            texCoords.put(tex).position(0);
+            try {
+                display = EGL14.eglGetDisplay(
+                        EGL14.EGL_DEFAULT_DISPLAY);
+                if (display == EGL14.EGL_NO_DISPLAY) {
+                    throw new IOException("EGL 無顯示裝置");
+                }
+                int[] version = new int[2];
+                if (!EGL14.eglInitialize(display, version, 0,
+                        version, 1)) {
+                    throw new IOException("EGL 初始化失敗");
+                }
+                int[] configAttribs = {
+                        EGL14.EGL_RED_SIZE, 8,
+                        EGL14.EGL_GREEN_SIZE, 8,
+                        EGL14.EGL_BLUE_SIZE, 8,
+                        EGL14.EGL_ALPHA_SIZE, 8,
+                        EGL14.EGL_RENDERABLE_TYPE,
+                        EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL14.EGL_SURFACE_TYPE,
+                        EGL14.EGL_WINDOW_BIT,
+                        // EGL_RECORDABLE_ANDROID: required for
+                        // configs feeding a MediaCodec encoder
+                        // surface on some devices.
+                        0x3142, 1,
+                        EGL14.EGL_NONE};
+                EGLConfig[] configs = new EGLConfig[1];
+                int[] numConfigs = new int[1];
+                if (!EGL14.eglChooseConfig(display, configAttribs,
+                        0, configs, 0, 1, numConfigs, 0)
+                        || numConfigs[0] == 0) {
+                    throw new IOException("EGL 無可用 config");
+                }
+                int[] contextAttribs = {
+                        EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
+                        EGL14.EGL_NONE};
+                context = EGL14.eglCreateContext(display,
+                        configs[0], EGL14.EGL_NO_CONTEXT,
+                        contextAttribs, 0);
+                if (context == EGL14.EGL_NO_CONTEXT) {
+                    throw new IOException("EGL context 建立失敗");
+                }
+                int[] surfaceAttribs = {EGL14.EGL_NONE};
+                surface = EGL14.eglCreateWindowSurface(display,
+                        configs[0], inputSurface, surfaceAttribs, 0);
+                if (surface == EGL14.EGL_NO_SURFACE) {
+                    throw new IOException("EGL surface 建立失敗");
+                }
+                if (!EGL14.eglMakeCurrent(display, surface,
+                        surface, context)) {
+                    throw new IOException("EGL makeCurrent 失敗");
+                }
+                program = buildProgram();
+                positionLoc = GLES20.glGetAttribLocation(program,
+                        "aPosition");
+                texCoordLoc = GLES20.glGetAttribLocation(program,
+                        "aTexCoord");
+                int[] textures = new int[1];
+                GLES20.glGenTextures(1, textures, 0);
+                texture = textures[0];
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
+                        GLES20.GL_TEXTURE_MIN_FILTER,
+                        GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
+                        GLES20.GL_TEXTURE_MAG_FILTER,
+                        GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
+                        GLES20.GL_TEXTURE_WRAP_S,
+                        GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
+                        GLES20.GL_TEXTURE_WRAP_T,
+                        GLES20.GL_CLAMP_TO_EDGE);
+                checkGl("setup");
+            } catch (IOException e) {
+                release();
+                throw e;
+            }
+        }
+
+        void drawBitmap(Bitmap bitmap, long presentationNs)
+                throws IOException {
+            GLES20.glViewport(0, 0, WIDTH, HEIGHT);
+            GLES20.glClearColor(0f, 0f, 0f, 1f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+            GLES20.glUseProgram(program);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
+            if (!textureAllocated) {
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0,
+                        bitmap, 0);
+                textureAllocated = true;
+            } else {
+                GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0,
+                        0, 0, bitmap);
+            }
+            GLES20.glEnableVertexAttribArray(positionLoc);
+            GLES20.glVertexAttribPointer(positionLoc, 2,
+                    GLES20.GL_FLOAT, false, 0, vertices);
+            GLES20.glEnableVertexAttribArray(texCoordLoc);
+            GLES20.glVertexAttribPointer(texCoordLoc, 2,
+                    GLES20.GL_FLOAT, false, 0, texCoords);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            GLES20.glDisableVertexAttribArray(positionLoc);
+            GLES20.glDisableVertexAttribArray(texCoordLoc);
+            checkGl("draw");
+            EGLExt.eglPresentationTimeANDROID(display, surface,
+                    presentationNs);
+            if (!EGL14.eglSwapBuffers(display, surface)) {
+                throw new IOException("EGL swap 失敗 0x"
+                        + Integer.toHexString(
+                                EGL14.eglGetError()));
+            }
+        }
+
+        void release() {
+            if (display != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(display,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_CONTEXT);
+                if (texture != 0) {
+                    GLES20.glDeleteTextures(1,
+                            new int[]{texture}, 0);
+                    texture = 0;
+                }
+                if (program != 0) {
+                    GLES20.glDeleteProgram(program);
+                    program = 0;
+                }
+                if (surface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglDestroySurface(display, surface);
+                    surface = EGL14.EGL_NO_SURFACE;
+                }
+                if (context != EGL14.EGL_NO_CONTEXT) {
+                    EGL14.eglDestroyContext(display, context);
+                    context = EGL14.EGL_NO_CONTEXT;
+                }
+                EGL14.eglTerminate(display);
+                display = EGL14.EGL_NO_DISPLAY;
+            }
+        }
+
+        private int buildProgram() throws IOException {
+            String vertex =
+                    "attribute vec4 aPosition;\n"
+                    + "attribute vec2 aTexCoord;\n"
+                    + "varying vec2 vTexCoord;\n"
+                    + "void main() {\n"
+                    + "  gl_Position = aPosition;\n"
+                    + "  vTexCoord = aTexCoord;\n"
+                    + "}\n";
+            String fragment =
+                    "precision mediump float;\n"
+                    + "varying vec2 vTexCoord;\n"
+                    + "uniform sampler2D uTexture;\n"
+                    + "void main() {\n"
+                    + "  gl_FragColor = texture2D(uTexture,"
+                    + " vTexCoord);\n"
+                    + "}\n";
+            int vs = compileShader(GLES20.GL_VERTEX_SHADER, vertex);
+            int fs = compileShader(GLES20.GL_FRAGMENT_SHADER,
+                    fragment);
+            int prog = GLES20.glCreateProgram();
+            GLES20.glAttachShader(prog, vs);
+            GLES20.glAttachShader(prog, fs);
+            GLES20.glLinkProgram(prog);
+            int[] status = new int[1];
+            GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS,
+                    status, 0);
+            GLES20.glDeleteShader(vs);
+            GLES20.glDeleteShader(fs);
+            if (status[0] == 0) {
+                String log = GLES20.glGetProgramInfoLog(prog);
+                GLES20.glDeleteProgram(prog);
+                throw new IOException("GL program 連結失敗 " + log);
+            }
+            return prog;
+        }
+
+        private int compileShader(int type, String source)
+                throws IOException {
+            int shader = GLES20.glCreateShader(type);
+            GLES20.glShaderSource(shader, source);
+            GLES20.glCompileShader(shader);
+            int[] status = new int[1];
+            GLES20.glGetShaderiv(shader,
+                    GLES20.GL_COMPILE_STATUS, status, 0);
+            if (status[0] == 0) {
+                String log = GLES20.glGetShaderInfoLog(shader);
+                GLES20.glDeleteShader(shader);
+                throw new IOException("GL shader 編譯失敗 " + log);
+            }
+            return shader;
+        }
+
+        private void checkGl(String where) throws IOException {
+            int err = GLES20.glGetError();
+            if (err != GLES20.GL_NO_ERROR) {
+                throw new IOException("GL 錯誤 " + where + " 0x"
+                        + Integer.toHexString(err));
+            }
         }
     }
 }
