@@ -13,5 +13,5 @@ const (
 	msgBFOff        = "BF OFF"
 	msgBFOn         = "BF ON"
 	msgMuted        = "靜音"
-	msgKeys         = "H HUD / B BF / M 靜音 / F 全螢幕 / Q 離開"
+	msgKeys         = "H HUD / B BF / R 解析度 / M 靜音 / F 全螢幕 / Q 離開"
 )

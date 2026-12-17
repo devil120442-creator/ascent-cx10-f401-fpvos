@@ -206,3 +206,76 @@ func TestRenderAndComposite(t *testing.T) {
 		t.Fatal("waiting overlay empty")
 	}
 }
+
+func TestResolutionToggle(t *testing.T) {
+	a := &app{res1080: true, status: "live",
+		freeCh: make(chan []byte, 4), restart: make(chan struct{}, 1)}
+	if w, h := a.resolution(); w != 1920 || h != 1080 {
+		t.Fatalf("default = %dx%d, want 1920x1080", w, h)
+	}
+	a.overlay = []sparsePixel{{idx: 0, a: 255}}
+	a.toggleResolution()
+	if w, h := a.resolution(); w != 1280 || h != 720 {
+		t.Fatalf("after R = %dx%d, want 1280x720", w, h)
+	}
+	if a.overlay != nil {
+		t.Fatal("overlay not cleared on resolution change")
+	}
+	select {
+	case <-a.restart:
+	default:
+		t.Fatal("no restart signal on resolution change")
+	}
+	if !a.intended.Load() {
+		t.Fatal("intended-restart flag not set")
+	}
+	a.toggleResolution()
+	if w, h := a.resolution(); w != 1920 || h != 1080 {
+		t.Fatalf("after R again = %dx%d, want 1920x1080", w, h)
+	}
+	if line := a.statusLine(); !contains(line, "1920x1080") {
+		t.Fatalf("status line missing resolution: %s", line)
+	}
+	// Buffer recycling reuses an exact-size buffer only.
+	buf := make([]byte, 1920*1080*4)
+	a.recycle(buf)
+	if got := a.frameBuffer(1920 * 1080 * 4); &got[0] != &buf[0] {
+		t.Fatal("frame buffer not recycled")
+	}
+	a.recycle(buf)
+	if got := a.frameBuffer(1280 * 720 * 4); len(got) != 1280*720*4 {
+		t.Fatal("wrong-size buffer handed out")
+	}
+}
+
+func contains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+func TestParseHudPacketV2TrickSection(t *testing.T) {
+	// r115 packet v2: trick section after the clock must not break
+	// HUD parsing (trick effects are not drawn by this viewer yet).
+	p := encodePacket(encodeHudCurrent())
+	p[8] = 2
+	p[9] |= 8 // trick present
+	trick := []byte("trick-section-placeholder")
+	p[34] = byte(len(trick))
+	p[35] = byte(len(trick) >> 8)
+	p = append(p, trick...)
+	pkt, err := parseHudPacket(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkt.sequence != 42 || pkt.clock != "22:47" || pkt.hud == nil {
+		t.Fatalf("v2 header mismatch: %+v", pkt)
+	}
+	// Truncated trick section is still rejected.
+	if _, err := parseHudPacket(p[:len(p)-1], 0); err == nil {
+		t.Fatal("truncated v2 packet accepted")
+	}
+}

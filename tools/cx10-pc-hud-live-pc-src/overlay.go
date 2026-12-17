@@ -1,6 +1,8 @@
 package main
 
-// Live overlay rendering at the decoded frame size (1280x720).
+// Live overlay rendering at the decoded frame size (1920x1080
+// default, 1280x720 after R). Layout scales from the 1920x1080
+// design size, so HUD size/font/shadow match the goggles at 1080p.
 // Canopy panels reuse the goggles layout ported in canopy.go (same
 // code as the PC HUD compose tool, so size/font/shadow match the
 // goggles); ARENA bars/rows are drawn flat at the panel sides.

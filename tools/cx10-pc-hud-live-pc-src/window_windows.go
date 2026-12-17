@@ -117,7 +117,7 @@ type bitmapInfoHeader struct {
 type winState struct {
 	app        *app
 	hwnd       uintptr
-	frame      []byte
+	frame      *videoFrame
 	fullscreen bool
 	savedStyle uintptr
 	savedRect  rect
@@ -147,12 +147,26 @@ func runWindow(a *app) error {
 	if r, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
 		return fmt.Errorf("RegisterClassExW: %v", err)
 	}
-	// Client area 1280x720 plus frame; CW_USEDEFAULT position.
+	// Client area fits the screen: a 1920x1080 frame on the
+	// 1366x768 laptop panel must not open a window larger than the
+	// display (paint letterboxes/downscales either way).
+	rw, rh := a.resolution()
+	sw, _, _ := pGetSystemMetrics.Call(smCxScreen)
+	sh, _, _ := pGetSystemMetrics.Call(smCyScreen)
+	cw, ch := rw, rh
+	if cw > int(sw)-32 {
+		cw = int(sw) - 32
+		ch = cw * 9 / 16
+	}
+	if ch > int(sh)-96 {
+		ch = int(sh) - 96
+		cw = ch * 16 / 9
+	}
 	hwnd, _, err := pCreateWindowExW.Call(0,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(title)),
 		wsOverlappedWindow|wsVisible,
-		0x80000000, 0x80000000, frameW+16, frameH+39,
+		0x80000000, 0x80000000, uintptr(cw+16), uintptr(ch+39),
 		0, 0, hInst, 0)
 	if hwnd == 0 {
 		return fmt.Errorf("CreateWindowExW: %v", err)
@@ -183,6 +197,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		for {
 			select {
 			case f := <-win.app.frameCh:
+				if win.frame != nil {
+					// Safe to recycle: paint runs on this same
+					// UI thread, so the old frame is not in use.
+					win.app.recycle(win.frame.pix)
+				}
 				win.frame = f
 				got = true
 			default:
@@ -215,6 +234,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			a.bfMode = (a.bfMode + 1) % 3
 			a.dirty = true
 			a.mu.Unlock()
+		case 'R':
+			a.toggleResolution()
 		case 'M':
 			a.mu.Lock()
 			a.muted = !a.muted
@@ -242,37 +263,44 @@ func paint(hdc, hwnd uintptr) {
 	if cw <= 0 || ch <= 0 {
 		return
 	}
+	fw, fh := win.app.resolution()
+	var pix []byte
+	if win.frame != nil {
+		fw, fh, pix = win.frame.w, win.frame.h, win.frame.pix
+	}
 	// Letterbox 16:9.
-	dw, dh := cw, cw*frameH/frameW
+	dw, dh := cw, cw*fh/fw
 	if dh > ch {
 		dh = ch
-		dw = ch * frameW / frameH
+		dw = ch * fw / fh
 	}
 	dx, dy := (cw-dw)/2, (ch-dh)/2
-	frame := win.frame
-	if frame == nil {
-		frame = make([]byte, frameW*frameH*4)
+	if pix == nil {
+		pix = make([]byte, fw*fh*4)
 		// Dark grey placeholder until the first frame.
-		for i := 0; i < len(frame); i += 4 {
-			frame[i], frame[i+1], frame[i+2], frame[i+3] = 32, 32, 32, 255
+		for i := 0; i < len(pix); i += 4 {
+			pix[i], pix[i+1], pix[i+2], pix[i+3] = 32, 32, 32, 255
 		}
 		win.app.mu.Lock()
 		overlay := win.app.overlay
+		match := win.app.overlayW == fw && win.app.overlayH == fh
 		win.app.mu.Unlock()
-		compositeBGRA(frame, overlay)
+		if match {
+			compositeBGRA(pix, overlay)
+		}
 	}
 	bi := bitmapInfoHeader{
 		size:     uint32(unsafe.Sizeof(bitmapInfoHeader{})),
-		width:    frameW,
-		height:   -frameH, // top-down
+		width:    int32(fw),
+		height:   int32(-fh), // top-down
 		planes:   1,
 		bitCount: 32,
 	}
 	pSetStretchBltMode.Call(hdc, 3) // COLORONCOLOR
 	pStretchDIBits.Call(hdc,
 		uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh),
-		0, 0, frameW, frameH,
-		uintptr(unsafe.Pointer(&frame[0])),
+		0, 0, uintptr(fw), uintptr(fh),
+		uintptr(unsafe.Pointer(&pix[0])),
 		uintptr(unsafe.Pointer(&bi)),
 		0,          // DIB_RGB_COLORS
 		0x00CC0020) // SRCCOPY

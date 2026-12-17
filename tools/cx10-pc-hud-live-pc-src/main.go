@@ -6,7 +6,10 @@ package main
 // PCM), parses the HUD private PID 0x102, and draws the HUD with PC
 // resources over the video -- the PC equivalent of Android v13.
 // Keys: H HUD on/off, B Betaflight OSD follow/off/on, M mute,
-// F fullscreen, Q/Esc quit.
+// R resolution 1920x1080 <-> 1280x720, F fullscreen, Q/Esc quit.
+// v2 defaults to 1080p60; R drops back to 720p60 for weak PCs
+// (the N3450 laptop panel is 1366x768, where a 1080 frame is only
+// downscaled by GDI and buys no picture quality).
 
 import (
 	"archive/zip"
@@ -24,10 +27,21 @@ import (
 	"time"
 )
 
+// Display resolutions (both 16:9, matching every air-unit mode).
+// frameW/frameH are the 1080p default; the 720p fallback keeps the
+// raw BGRA pipe at ~221 MB/s instead of ~498 MB/s at 1080p60.
 const (
-	frameW = 1280
-	frameH = 720
+	frameW  = 1920
+	frameH  = 1080
+	frameW2 = 1280
+	frameH2 = 720
 )
+
+type videoFrame struct {
+	pix []byte
+	w   int
+	h   int
+}
 
 //go:embed assets/ffmpeg.exe.zip
 var embeddedFFmpegZip []byte
@@ -35,6 +49,7 @@ var embeddedFFmpegZip []byte
 var (
 	flagURL = flag.String("url", "http://192.168.3.1:8080/stream.ts", "live stream URL")
 	flagHud = flag.Bool("hud", true, "draw HUD overlay")
+	flagRes = flag.Int("res", 1080, "start resolution height: 1080 or 720 (R toggles)")
 )
 
 type app struct {
@@ -42,6 +57,10 @@ type app struct {
 
 	mu       sync.Mutex
 	overlay  []sparsePixel
+	overlayW int
+	overlayH int
+	res1080  bool      // true: 1920x1080, false: 1280x720
+	body     io.Closer // current session HTTP body, closed to restart
 	status   string
 	hudOn    bool
 	bfMode   int // 0 follow goggles, 1 off, 2 on
@@ -52,14 +71,74 @@ type app struct {
 	hudErrs  int
 	dirty    bool
 
-	frames  atomic.Int64
-	fps     atomic.Int64
-	frameCh chan []byte
-	quit    chan struct{}
-	once    sync.Once
+	frames   atomic.Int64
+	fps      atomic.Int64
+	frameCh  chan *videoFrame
+	freeCh   chan []byte // recycled frame buffers (8.3 MB at 1080p)
+	restart  chan struct{}
+	intended atomic.Bool // session ended by R key, not a failure
+	quit     chan struct{}
+	once     sync.Once
 }
 
 func (a *app) close() { a.once.Do(func() { close(a.quit) }) }
+
+// resolution returns the current display size.
+func (a *app) resolution() (int, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.res1080 {
+		return frameW, frameH
+	}
+	return frameW2, frameH2
+}
+
+// toggleResolution flips 1080p <-> 720p and restarts the session so
+// ffmpeg rescales; the overlay is dropped until re-rendered at the
+// new size (sparse pixel indices are size-specific).
+func (a *app) toggleResolution() {
+	a.mu.Lock()
+	a.res1080 = !a.res1080
+	a.overlay = nil
+	a.dirty = true
+	body := a.body
+	w, h := frameW2, frameH2
+	if a.res1080 {
+		w, h = frameW, frameH
+	}
+	a.mu.Unlock()
+	logf("resolution -> %dx%d, restarting session", w, h)
+	a.intended.Store(true)
+	select {
+	case a.restart <- struct{}{}:
+	default:
+	}
+	if body != nil {
+		body.Close()
+	}
+}
+
+// recycle returns a frame buffer for reuse; non-blocking.
+func (a *app) recycle(pix []byte) {
+	if pix == nil {
+		return
+	}
+	select {
+	case a.freeCh <- pix:
+	default:
+	}
+}
+
+func (a *app) frameBuffer(size int) []byte {
+	select {
+	case pix := <-a.freeCh:
+		if len(pix) == size {
+			return pix
+		}
+	default:
+	}
+	return make([]byte, size)
+}
 
 func (a *app) setStatus(s string) {
 	a.mu.Lock()
@@ -122,11 +201,13 @@ func (a *app) refreshOverlay() {
 	}
 	a.mu.Unlock()
 	status := a.statusLine()
+	w, h := a.resolution()
 
-	rgba := a.renderer.renderLive(frameW, frameH, pkt, showBF, status)
+	rgba := a.renderer.renderLive(w, h, pkt, showBF, status)
 	sparse := sparsePixels(rgba)
 	a.mu.Lock()
 	a.overlay = sparse
+	a.overlayW, a.overlayH = w, h
 	a.mu.Unlock()
 }
 
@@ -146,7 +227,11 @@ func (a *app) statusLine() string {
 	if a.muted {
 		mute = " " + msgMuted
 	}
-	return fmt.Sprintf("%s | %s | %d fps | %s%s | %s", a.status, hud, a.fps.Load(), bf, mute, msgKeys)
+	res := "1280x720"
+	if a.res1080 {
+		res = "1920x1080"
+	}
+	return fmt.Sprintf("%s | %s | %s %d fps | %s%s | %s", a.status, hud, res, a.fps.Load(), bf, mute, msgKeys)
 }
 
 var logMu sync.Mutex
@@ -179,11 +264,18 @@ func main() {
 		logf("ffmpeg: %v", err)
 		os.Exit(1)
 	}
+	if *flagRes != 1080 && *flagRes != 720 {
+		logf("-res must be 1080 or 720, got %d", *flagRes)
+		os.Exit(2)
+	}
 	a := &app{
 		renderer: r,
 		hudOn:    *flagHud,
+		res1080:  *flagRes == 1080,
 		status:   msgConnecting,
-		frameCh:  make(chan []byte, 2),
+		frameCh:  make(chan *videoFrame, 2),
+		freeCh:   make(chan []byte, 4),
+		restart:  make(chan struct{}, 1),
 		quit:     make(chan struct{}),
 	}
 	go a.fpsLoop()
@@ -243,7 +335,7 @@ func (a *app) sessionLoop(ffmpeg string) {
 			return
 		default:
 		}
-		if hwaccel && a.frames.Load() == framesBefore {
+		if hwaccel && !a.intended.Load() && a.frames.Load() == framesBefore {
 			// Hardware decode may be unavailable on this PC;
 			// retry in software instead of looping on failure.
 			hwaccel = false
@@ -251,10 +343,15 @@ func (a *app) sessionLoop(ffmpeg string) {
 		}
 		a.setStatus(msgReconnecting)
 		logf("session ended: %v; reconnecting", err)
+		delay := 2 * time.Second
+		if a.intended.Swap(false) {
+			delay = 200 * time.Millisecond // R key: reconnect at once
+		}
 		select {
 		case <-a.quit:
 			return
-		case <-time.After(2 * time.Second):
+		case <-a.restart:
+		case <-time.After(delay):
 		}
 	}
 }
@@ -275,7 +372,18 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	a.mu.Lock()
+	a.body = resp.Body
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		if a.body == resp.Body {
+			a.body = nil
+		}
+		a.mu.Unlock()
+	}()
 	a.setStatus(msgLive)
+	w, h := a.resolution()
 
 	videoArgs := []string{"-hide_banner", "-loglevel", "error",
 		"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay"}
@@ -284,7 +392,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	}
 	videoArgs = append(videoArgs, "-i", "pipe:0",
 		"-map", "0:v:0",
-		"-vf", "fps=60,scale=1280:720:flags=bilinear,format=bgra",
+		"-vf", fmt.Sprintf("fps=60,scale=%d:%d:flags=bilinear,format=bgra", w, h),
 		"-f", "rawvideo", "pipe:1")
 	audioArgs := []string{"-hide_banner", "-loglevel", "error",
 		"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
@@ -324,7 +432,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 
 	done := make(chan struct{})
 	defer close(done)
-	go a.videoReader(vout, done)
+	go a.videoReader(vout, done, w, h)
 	sink := startAudio(a)
 	go audioReader(aout, sink, done)
 	defer sink.Close()
@@ -394,31 +502,36 @@ func pipeWriter(w io.Writer, q chan []byte, done chan struct{}) {
 	}
 }
 
-func (a *app) videoReader(r io.Reader, done chan struct{}) {
-	frameSize := frameW * frameH * 4
+func (a *app) videoReader(r io.Reader, done chan struct{}, w, h int) {
+	frameSize := w * h * 4
 	for {
-		frame := make([]byte, frameSize)
-		if _, err := io.ReadFull(r, frame); err != nil {
+		pix := a.frameBuffer(frameSize)
+		if _, err := io.ReadFull(r, pix); err != nil {
+			a.recycle(pix)
 			return
 		}
 		a.mu.Lock()
 		overlay := a.overlay
+		match := a.overlayW == w && a.overlayH == h
 		a.mu.Unlock()
-		if overlay != nil {
-			compositeBGRA(frame, overlay)
+		if overlay != nil && match {
+			compositeBGRA(pix, overlay)
 		}
 		a.frames.Add(1)
+		frame := &videoFrame{pix: pix, w: w, h: h}
 		select {
 		case a.frameCh <- frame:
 		default:
 			// Drop the oldest queued frame; live view must not lag.
 			select {
-			case <-a.frameCh:
+			case old := <-a.frameCh:
+				a.recycle(old.pix)
 			default:
 			}
 			select {
 			case a.frameCh <- frame:
 			default:
+				a.recycle(pix)
 			}
 		}
 		select {

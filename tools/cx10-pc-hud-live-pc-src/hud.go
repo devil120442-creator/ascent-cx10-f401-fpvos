@@ -167,17 +167,25 @@ func parseHudPacket(data []byte, ptsUs int64) (*hudPacket, error) {
 	if string(data[:8]) != "CX10HUD1" {
 		return nil, fmt.Errorf("bad HUD magic")
 	}
-	if data[8] != 1 {
+	// v1 (r113/r114) and v2 (r115, adds a trick-score section
+	// after the clock; length at bytes 34-35, flags bit3). This
+	// viewer does not draw trick effects yet, but must keep
+	// drawing the HUD on r115 instead of rejecting every packet.
+	if data[8] != 1 && data[8] != 2 {
 		return nil, fmt.Errorf("unsupported HUD version %d", data[8])
 	}
 	flags := data[9]
 	hudLen := int(leN(data, 24, 4))
 	gridLen := int(leN(data, 28, 4))
 	clockLen := int(leN(data, 32, 2))
+	trickLen := 0
+	if data[8] == 2 {
+		trickLen = int(leN(data, 34, 2))
+	}
 	if hudLen <= 0 || hudLen > 8192 ||
 		(gridLen != 0 && gridLen != 53*20*2) ||
-		clockLen > 64 ||
-		36+hudLen+gridLen+clockLen != len(data) {
+		clockLen > 64 || trickLen > 4096 ||
+		36+hudLen+gridLen+clockLen+trickLen != len(data) {
 		return nil, fmt.Errorf("bad HUD lengths")
 	}
 	p := &hudPacket{

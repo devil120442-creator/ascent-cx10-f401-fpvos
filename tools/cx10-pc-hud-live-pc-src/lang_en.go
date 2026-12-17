@@ -13,5 +13,5 @@ const (
 	msgBFOff        = "BF OFF"
 	msgBFOn         = "BF ON"
 	msgMuted        = "Muted"
-	msgKeys         = "H HUD / B BF / M mute / F fullscreen / Q quit"
+	msgKeys         = "H HUD / B BF / R resolution / M mute / F fullscreen / Q quit"
 )
