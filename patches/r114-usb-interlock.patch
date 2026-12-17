@@ -1,0 +1,108 @@
+# CX10 r114: USB live / PC screen / USB gallery interlock + OFF restore audit.
+# Hunks touching the interlock only, from the CX10 runtime tree
+# (73a812c + CX10 changes). See docs/updates/UPDATE-2026-12-17-lou-base-r114-usb-interlock.md
+diff --git a/app/ascent_main.cpp b/app/ascent_main.cpp
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -475,6 +475,17 @@
+             settings.set(web::setting::usb_gallery, false);
+             settings.flush();
+         }
++        // CX10 interlock: USB live, PC screen and USB gallery are
++        // mutually exclusive (one USB link, one panel/decoder path).
++        // Turning one ON turns the others OFF (menu handler below);
++        // a persisted live+PC pair from before the interlock keeps
++        // live and drops PC screen at boot.
++        if (settings.get(web::setting::usb_stream) &&
++            settings.get(web::setting::pc_screen)) {
++            settings.set(web::setting::pc_screen, false);
++            settings.flush();
++            printf("menu: pc screen OFF (USB live interlock at boot)\n");
++        }
+         LiveStreamSink live_sink(settings.get(web::setting::usb_stream));
+         // CX10 r89: PC screen pushed over the USB network, SYSTEM >
+         // PC screen, default OFF (dvr/pc_screen.hpp). It borrows the
+@@ -741,29 +752,64 @@
+                 printf("menu: hud refresh %d Hz\n",value);
+                 return "HUD 重繪 " + std::to_string(value) + " Hz";
+             }
+-            if(id=="usb_stream") {
+-                settings.set(web::setting::usb_stream,value!=0);
+-                settings.flush();
+-                live_sink.set_enabled(value!=0);
+-                printf("menu: usb stream %s\n",value?"ON":"OFF");
+-                return std::string(value?"USB 直播 ON":"USB 直播 OFF");
+-            }
+-            if(id=="pc_screen") {
+-                settings.set(web::setting::pc_screen,value!=0);
+-                settings.flush();
+-                pc_screen_rx.set_enabled(value!=0);
+-                printf("menu: pc screen %s\n",value?"ON":"OFF");
+-                return std::string(value?"PC 螢幕 ON":"PC 螢幕 OFF");
+-            }
+-            if(id=="usb_gallery") {
++            if(id=="usb_stream" || id=="pc_screen" || id=="usb_gallery") {
++                // CX10 interlock: USB live / PC screen / USB gallery
++                // share the one USB link (gallery takes the gadget
++                // away from the network entirely), so turning one ON
++                // turns the other two OFF first. OFF paths restore:
++                // live closes its listener and drops the viewer (the
++                // loop then sends sky cmd 43 en=0), PC screen hands
++                // the panel back to FPV and closes its listener, and
++                // gallery stop restores NCM+ACM (best-effort, S41
++                // watchdog finishes; never traps the menu, r94).
++                auto live_off=[&]{
++                    if(!settings.get(web::setting::usb_stream)) return;
++                    settings.set(web::setting::usb_stream,false);
++                    live_sink.set_enabled(false);
++                    printf("menu: usb stream OFF (interlock)\n");
++                };
++                auto pc_off=[&]{
++                    if(!settings.get(web::setting::pc_screen)) return;
++                    settings.set(web::setting::pc_screen,false);
++                    pc_screen_rx.set_enabled(false);
++                    printf("menu: pc screen OFF (interlock)\n");
++                };
++                auto gallery_off=[&]{
++                    if(!settings.get(web::setting::usb_gallery)) return;
++                    const int rc=std::system(
++                        "/usr/sbin/cx10-usb-gallery stop >>/run/cx10-usb-gallery.log 2>&1");
++                    if(rc!=0)
++                        throw std::runtime_error(
++                            "USB gallery stop failed; reboot restores USB network");
++                    settings.set(web::setting::usb_gallery,false);
++                    printf("menu: usb gallery OFF (interlock)\n");
++                };
++                if(id=="usb_stream") {
++                    if(value!=0) { gallery_off(); pc_off(); }
++                    settings.set(web::setting::usb_stream,value!=0);
++                    settings.flush();
++                    live_sink.set_enabled(value!=0);
++                    printf("menu: usb stream %s\n",value?"ON":"OFF");
++                    return std::string(value?"USB 直播 ON":"USB 直播 OFF");
++                }
++                if(id=="pc_screen") {
++                    if(value!=0) { gallery_off(); live_off(); }
++                    settings.set(web::setting::pc_screen,value!=0);
++                    settings.flush();
++                    pc_screen_rx.set_enabled(value!=0);
++                    printf("menu: pc screen %s\n",value?"ON":"OFF");
++                    return std::string(value?"PC 螢幕 ON":"PC 螢幕 OFF");
++                }
++                // usb_gallery: still refuse over recording/playback;
++                // live/PC are switched OFF by the interlock instead
++                // of refusing. OFF always works and restores NCM+ACM;
++                // the script rolls back itself if start fails.
+                 if(value!=0) {
+                     if(recorder.is_recording() || recorder.state().finishing ||
+                        player.state().busy || player.state().deleting)
+                         throw std::runtime_error("Stop recording and playback before USB gallery");
+-                    if(settings.get(web::setting::usb_stream))
+-                        throw std::runtime_error("Turn USB stream OFF before USB gallery");
+-                    if(pc_screen_rx.active())
+-                        throw std::runtime_error("Stop the PC screen first");
++                    live_off(); pc_off();
++                    settings.flush();
+                 }
+                 const char* cmd = value!=0
+                     ? "/usr/sbin/cx10-usb-gallery start >>/run/cx10-usb-gallery.log 2>&1"
