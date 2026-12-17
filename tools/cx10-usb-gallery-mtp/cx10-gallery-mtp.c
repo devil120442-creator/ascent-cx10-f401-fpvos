@@ -1,6 +1,6 @@
-/* CX10 USB gallery MTP responder (r95 candidate; r94 enumerated
- * as WPD on Windows but Explorer showed no device and the menu
- * could not switch back OFF, see UPDATE-2026-12-17-lou-base-r94).
+/* CX10 USB gallery MTP responder (r98 candidate; r97 finally
+ * showed an Explorer device node but it was empty and the daemon
+ * still logged zero bulk MTP ops, see UPDATE r98).
  *
  * Exposes ONLY the gallery (recordings) folder, read-only, as an MTP
  * device over FunctionFS (the lou-base kernel has
@@ -343,13 +343,60 @@ static bool send_response(uint16_t code, uint32_t txn, const uint32_t *params, i
     }
     return send_container(3, code, txn, p, nparams * 4);
 }
+/* Read a container's first bytes in ONE read() (up to cap), then
+ * top up to the container length. FunctionFS bulk-OUT reads are
+ * packet oriented: reading a 12-byte header first and the params
+ * in a second read can discard the rest of the host's packet
+ * (commands with params are 16-32 bytes in one packet). Returns
+ * bytes in buf, or -1. buf must hold at least 12. */
+static ssize_t read_container(uint8_t *buf, size_t cap) {
+    /* Pushback for bytes read past one container (a stream socket
+     * in the host test coalesces command + data phase; FunctionFS
+     * packets do not, but the pushback keeps both correct). */
+    static uint8_t pend[8192];
+    static size_t pend_len = 0;
+    size_t have = 0;
+    if (pend_len) {
+        size_t take = pend_len < cap ? pend_len : cap;
+        memcpy(buf, pend, take);
+        memmove(pend, pend + take, pend_len - take);
+        pend_len -= take;
+        have = take;
+    }
+    if (have < 12) {
+        ssize_t n = read(g_in, buf + have, cap - have);
+        if (n < 0) { if (errno == EINTR && !g_stop) return read_container(buf, cap); return -1; }
+        if (n == 0 && have == 0) return -1;
+        have += (size_t)n;
+        if (have < 12) {
+            if (!read_all(g_in, buf + have, 12 - have)) return -1;
+            have = 12;
+        }
+    }
+    uint32_t total = rd32(buf);
+    size_t want = total < cap ? total : cap;
+    if (want > have) {
+        if (!read_all(g_in, buf + have, want - have)) return -1;
+        have = want;
+    }
+    if (have > total) {
+        size_t excess = have - total;
+        if (excess > sizeof pend) excess = sizeof pend;
+        memcpy(pend, buf + total, excess);
+        pend_len = excess;
+        have = total;
+    }
+    return (ssize_t)have;
+}
+
 /* Drain a host->device data phase we are refusing, keeping sync. */
 static bool drain_data_phase(void) {
-    uint8_t hdr[12];
-    if (!read_all(g_in, hdr, 12)) return false;
+    uint8_t hdr[8192];
+    ssize_t got = read_container(hdr, sizeof hdr);
+    if (got < 12) return false;
     uint32_t total = rd32(hdr);
     if (total < 12) return false;
-    uint64_t left = total - 12;
+    uint64_t left = total > (uint32_t)got ? total - (uint32_t)got : 0;
     uint8_t sink[8192];
     while (left) {
         size_t want = left > sizeof sink ? sizeof sink : (size_t)left;
@@ -387,8 +434,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r97");
-    buf_str(b, "CX10-GALLERY-R97"); /* DeviceInfo serial only (not the USB descriptor serial) */
+    buf_str(b, "fpvOS r98");
+    buf_str(b, "CX10-GALLERY-R98"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
@@ -539,12 +586,11 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
     switch (code) {
     case 0x1001: /* GetDeviceInfo: allowed without a session */
         device_info(&b); have_data = true; break;
-    case 0x1002: /* OpenSession */
-        if (g_session_open) {
-            rc = 0x201E; /* SessionAlreadyOpen, param = session id */
-            resp_par[0] = g_session_id; resp_npar = 1;
-            break;
-        }
+    case 0x1002: /* OpenSession: idempotent. WPD's driver and shell
+                  * can both try to open; SessionAlreadyOpen (0x201E)
+                  * is spec-correct but a host that treats it as a
+                  * failed open shows an empty device. Adopt the new
+                  * session id and answer OK (uMTP does the same). */
         scan_gallery();
         g_session_open = true;
         g_session_id = par[0] ? par[0] : 1;
@@ -553,7 +599,18 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
         g_session_open = false;
         break;
     default:
-        if (!g_session_open) { rc = RC_SESSION_NOT_OPEN; break; }
+        if (!g_session_open) {
+            /* PTP allows GetStorageIDs/GetStorageInfo (and WPD
+             * queries device properties) before OpenSession;
+             * answering SessionNotOpen there can leave Explorer
+             * with a device node and no storage. The gallery is
+             * read-only and already exposed, so open an implicit
+             * session instead of refusing. */
+            fprintf(stderr, "cx10-gallery-mtp: op %04x before OpenSession, implicit session\n", code);
+            scan_gallery();
+            g_session_open = true;
+            g_session_id = 1;
+        }
         switch (code) {
         case 0x1004: { /* GetStorageIDs */
             uint32_t ids[] = { STORAGE_ID };
@@ -571,7 +628,8 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
             for (int i = 0; i < g_nobjects; i++) {
                 Object *o = &g_objects[i];
                 uint32_t parent = o->is_folder ? 0 : FOLDER_HANDLE;
-                if (par[2] != 0xFFFFFFFFu && par[2] != parent) continue;
+                uint32_t want_parent = par[2] == STORAGE_ID ? 0 : par[2];
+                if (want_parent != 0xFFFFFFFFu && want_parent != parent) continue;
                 if (par[1] != 0 && par[1] != 0xFFFFFFFFu && par[1] != o->format) continue;
                 handles[nh++] = o->handle;
             }
@@ -627,12 +685,12 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
                 if (!drain_data_phase()) { free(b.p); return false; }
                 rc = RC_INVALID_DEVPROP; break;
             }
-            uint8_t hdr[12];
-            if (!read_all(g_in, hdr, 12)) { free(b.p); return false; }
+            uint8_t hdr[4096];
+            ssize_t got = read_container(hdr, sizeof hdr);
+            if (got < 12) { free(b.p); return false; }
             uint32_t total = rd32(hdr);
             if (total < 12 || total > 4096) { free(b.p); return false; }
-            uint8_t payload[4096];
-            if (total > 12 && !read_all(g_in, payload, total - 12)) { free(b.p); return false; }
+            uint8_t *payload = hdr + 12;
             /* PTP string: u8 count incl NUL, UTF-16LE units. */
             char *dst = par[0] == 0xD401 ? g_sync_partner : g_friendly_name;
             size_t dn = 0;
@@ -672,7 +730,9 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
                 Object *o = &g_objects[i];
                 bool target;
                 if (par[0] == 0xFFFFFFFFu) target = true;
-                else if (par[0] == 0) target = o->is_folder; /* root */
+                else if (par[0] == 0) /* root: depth 0 = folder only,
+                                       * depth >=1 / all = + files */
+                    target = o->is_folder || par[4] >= 1;
                 else if (par[0] == FOLDER_HANDLE)
                     target = o->is_folder || par[4] >= 1;
                 else target = o->handle == par[0];
@@ -717,6 +777,8 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
         }
         break;
     }
+    fprintf(stderr, "cx10-gallery-mtp: op %04x -> rc %04x data=%zu\n",
+            code, rc, have_data ? b.len : (size_t)0);
     bool ok = true;
     if (have_data && rc == RC_OK) ok = send_data(code, txn, &b);
     free(b.p);
@@ -756,8 +818,9 @@ static bool serve(void) {
             }
             continue;
         }
-        uint8_t hdr[12];
-        if (!read_all(g_in, hdr, 12)) {
+        uint8_t hdr[512];
+        ssize_t got = read_container(hdr, sizeof hdr);
+        if (got < 12) {
 #ifdef HOST_TEST
             return true;
 #else
@@ -785,17 +848,7 @@ static bool serve(void) {
         uint32_t par[5] = {0};
         int npar = (int)((total - 12) / 4);
         if (npar > 5) npar = 5;
-        uint8_t pbuf[20];
-        if (total > 12 && !read_all(g_in, pbuf, total - 12)) {
-#ifdef HOST_TEST
-            return true;
-#else
-            g_session_open = false;
-            poll_ep0(200);
-            continue;
-#endif
-        }
-        for (int i = 0; i < npar; i++) par[i] = rd32(pbuf + i * 4);
+        for (int i = 0; i < npar; i++) par[i] = rd32(hdr + 12 + i * 4);
         fprintf(stderr, "cx10-gallery-mtp: op %04x txn=%u par=%08x %08x %08x %08x %08x\n",
                 code, txn, par[0], par[1], par[2], par[3], par[4]);
         if (!handle_op(code, txn, par, npar)) {
@@ -826,6 +879,21 @@ static void handle_setup(const struct usb_ctrlrequest *s) {
             fprintf(stderr, "cx10-gallery-mtp: cancel requested\n");
             return;
         }
+        if (s->bRequest == 0x65) { /* GetExtendedEventData: no
+                                    * pending events, same 4-byte
+                                    * length+code shape as status.
+                                    * Stalling this (r91-r97) is one
+                                    * more reason for WPD to abandon
+                                    * the session before bulk ops. */
+            uint16_t want = le16toh(s->wLength);
+            uint8_t buf[4];
+            size_t n = device_status_reply(buf);
+            if (want < n) n = want;
+            ssize_t r = write(g_ep0, buf, n);
+            fprintf(stderr, "cx10-gallery-mtp: GetExtendedEventData reply "
+                    "%zu bytes write=%zd errno=%d\n", n, r, r < 0 ? errno : 0);
+            return;
+        }
         if (s->bRequest == 0x66) { /* DeviceReset: ack */
             ssize_t r = write(g_ep0, "", 0); (void)r;
             g_session_open = false;
@@ -852,20 +920,26 @@ static bool write_descriptors(int ep0) {
     /* Interface + bulk IN + bulk OUT + interrupt IN, FS and HS, plus
      * the MS OS extended-compatibility descriptor that makes Windows
      * bind its MTP driver (CompatibleID "MTP"). */
-    /* Endpoint layout matches Android's MTP FunctionFS descriptors
-     * (bulk IN 0x81, bulk OUT 0x01, interrupt IN 0x82/28/6); r91
-     * used 0x02/0x83/64/1 and never enumerated on Windows (r92). */
+    /* Endpoint layout is the proven MTP one (Android f_mtp.c and
+     * uMTP-Responder FunctionFS: bulk IN 0x81, bulk OUT 0x02,
+     * interrupt IN 0x83/28/6, distinct endpoint numbers).
+     * r92-r97 used bulk OUT 0x01 + interrupt 0x82 on a mistaken
+     * Android alignment: Windows enumerated WPD, bound the driver,
+     * registered the DeviceInterfaceGUID and (r97) showed an
+     * Explorer node, yet the daemon logged ZERO bulk ops across
+     * every test -- GetDeviceStatus control requests arrived,
+     * GetDeviceInfo never did, and the node opened empty. */
     static const uint8_t fs_desc[] = {
         9, 4, 0, 0, 3, 6, 1, 1, 1,          /* interface: still-image/MTP */
         7, 5, 0x81, 2, 64, 0, 0,              /* bulk IN */
-        7, 5, 0x01, 2, 64, 0, 0,              /* bulk OUT */
-        7, 5, 0x82, 3, 28, 0, 6,              /* interrupt IN */
+        7, 5, 0x02, 2, 64, 0, 0,              /* bulk OUT */
+        7, 5, 0x83, 3, 28, 0, 6,              /* interrupt IN */
     };
     static const uint8_t hs_desc[] = {
         9, 4, 0, 0, 3, 6, 1, 1, 1,
         7, 5, 0x81, 2, 0, 2, 0,               /* bulk IN 512 */
-        7, 5, 0x01, 2, 0, 2, 0,               /* bulk OUT 512 */
-        7, 5, 0x82, 3, 28, 0, 6,              /* interrupt IN */
+        7, 5, 0x02, 2, 0, 2, 0,               /* bulk OUT 512 */
+        7, 5, 0x83, 3, 28, 0, 6,              /* interrupt IN */
     };
     /* usb_os_desc_header + usb_ext_compat_desc, interface 0. */
     uint8_t os_desc[11 + 24] = {0};
@@ -1069,10 +1143,24 @@ int main(void) {
     CHECK(type == 3 && code == RC_OK, "device info OK");
     free(pl);
 
+    test_send(0x1004, 20, NULL, 0); /* GetStorageIDs before session (WPD) */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen == 8 && rd32(pl + 4) == STORAGE_ID,
+          "storage ids before OpenSession (implicit session)");
+    free(pl);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK, "pre-session storage ids OK");
+    free(pl);
+
     uint32_t one[] = {1};
     test_send(0x1002, 1, one, 1); /* OpenSession */
     type = test_recv(&code, &pl, &plen);
     CHECK(code == RC_OK, "open session");
+    free(pl);
+
+    test_send(0x1002, 21, one, 1); /* OpenSession again: idempotent */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK, "second OpenSession OK (not SessionAlreadyOpen)");
     free(pl);
 
     test_send(0x1004, 2, NULL, 0); /* GetStorageIDs */
@@ -1180,6 +1268,14 @@ int main(void) {
     type = test_recv(&code, &pl, &plen);
     CHECK(type == 2 && plen == 7 && pl[0] == 3 && pl[1] == 'P',
           "sync partner read back");
+    free(pl);
+    type = test_recv(&code, &pl, &plen); free(pl);
+
+    uint32_t par_root1[] = {0, 0, 0xFFFFFFFFu, 0, 1};
+    test_send(0x9805, 22, par_root1, 5); /* root prop list depth 1 */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen > 4 && rd32(pl) == 3 * 12,
+          "prop list root depth1 = folder+files");
     free(pl);
     type = test_recv(&code, &pl, &plen); free(pl);
 

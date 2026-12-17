@@ -1,9 +1,26 @@
 #!/bin/sh
-# CX10 USB gallery (r97 candidate): switch the USB gadget from
+# CX10 USB gallery (r98 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
 #
-# r97: fresh USB identity for the MTP gadget (PID 0x0107, serial
+# r98: endpoint layout back to the proven MTP one in the daemon
+# (bulk OUT 0x02, interrupt 0x83) + fresh identity PID 0x0108 /
+# serial CX10-GALLERY-R98 / bcdDevice 0x0108, so Windows does not
+# reuse the cached empty r97 WPD device instance. r97 hardware
+# (test-v6 log 2026-12-17 19:22 Taipei): PID_0107 enumerated WPD,
+# DeviceInterfaceGUIDs present in the registry, Explorer showed
+# an "MTP USB device" node, but opening it was empty and the
+# daemon still logged ZERO bulk MTP ops (only GetDeviceStatus
+# control requests). The GUID/identity path is proven; the bulk
+# path is not. r92-r97 bulk OUT 0x01 + interrupt 0x82 was a
+# mistaken Android alignment (Android f_mtp and uMTP-Responder
+# use 0x81/0x02/0x83). Dot 19:10 also flagged: ON verify gated
+# only on PID (serial/bcdDevice write failures were log-only)
+# and OFF identity restore could fail silently and delete the
+# backup; r98 gates ON on all three readbacks and keeps the
+# backup + warns if OFF restore readback mismatches (OFF still
+# never returns failure to the menu).
+# r97 was: fresh USB identity for the MTP gadget (PID 0x0107, serial
 # CX10-GALLERY-R97, bcdDevice 0x0107; originals saved and restored
 # on OFF). r96 hardware (test-v5 log 2026-12-17 19:05 Taipei):
 # PID_0106 enumerated status=OK class=WPD (WUDFWpdMtp,
@@ -166,7 +183,17 @@ restore_network() {
         . "$saved"
         [ -n "${SAVED_SERIAL:-}" ] && echo "$SAVED_SERIAL" > "$g/strings/0x409/serialnumber" 2>/dev/null || true
         [ -n "${SAVED_BCD:-}" ] && echo "$SAVED_BCD" > "$g/bcdDevice" 2>/dev/null || true
-        rm -f "$saved"
+        # Verify by readback (Dot 19:10): a silent restore failure
+        # used to delete the only backup. Keep it and warn; OFF
+        # still returns 0 below.
+        now_serial=$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)
+        now_bcd=$(cat "$g/bcdDevice" 2>/dev/null)
+        if [ "$now_serial" = "${SAVED_SERIAL:-}" ] && [ "$now_bcd" = "${SAVED_BCD:-}" ]; then
+            say "identity restored serial=$now_serial bcdDevice=$now_bcd"
+            rm -f "$saved"
+        else
+            say "WARN: identity restore readback serial=$now_serial (want ${SAVED_SERIAL:-}) bcdDevice=$now_bcd (want ${SAVED_BCD:-}); backup kept at $saved"
+        fi
     else
         echo FPVOS-AR9311 > "$g/strings/0x409/serialnumber" 2>/dev/null || true
     fi
@@ -284,9 +311,9 @@ start() {
     # Fresh identity (r97, see header): save originals for OFF.
     { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
       echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
-    echo 0x0107 > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R97 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
-    echo 0x0107 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x0108 > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R98 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x0108 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -312,7 +339,11 @@ start() {
     [ ! -e "$g/configs/c.1/ncm.usb0" ] || { say "verify FAIL: ncm still linked"; ok=0; }
     pid=$(cat "$g/idProduct" 2>/dev/null)
     say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null) serial=$(cat "$g/strings/0x409/serialnumber" 2>/dev/null) bcdDevice=$(cat "$g/bcdDevice" 2>/dev/null)"
-    case "$pid" in *0107*) ;; *) say "verify FAIL: idProduct not 0x0107"; ok=0 ;; esac
+    case "$pid" in *0108*) ;; *) say "verify FAIL: idProduct not 0x0108"; ok=0 ;; esac
+    # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
+    # write would silently reuse a cached Windows identity.
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R98" ] || { say "verify FAIL: serial not CX10-GALLERY-R98"; ok=0; }
+    case "$(cat "$g/bcdDevice" 2>/dev/null)" in *0108*) ;; *) say "verify FAIL: bcdDevice not 0x0108"; ok=0 ;; esac
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     udc_state
     if [ "$ok" != 1 ]; then
