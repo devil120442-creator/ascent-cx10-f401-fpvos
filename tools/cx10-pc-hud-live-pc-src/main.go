@@ -40,6 +40,25 @@ package main
 // v5 drops nobuffer and bounds probing explicitly instead
 // (probesize/analyzeduration 1M), keeping discardcorrupt and
 // low_delay; first frame ~0.6-1.1 s in the host drip test.
+// v6 added selectable low-value HUD alarms (A key).
+// v7 fixes "picture but very stuttery, feels like disconnect /
+// reconnect" on the N3450: v6 defaulted to 1920x1080@60, i.e.
+// ffmpeg upscaled 864p to 1080p, pushed ~498 MB/s of BGRA
+// through a pipe, Go composited the HUD, copied 8.3 MB into a
+// DIB and GDI downscaled it to the 1366x768 panel -- far more
+// than that CPU sustains. When the decoder fell behind, the
+// 128-chunk tee queue filled and the session was torn down
+// ("video decoder stalled"), then reconnected with the SAME
+// settings because escalation only ran when zero frames had
+// arrived: stutter -> reconnect -> stutter. v7 defaults to
+// 1280x720@30 (~110 MB/s BGRA, near the panel size; R still
+// selects 1080p, T toggles 30/60 fps), bounds the tee queue
+// by bytes (8 MiB absorbs bursts instead of reconnecting),
+// and auto-degrades 1080p -> 720p -> 30 fps -> software
+// decode when a session stalls even after frames arrived, so
+// a reconnect never repeats the settings that just failed.
+// Overlay canvas/sparse buffers are reused (was ~37-83 MB/s
+// of allocation at 10 Hz HUD rate) to cut GC pauses.
 
 import (
 	"archive/zip"
@@ -82,7 +101,8 @@ var embeddedFFmpegZip []byte
 var (
 	flagURL = flag.String("url", "http://192.168.3.1:8080/stream.ts", "live stream URL")
 	flagHud = flag.Bool("hud", true, "draw HUD overlay")
-	flagRes = flag.Int("res", 1080, "start resolution height: 1080 or 720 (R toggles)")
+	flagRes = flag.Int("res", 720, "start resolution height: 720 or 1080 (R toggles)")
+	flagFps = flag.Int("fps", 30, "start frame rate cap: 30 or 60 (T toggles)")
 )
 
 type app struct {
@@ -92,23 +112,29 @@ type app struct {
 	overlay  []sparsePixel
 	overlayW int
 	overlayH int
-	res1080  bool               // true: 1920x1080, false: 1280x720
-	cancel   context.CancelFunc // cancels current session (R key / quit)
-	status   string
-	lastErr  string
-	decodeHW bool
-	hudOn    bool
-	bfMode   int // 0 follow goggles, 1 off, 2 on
-	muted    bool
-	pkt      *hudPacket // packet currently drawn
-	pending  []*hudPacket
-	hudCount int
-	hudErrs  int
-	dirty    bool
-	alarms   *hudAlarms // selectable low-value alarms (v6)
-	alarmSel int
-	alarmUI  bool // A-key settings panel open
-	flashPh  bool
+	// Rotating sparse buffers: refreshOverlay writes the next
+	// one while videoReader may still composite the published
+	// one; three slots keep reuse from tearing the HUD.
+	sparseBufs [3][]sparsePixel
+	sparseIdx  int
+	res1080    bool               // true: 1920x1080, false: 1280x720
+	fps60      bool               // true: 60 fps cap, false: 30 fps cap
+	cancel     context.CancelFunc // cancels current session (R key / quit)
+	status     string
+	lastErr    string
+	decodeHW   bool
+	hudOn      bool
+	bfMode     int // 0 follow goggles, 1 off, 2 on
+	muted      bool
+	pkt        *hudPacket // packet currently drawn
+	pending    []*hudPacket
+	hudCount   int
+	hudErrs    int
+	dirty      bool
+	alarms     *hudAlarms // selectable low-value alarms (v6)
+	alarmSel   int
+	alarmUI    bool // A-key settings panel open
+	flashPh    bool
 
 	frames   atomic.Int64
 	fps      atomic.Int64
@@ -145,13 +171,45 @@ func (a *app) toggleResolution() {
 	a.pkt = nil
 	a.pending = nil
 	a.dirty = true
-	cancel := a.cancel
 	w, h := frameW2, frameH2
 	if a.res1080 {
 		w, h = frameW, frameH
 	}
 	a.mu.Unlock()
 	logf("resolution -> %dx%d, restarting session", w, h)
+	a.restartSession()
+}
+
+// toggleFps flips the 30/60 fps cap and restarts the session so
+// ffmpeg re-applies the fps filter.
+func (a *app) toggleFps() {
+	a.mu.Lock()
+	a.fps60 = !a.fps60
+	fps := a.fpsCapLocked()
+	a.mu.Unlock()
+	logf("frame rate cap -> %d fps, restarting session", fps)
+	a.restartSession()
+}
+
+func (a *app) fpsCapLocked() int {
+	if a.fps60 {
+		return 60
+	}
+	return 30
+}
+
+func (a *app) fpsCap() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.fpsCapLocked()
+}
+
+// restartSession ends the current session as an intended restart
+// (fast reconnect, no escalation).
+func (a *app) restartSession() {
+	a.mu.Lock()
+	cancel := a.cancel
+	a.mu.Unlock()
 	a.intended.Store(true)
 	select {
 	case a.restart <- struct{}{}:
@@ -269,8 +327,10 @@ func (a *app) refreshOverlay() {
 
 	rgba := a.renderer.renderLiveAlarm(w, h, pkt, showBF, status,
 		banner, settings, flash)
-	sparse := sparsePixels(rgba)
 	a.mu.Lock()
+	a.sparseIdx = (a.sparseIdx + 1) % len(a.sparseBufs)
+	sparse := sparsePixelsInto(rgba, a.sparseBufs[a.sparseIdx])
+	a.sparseBufs[a.sparseIdx] = sparse
 	a.overlay = sparse
 	a.overlayW, a.overlayH = w, h
 	a.mu.Unlock()
@@ -296,6 +356,7 @@ func (a *app) statusLine() string {
 	if a.res1080 {
 		res = "1920x1080"
 	}
+	res += fmt.Sprintf("@%d", a.fpsCapLocked())
 	dec := "SW"
 	if a.decodeHW {
 		dec = "HW"
@@ -346,7 +407,11 @@ func main() {
 		logf("ffmpeg -version failed: %v (stale/corrupt ffmpeg?)", err)
 	}
 	if *flagRes != 1080 && *flagRes != 720 {
-		logf("-res must be 1080 or 720, got %d", *flagRes)
+		logf("-res must be 720 or 1080, got %d", *flagRes)
+		os.Exit(2)
+	}
+	if *flagFps != 30 && *flagFps != 60 {
+		logf("-fps must be 30 or 60, got %d", *flagFps)
 		os.Exit(2)
 	}
 	alarms := newHudAlarms()
@@ -356,6 +421,7 @@ func main() {
 		alarms:   alarms,
 		hudOn:    *flagHud,
 		res1080:  *flagRes == 1080,
+		fps60:    *flagFps == 60,
 		status:   msgConnecting,
 		frameCh:  make(chan *videoFrame, 2),
 		freeCh:   make(chan []byte, 4),
@@ -423,25 +489,32 @@ func (a *app) sessionLoop(ffmpeg string) {
 		default:
 		}
 		gotFrames := a.frames.Load() > framesBefore
+		degraded := false
 		if !a.intended.Load() {
-			// Bytes flowing but no decoded frame = decoder stage
-			// is stuck (hwaccel surface / scale chain on this PC):
-			// escalate HW -> software -> 720p instead of looping
-			// on a blank window. No bytes at all = goggles not
-			// sending (USB Live OFF / viewer slot taken); changing
-			// the decoder cannot help, just reconnect and say so.
+			// A session that stalls must not reconnect with the
+			// settings that just failed (v6: 1080p60 on the
+			// N3450 stuttered, the tee queue filled, the session
+			// was torn down and reconnected identically because
+			// escalation only ran with zero frames -- the
+			// user's "disconnect/reconnect" loop). Degrade the
+			// ladder instead. No bytes at all = goggles not
+			// sending; changing decode settings cannot help.
+			reason := sessionReason(err)
 			var action string
 			a.mu.Lock()
-			hwaccel, a.res1080, action = escalate(hwaccel, a.res1080,
+			hwaccel, a.res1080, a.fps60, action = escalate(
+				hwaccel, a.res1080, a.fps60, reason,
 				a.rxBytes.Load(), gotFrames)
 			if action != "" {
 				a.overlay = nil
 				a.dirty = true
+				degraded = true
 			}
 			a.mu.Unlock()
 			if action != "" {
-				logf("no frames despite %d RX bytes; %s",
-					a.rxBytes.Load(), action)
+				logf("session %s (RX %d bytes, frames +%d); %s",
+					reason, a.rxBytes.Load(),
+					a.frames.Load()-framesBefore, action)
 			}
 		}
 		if err != nil {
@@ -454,8 +527,10 @@ func (a *app) sessionLoop(ffmpeg string) {
 		logf("session ended: %v (RX %d bytes, frames +%d); reconnecting",
 			err, a.rxBytes.Load(), a.frames.Load()-framesBefore)
 		delay := 2 * time.Second
-		if a.intended.Swap(false) {
-			delay = 200 * time.Millisecond // R key: reconnect at once
+		if a.intended.Swap(false) || degraded {
+			// R/T key or auto-degrade: reconnect at once so the
+			// lighter settings take over without a 2 s hole.
+			delay = 300 * time.Millisecond
 		}
 		select {
 		case <-a.quit:
@@ -466,19 +541,73 @@ func (a *app) sessionLoop(ffmpeg string) {
 	}
 }
 
-// escalate decides the next decode attempt after a session that
-// received bytes but produced no frame. Pure for tests.
-func escalate(hw, res1080 bool, rxBytes int64, gotFrames bool) (bool, bool, string) {
-	if gotFrames || rxBytes < 256*1024 {
-		return hw, res1080, ""
+// sessionError carries a machine-readable failure reason so the
+// session loop can degrade the right knob; Error() stays the
+// human status text.
+type sessionError struct {
+	reason string // nodata | noframe | stalled | decoder-stalled
+	msg    string
+}
+
+func (e *sessionError) Error() string { return e.msg }
+
+func sessionReason(err error) string {
+	if se, ok := err.(*sessionError); ok {
+		return se.reason
 	}
-	if hw {
-		return false, res1080, "retrying software decode"
+	return ""
+}
+
+// escalate decides the next decode attempt after a failed
+// session. Pure for tests.
+//
+// noframe (bytes, zero frames): the decoder chain itself is
+// stuck, so HW -> software first, then resolution, then fps.
+// stalled / decoder-stalled (frames arrived, then the pipeline
+// could not keep up -- the N3450 1080p60 case): shed load in
+// order 1080p -> 720p -> 30 fps -> software decode, so the
+// reconnect is always lighter than the session that failed.
+// nodata / clean ends never degrade: the goggles not sending
+// is not a PC load problem.
+func escalate(hw, res1080, fps60 bool, reason string, rxBytes int64, gotFrames bool) (bool, bool, bool, string) {
+	switch reason {
+	case "noframe":
+		if rxBytes < 256*1024 {
+			return hw, res1080, fps60, ""
+		}
+		if hw {
+			return false, res1080, fps60, "retrying software decode"
+		}
+		if res1080 {
+			return hw, false, fps60, "dropping to 1280x720"
+		}
+		if fps60 {
+			return hw, res1080, false, "dropping to 30 fps"
+		}
+	case "stalled", "decoder-stalled":
+		if res1080 {
+			return hw, false, fps60, "dropping to 1280x720 (PC could not keep up)"
+		}
+		if fps60 {
+			return hw, res1080, false, "dropping to 30 fps (PC could not keep up)"
+		}
+		if hw {
+			return false, res1080, fps60, "retrying software decode (PC could not keep up)"
+		}
 	}
-	if res1080 {
-		return false, false, "dropping to 1280x720"
-	}
-	return hw, res1080, ""
+	return hw, res1080, fps60, ""
+}
+
+// teeQueueLimit bounds the video tee queue by bytes. At
+// ~25 Mbps, 8 MiB absorbs ~2.5 s of burst / GC / paint hiccup
+// instead of tearing the session down (v6 filled its
+// 128-chunk queue and reconnected); sustained overload still
+// trips it and the loop auto-degrades, so latency stays
+// bounded instead of growing without limit.
+const teeQueueLimit = 8 << 20
+
+func teeStalled(queued int64, chunkLen int) bool {
+	return queued > 0 && queued+int64(chunkLen) > teeQueueLimit
 }
 
 // watchdogReason classifies a stuck session. Pure for tests.
@@ -526,14 +655,17 @@ func ffmpegInputArgs() []string {
 		"-probesize", "1000000", "-analyzeduration", "1000000"}
 }
 
-func videoFFmpegArgs(w, h int, hwaccel bool) []string {
+func videoFFmpegArgs(w, h, fps int, hwaccel bool) []string {
 	args := ffmpegInputArgs()
 	if hwaccel {
 		args = append(args, "-hwaccel", "auto")
 	}
+	// fps first so scale/format only run on kept frames;
+	// fast_bilinear: bilinear quality is invisible on a
+	// spectator view but costs real CPU on the N3450.
 	return append(args, "-i", "pipe:0",
 		"-map", "0:v:0",
-		"-vf", fmt.Sprintf("fps=60,scale=%d:%d:flags=bilinear,format=bgra", w, h),
+		"-vf", fmt.Sprintf("fps=%d,scale=%d:%d:flags=fast_bilinear,format=bgra", fps, w, h),
 		"-f", "rawvideo", "pipe:1")
 }
 
@@ -594,7 +726,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	}()
 	fail := func(err error) error {
 		if r, ok := reason.Load().(string); ok && r != "" {
-			return fmt.Errorf("%s", watchdogMessage(r))
+			return &sessionError{reason: r, msg: watchdogMessage(r)}
 		}
 		return err
 	}
@@ -626,7 +758,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.setStatus(msgLive)
 	w, h := a.resolution()
 
-	videoArgs := videoFFmpegArgs(w, h, hwaccel)
+	videoArgs := videoFFmpegArgs(w, h, a.fpsCap(), hwaccel)
 	audioArgs := audioFFmpegArgs()
 
 	vcmd := exec.Command(ffmpeg, videoArgs...)
@@ -673,12 +805,19 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	go audioReader(aout, sink, done)
 	defer sink.Close()
 
-	// Tee queues: if a decoder stalls, restart the session rather
-	// than buffering unbounded latency.
-	vq := make(chan []byte, 128)
+	// Tee queues: bounded by bytes (teeQueueLimit), not chunk
+	// count, so bursts are absorbed instead of reconnecting;
+	// sustained overload trips the bound and the session loop
+	// auto-degrades instead of buffering unbounded latency.
+	vq := make(chan []byte, 1024)
 	aq := make(chan []byte, 128)
-	go pipeWriter(vin, vq, done)
-	go pipeWriter(ain, aq, done)
+	var vQueued, vPeak atomic.Int64
+	go pipeWriter(vin, vq, done, func(n int) { vQueued.Add(-int64(n)) })
+	go pipeWriter(ain, aq, done, nil)
+	defer func() {
+		logf("video tee queue peak %.1f MiB (limit %d MiB)",
+			float64(vPeak.Load())/1048576, teeQueueLimit>>20)
+	}()
 
 	scanner := newTSScanner(a.onHudPayload)
 	buf := make([]byte, 0, 188*512)
@@ -709,10 +848,26 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 					}
 				}
 				scanner.feed(chunk)
+				if teeStalled(vQueued.Load(), len(chunk)) {
+					return &sessionError{
+						reason: "decoder-stalled",
+						msg:    msgStalled,
+					}
+				}
+				q := vQueued.Add(int64(len(chunk)))
+				for {
+					p := vPeak.Load()
+					if q <= p || vPeak.CompareAndSwap(p, q) {
+						break
+					}
+				}
 				select {
 				case vq <- chunk:
 				default:
-					return fail(fmt.Errorf("video decoder stalled"))
+					return &sessionError{
+						reason: "decoder-stalled",
+						msg:    msgStalled,
+					}
 				}
 				select {
 				case aq <- chunk:
@@ -743,13 +898,17 @@ func logFFmpegStderr(tag string, r io.Reader) {
 	}
 }
 
-func pipeWriter(w io.Writer, q chan []byte, done chan struct{}) {
+func pipeWriter(w io.Writer, q chan []byte, done chan struct{}, onWrite func(int)) {
 	for {
 		select {
 		case <-done:
 			return
 		case chunk := <-q:
-			if _, err := w.Write(chunk); err != nil {
+			_, err := w.Write(chunk)
+			if onWrite != nil {
+				onWrite(len(chunk))
+			}
+			if err != nil {
 				return
 			}
 		}

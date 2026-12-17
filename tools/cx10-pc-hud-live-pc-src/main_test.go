@@ -315,25 +315,59 @@ func TestWatchdogReason(t *testing.T) {
 }
 
 func TestEscalate(t *testing.T) {
-	// No bytes: decoder change cannot help.
-	if hw, res, act := escalate(true, true, 0, false); !hw || !res || act != "" {
-		t.Fatalf("nodata escalated: %v %v %q", hw, res, act)
+	// No bytes / clean end: decoder change cannot help.
+	if hw, res, fps, act := escalate(true, true, true, "nodata", 0, false); !hw || !res || !fps || act != "" {
+		t.Fatalf("nodata escalated: %v %v %v %q", hw, res, fps, act)
 	}
-	// Bytes, no frames: HW -> SW -> 720 -> stop.
-	hw, res, act := escalate(true, true, 1<<20, false)
-	if hw || !res || act == "" {
-		t.Fatalf("hw->sw: %v %v %q", hw, res, act)
+	if _, _, _, act := escalate(true, true, true, "", 1<<20, true); act != "" {
+		t.Fatalf("clean end escalated: %q", act)
 	}
-	hw, res, act = escalate(hw, res, 1<<20, false)
-	if hw || res || act == "" {
-		t.Fatalf("1080->720: %v %v %q", hw, res, act)
+	// Bytes, no frames: HW -> SW -> 720 -> 30 fps -> stop.
+	hw, res, fps, act := escalate(true, true, true, "noframe", 1<<20, false)
+	if hw || !res || !fps || act == "" {
+		t.Fatalf("hw->sw: %v %v %v %q", hw, res, fps, act)
 	}
-	if _, _, act = escalate(false, false, 1<<20, false); act != "" {
-		t.Fatalf("escalated past 720 SW: %q", act)
+	hw, res, fps, act = escalate(hw, res, fps, "noframe", 1<<20, false)
+	if hw || res || !fps || act == "" {
+		t.Fatalf("1080->720: %v %v %v %q", hw, res, fps, act)
 	}
-	// Frames arrived: keep mode.
-	if hw, _, act := escalate(true, true, 1<<20, true); !hw || act != "" {
-		t.Fatalf("healthy escalated: %v %q", hw, act)
+	hw, res, fps, act = escalate(hw, res, fps, "noframe", 1<<20, false)
+	if hw || res || fps || act == "" {
+		t.Fatalf("60->30: %v %v %v %q", hw, res, fps, act)
+	}
+	if _, _, _, act = escalate(false, false, false, "noframe", 1<<20, false); act != "" {
+		t.Fatalf("escalated past 720/30/SW: %q", act)
+	}
+	// v7: frames arrived but pipeline stalled (N3450 1080p60):
+	// shed load 1080 -> 720 -> 30 fps -> SW, never reconnect
+	// with the settings that just failed.
+	hw, res, fps, act = escalate(true, true, true, "decoder-stalled", 1<<20, true)
+	if !hw || res || !fps || act == "" {
+		t.Fatalf("stall 1080->720: %v %v %v %q", hw, res, fps, act)
+	}
+	hw, res, fps, act = escalate(hw, res, fps, "stalled", 1<<20, true)
+	if !hw || res || fps || act == "" {
+		t.Fatalf("stall 60->30: %v %v %v %q", hw, res, fps, act)
+	}
+	hw, res, fps, act = escalate(hw, res, fps, "decoder-stalled", 1<<20, true)
+	if hw || res || fps || act == "" {
+		t.Fatalf("stall hw->sw: %v %v %v %q", hw, res, fps, act)
+	}
+	if _, _, _, act = escalate(false, false, false, "stalled", 1<<20, true); act != "" {
+		t.Fatalf("stall escalated past floor: %q", act)
+	}
+}
+
+func TestTeeStalled(t *testing.T) {
+	// Empty queue never stalls (single huge chunk still passes).
+	if teeStalled(0, teeQueueLimit+1) {
+		t.Fatal("empty queue stalled")
+	}
+	if teeStalled(teeQueueLimit-100, 100) {
+		t.Fatal("at-limit queue stalled")
+	}
+	if !teeStalled(teeQueueLimit-100, 101) {
+		t.Fatal("over-limit queue not stalled")
 	}
 }
 
@@ -415,8 +449,8 @@ func TestSessionWatchdog(t *testing.T) {
 // do not catch it, so pin the args here.
 func TestFFmpegArgsNoNobuffer(t *testing.T) {
 	for _, args := range [][]string{
-		videoFFmpegArgs(1920, 1080, true),
-		videoFFmpegArgs(1280, 720, false),
+		videoFFmpegArgs(1920, 1080, 60, true),
+		videoFFmpegArgs(1280, 720, 30, false),
 		audioFFmpegArgs(),
 	} {
 		joined := strings.Join(args, " ")
@@ -428,11 +462,12 @@ func TestFFmpegArgsNoNobuffer(t *testing.T) {
 			t.Fatalf("probe bound / pipe input missing: %s", joined)
 		}
 	}
-	if got := strings.Join(videoFFmpegArgs(1920, 1080, false), " "); !strings.Contains(got, "scale=1920:1080") {
-		t.Fatalf("1080 scale missing: %s", got)
+	if got := strings.Join(videoFFmpegArgs(1920, 1080, 60, false), " "); !strings.Contains(got, "fps=60,scale=1920:1080") {
+		t.Fatalf("1080 fps/scale missing: %s", got)
 	}
-	if got := strings.Join(videoFFmpegArgs(1280, 720, true), " "); !strings.Contains(got, "-hwaccel auto") {
-		t.Fatalf("hwaccel missing: %s", got)
+	if got := strings.Join(videoFFmpegArgs(1280, 720, 30, true), " "); !strings.Contains(got, "-hwaccel auto") ||
+		!strings.Contains(got, "fps=30,scale=1280:720:flags=fast_bilinear") {
+		t.Fatalf("720p30 hwaccel/fast_bilinear missing: %s", got)
 	}
 }
 

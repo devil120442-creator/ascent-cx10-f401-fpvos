@@ -1,7 +1,7 @@
 package main
 
-// Live overlay rendering at the decoded frame size (1920x1080
-// default, 1280x720 after R). Layout scales from the 1920x1080
+// Live overlay rendering at the decoded frame size (1280x720
+// default since v7, 1920x1080 after R). Layout scales from the 1920x1080
 // design size, so HUD size/font/shadow match the goggles at 1080p.
 // Canopy panels reuse the goggles layout ported in canopy.go (same
 // code as the PC HUD compose tool, so size/font/shadow match the
@@ -21,7 +21,7 @@ func (r *renderer) renderLive(w, h int, pkt *hudPacket, showBF bool, statusLine 
 // (flashing red strip, top centre) and, when settingsLines is
 // non-nil, the A-key alarm settings panel.
 func (r *renderer) renderLiveAlarm(w, h int, pkt *hudPacket, showBF bool, statusLine, alarmBanner string, settingsLines []string, flashOn bool) []byte {
-	c := newCanvas(w, h)
+	c := r.canvas(w, h)
 	textScale := 1.0
 	theme := 0
 	var hud *hudData
@@ -170,7 +170,14 @@ type sparsePixel struct {
 }
 
 func sparsePixels(rgba []byte) []sparsePixel {
-	var out []sparsePixel
+	return sparsePixelsInto(rgba, nil)
+}
+
+// sparsePixelsInto reuses dst's capacity: at the 10 Hz HUD rate
+// a fresh slice + canvas per render was tens of MB/s of
+// allocation and GC pauses on the N3450 (v7 stutter fix).
+func sparsePixelsInto(rgba []byte, dst []sparsePixel) []sparsePixel {
+	out := dst[:0]
 	for i := 0; i+3 < len(rgba); i += 4 {
 		if rgba[i+3] == 0 {
 			continue

@@ -224,6 +224,23 @@ type renderer struct {
 	bf     *bfAtlas
 	font   *fontAtlas
 	wedges map[[3]int]*wedgeMask
+	// Reused overlay canvas (renderLiveAlarm is only called
+	// from the overlay loop): allocating a fresh 3.7-8.3 MB
+	// canvas at 10 Hz was GC pressure on weak PCs.
+	canvasBuf []byte
+}
+
+// canvas returns a zeroed w x h RGBA canvas backed by the
+// reused buffer. The returned slice is only valid until the
+// next render.
+func (r *renderer) canvas(w, h int) *canvas {
+	n := w * h * 4
+	if cap(r.canvasBuf) < n {
+		r.canvasBuf = make([]byte, n)
+	}
+	r.canvasBuf = r.canvasBuf[:n]
+	clear(r.canvasBuf)
+	return &canvas{w, h, r.canvasBuf}
 }
 
 func newRenderer() (*renderer, error) {

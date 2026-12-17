@@ -330,6 +330,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			a.mu.Unlock()
 		case 'R':
 			a.toggleResolution()
+		case 'T':
+			a.toggleFps()
 		case 'M':
 			a.mu.Lock()
 			a.muted = !a.muted

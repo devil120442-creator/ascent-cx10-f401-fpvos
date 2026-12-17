@@ -13,7 +13,7 @@ const (
 	msgBFOff        = "BF OFF"
 	msgBFOn         = "BF ON"
 	msgMuted        = "靜音"
-	msgKeys         = "H HUD / B BF / R 解析度 / A 警報 / M 靜音 / F 全螢幕 / Q 離開"
+	msgKeys         = "H HUD / B BF / R 解析度 / T 幀率 / A 警報 / M 靜音 / F 全螢幕 / Q 離開"
 	msgAlarmTitle   = "HUD LOW ALARMS (A close)"
 	msgAlarmKeys    = "Up/Down select  Left/Right threshold  Space on/off  S sound"
 	msgNoData       = "無資料：確認眼鏡 USB 直播 ON、關閉其他播放器"

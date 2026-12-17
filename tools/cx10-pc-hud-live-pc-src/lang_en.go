@@ -13,7 +13,7 @@ const (
 	msgBFOff        = "BF OFF"
 	msgBFOn         = "BF ON"
 	msgMuted        = "Muted"
-	msgKeys         = "H HUD / B BF / R resolution / A alarms / M mute / F fullscreen / Q quit"
+	msgKeys         = "H HUD / B BF / R resolution / T fps / A alarms / M mute / F fullscreen / Q quit"
 	msgAlarmTitle   = "HUD LOW ALARMS (A close)"
 	msgAlarmKeys    = "Up/Down select  Left/Right threshold  Space on/off  S sound"
 	msgNoData       = "No data: check goggles USB Live ON, close other players"
