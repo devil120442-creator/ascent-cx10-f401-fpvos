@@ -1,4 +1,4 @@
-/* CX10 USB gallery MTP responder (r94 candidate; r93 enumerated
+/* CX10 USB gallery MTP responder (r95 candidate; r94 enumerated
  * as WPD on Windows but Explorer showed no device and the menu
  * could not switch back OFF, see UPDATE-2026-12-17-lou-base-r94).
  *
@@ -68,6 +68,7 @@ enum {
     RC_INVALID_STORAGE = 0x2008, RC_INVALID_HANDLE = 0x2009,
     RC_ACCESS_DENIED = 0x200F, RC_STORE_NOT_AVAILABLE = 0x2013,
     RC_TXN_CANCELLED = 0x201F, RC_INVALID_PROP = 0xA801,
+    RC_INVALID_DEVPROP = 0xA802,
 };
 
 /* Object formats */
@@ -90,6 +91,9 @@ static Object g_objects[MAX_OBJECTS];
 static int g_nobjects = 0;
 static uint32_t g_next_handle = 2;
 static bool g_session_open = false;
+static uint32_t g_session_id = 0;
+static char g_sync_partner[128] = "";
+static char g_friendly_name[128] = "Ascent Goggles Gallery";
 static volatile sig_atomic_t g_stop = 0;
 static bool g_cancel = false;
 
@@ -192,6 +196,8 @@ static void scan_gallery(void) {
     snprintf(next[nn].name, sizeof next[nn].name, "Gallery");
     next[nn].format = FMT_ASSOCIATION;
     next[nn].is_folder = true;
+    struct stat gst;
+    next[nn].mtime = stat(g_gallery, &gst) == 0 ? (int64_t)gst.st_mtime : 0;
     nn++;
     for (int i = 0; i < nf; i++) {
         uint32_t h = 0;
@@ -321,12 +327,12 @@ static bool drain_data_phase(void) {
 /* ---------- datasets ---------- */
 static const uint16_t kOps[] = {
     0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008,
-    0x1009, 0x1014, 0x1015, 0x101B,
+    0x1009, 0x1014, 0x1015, 0x1016, 0x101B,
     0x9801, 0x9802, 0x9803, 0x9805, 0x9810,
 };
 static const uint16_t kProps[] = {
-    0xDC01, 0xDC02, 0xDC03, 0xDC04, 0xDC07, 0xDC08, 0xDC09, 0xDC0B,
-    0xDC41,
+    0xDC01, 0xDC02, 0xDC03, 0xDC04, 0xDC05, 0xDC07, 0xDC08, 0xDC09,
+    0xDC0B, 0xDC0D, 0xDC0E, 0xDC41,
 };
 static void device_info(Buf *b) {
     buf_u16(b, 100);            /* StandardVersion */
@@ -335,24 +341,29 @@ static void device_info(Buf *b) {
     buf_str(b, "microsoft.com: 1.0;");
     buf_u16(b, 0);              /* FunctionalMode */
     buf_u16_array(b, kOps, sizeof kOps / sizeof kOps[0]);
-    buf_u16_array(b, NULL, 0);  /* EventsSupported */
-    static const uint16_t devprops[] = { 0xD402 }; /* FriendlyName */
-    buf_u16_array(b, devprops, 1);
+    /* Android-like event set; an empty list is legal PTP but WPD
+     * hosts are built against devices that advertise these (r95). */
+    static const uint16_t events[] = { 0x4002, 0x4003, 0x4004, 0x4005, 0x4007, 0x400C };
+    buf_u16_array(b, events, sizeof events / sizeof events[0]);
+    static const uint16_t devprops[] = { 0xD401, 0xD402 };
+    buf_u16_array(b, devprops, 2);
     buf_u16_array(b, NULL, 0);  /* CaptureFormats */
     static const uint16_t play[] = { FMT_MP4, FMT_UNDEFINED, FMT_TEXT, FMT_ASSOCIATION };
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r94");
-    buf_str(b, "CX10-GALLERY");
+    buf_str(b, "fpvOS r95");
+    buf_str(b, "CX10-GALLERY-R95"); /* fresh serial: r91-r94 shared one, Windows may cache the failed WPD instance */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
     uint64_t cap = 0, freeb = 0;
     if (statvfs(g_gallery, &vfs) == 0) {
-        cap = (uint64_t)vfs.f_blocks * vfs.f_frsize;
-        freeb = (uint64_t)vfs.f_bavail * vfs.f_frsize;
+        uint64_t unit = vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize;
+        cap = (uint64_t)vfs.f_blocks * unit;
+        freeb = (uint64_t)vfs.f_bavail * unit;
     }
+    if (cap == 0) { cap = 1ull << 30; freeb = cap; } /* never report empty storage */
     buf_u16(b, 0x0004);         /* StorageType: removable RAM */
     buf_u16(b, 0x0002);         /* FilesystemType: generic hierarchical */
     buf_u16(b, 0x0001);         /* AccessCapability: read-only, no deletion */
@@ -388,7 +399,7 @@ static void object_info(Buf *b, const Object *o) {
 static uint16_t prop_datatype(uint16_t prop) {
     switch (prop) {
     case 0xDC01: case 0xDC0B: return 0x0006; /* UINT32 */
-    case 0xDC02: case 0xDC03: return 0x0004; /* UINT16 */
+    case 0xDC02: case 0xDC03: case 0xDC05: case 0xDC0D: case 0xDC0E: return 0x0004;
     case 0xDC04: return 0x0008;              /* UINT64 */
     case 0xDC07: case 0xDC08: case 0xDC09: return 0xFFFF; /* STR */
     case 0xDC41: return 0x000A;              /* UINT128 */
@@ -402,6 +413,8 @@ static void prop_value(Buf *b, const Object *o, uint16_t prop) {
     case 0xDC02: buf_u16(b, o->format); break;
     case 0xDC03: buf_u16(b, 0x0001); break;
     case 0xDC04: buf_u64(b, o->size); break;
+    case 0xDC05: buf_u16(b, o->is_folder ? 0x0001 : 0); break;
+    case 0xDC0D: case 0xDC0E: buf_u16(b, 0); break; /* not hidden/system */
     case 0xDC07: buf_str(b, o->name); break;
     case 0xDC08: case 0xDC09:
         fmt_date(o->mtime, date, sizeof date); buf_str(b, date); break;
@@ -494,11 +507,12 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
     case 0x1002: /* OpenSession */
         if (g_session_open) {
             rc = 0x201E; /* SessionAlreadyOpen, param = session id */
-            resp_par[0] = par[0] ? par[0] : 1; resp_npar = 1;
+            resp_par[0] = g_session_id; resp_npar = 1;
             break;
         }
         scan_gallery();
         g_session_open = true;
+        g_session_id = par[0] ? par[0] : 1;
         break;
     case 0x1003: /* CloseSession */
         g_session_open = false;
@@ -555,20 +569,52 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
         }
         case 0x100A: /* GetThumb: none advertised */
             rc = RC_OP_NOT_SUPPORTED; break;
-        case 0x1014: /* GetDevicePropDesc: FriendlyName only */
-            if (par[0] != 0xD402) rc = RC_INVALID_PROP;
+        case 0x1014: /* GetDevicePropDesc: SyncPartner/FriendlyName */
+            if (par[0] != 0xD401 && par[0] != 0xD402) rc = RC_INVALID_DEVPROP;
             else {
-                buf_u16(&b, 0xD402); buf_u16(&b, 0xFFFF); buf_u8(&b, 0);
-                buf_str(&b, "Ascent Goggles Gallery"); /* default */
-                buf_str(&b, "Ascent Goggles Gallery"); /* current */
+                const char *cur = par[0] == 0xD401 ? g_sync_partner : g_friendly_name;
+                buf_u16(&b, (uint16_t)par[0]); buf_u16(&b, 0xFFFF); buf_u8(&b, 1);
+                buf_str(&b, par[0] == 0xD401 ? "" : "Ascent Goggles Gallery");
+                buf_str(&b, cur);
                 buf_u8(&b, 0); /* FormFlag none */
                 have_data = true;
             }
             break;
         case 0x1015: /* GetDevicePropValue */
-            if (par[0] != 0xD402) rc = RC_INVALID_PROP;
-            else { buf_str(&b, "Ascent Goggles Gallery"); have_data = true; }
+            if (par[0] != 0xD401 && par[0] != 0xD402) rc = RC_INVALID_DEVPROP;
+            else { buf_str(&b, par[0] == 0xD401 ? g_sync_partner : g_friendly_name); have_data = true; }
             break;
+        case 0x1016: { /* SetDevicePropValue: WPD sets these on first
+                        * connect; accept in-memory (not persisted,
+                        * gallery stays read-only) instead of
+                        * OpNotSupported, which can abort WPD setup. */
+            if (par[0] != 0xD401 && par[0] != 0xD402) {
+                if (!drain_data_phase()) { free(b.p); return false; }
+                rc = RC_INVALID_DEVPROP; break;
+            }
+            uint8_t hdr[12];
+            if (!read_all(g_in, hdr, 12)) { free(b.p); return false; }
+            uint32_t total = rd32(hdr);
+            if (total < 12 || total > 4096) { free(b.p); return false; }
+            uint8_t payload[4096];
+            if (total > 12 && !read_all(g_in, payload, total - 12)) { free(b.p); return false; }
+            /* PTP string: u8 count incl NUL, UTF-16LE units. */
+            char *dst = par[0] == 0xD401 ? g_sync_partner : g_friendly_name;
+            size_t dn = 0;
+            if (total > 12) {
+                int units = payload[0];
+                for (int i = 0; i < units && dn < 127; i++) {
+                    size_t off = 1 + (size_t)i * 2;
+                    if (off + 1 >= total - 12) break;
+                    uint16_t u = payload[off] | payload[off + 1] << 8;
+                    if (!u) break;
+                    dst[dn++] = u < 0x80 ? (char)u : '?';
+                }
+            }
+            dst[dn] = 0;
+            fprintf(stderr, "cx10-gallery-mtp: set devprop %04x -> %s\n", par[0], dst);
+            break;
+        }
         case 0x9801: /* GetObjectPropsSupported */
             buf_u16_array(&b, kProps, sizeof kProps / sizeof kProps[0]);
             have_data = true; break;
@@ -798,6 +844,39 @@ static bool write_descriptors(int ep0) {
     memcpy(os_desc + 13, "MTP", 3);            /* CompatibleID */
     /* SubCompatibleID + Reserved stay zero. */
 
+    /* MS OS extended properties (wIndex 5): DeviceInterfaceGUID.
+     * r94 log evidence: Windows enumerated PID_0105 status=OK
+     * class=WPD yet the daemon received ZERO MTP operations and
+     * Explorer showed no device. The WPD shell namespace keys off
+     * the portable-device interface GUID; uMTP-Responder (known
+     * to show in Explorer) advertises it, we only sent the
+     * extended-compatibility descriptor. Add it (r95). */
+    static const char guid_name[] = "DeviceInterfaceGUID";
+    static const char guid_val[] = "{6AC27878-A6FA-4155-BA85-F98F491D4F33}";
+    Buf prop = {0};
+    buf_u8(&prop, 0);                 /* interface */
+    buf_u32(&prop, 0);                /* dwLength, patched below */
+    buf_u16(&prop, 1);                /* bcdVersion */
+    buf_u16(&prop, 5);                /* wIndex: ext properties */
+    buf_u16(&prop, 1);                /* wCount */
+    size_t prop_start = prop.len;
+    buf_u32(&prop, 0);                /* dwSize, patched below */
+    buf_u32(&prop, 1);                /* dwPropertyDataType: REG_SZ */
+    buf_u16(&prop, (uint16_t)((strlen(guid_name) + 1) * 2));
+    for (const char *c = guid_name; ; c++) {
+        buf_u16(&prop, (uint8_t)*c);
+        if (!*c) break;
+    }
+    buf_u32(&prop, (uint32_t)((strlen(guid_val) + 1) * 2));
+    for (const char *c = guid_val; ; c++) {
+        buf_u16(&prop, (uint8_t)*c);
+        if (!*c) break;
+    }
+    uint32_t prop_size = (uint32_t)(prop.len - prop_start);
+    memcpy(prop.p + prop_start, &prop_size, 4);
+    uint32_t prop_total = (uint32_t)prop.len;
+    memcpy(prop.p + 1, &prop_total, 4);
+
     Buf b = {0};
     buf_u32(&b, FUNCTIONFS_DESCRIPTORS_MAGIC_V2);
     buf_u32(&b, 0); /* length, patched below */
@@ -805,10 +884,12 @@ static bool write_descriptors(int ep0) {
                 FUNCTIONFS_HAS_MS_OS_DESC);
     buf_u32(&b, 4); /* fs_count */
     buf_u32(&b, 4); /* hs_count */
-    buf_u32(&b, 1); /* os_count */
+    buf_u32(&b, 2); /* os_count: ext compat + ext properties */
     buf_put(&b, fs_desc, sizeof fs_desc);
     buf_put(&b, hs_desc, sizeof hs_desc);
     buf_put(&b, os_desc, sizeof os_desc);
+    buf_put(&b, prop.p, prop.len);
+    free(prop.p);
     uint32_t len = (uint32_t)b.len;
     memcpy(b.p + 4, &len, 4);
     bool ok = write_all(ep0, b.p, b.len);
@@ -1006,7 +1087,7 @@ int main(void) {
     uint32_t par_list[] = {FOLDER_HANDLE, 0, 0xFFFFFFFFu, 0, 1};
     test_send(0x9805, 6, par_list, 5); /* GetObjectPropList */
     type = test_recv(&code, &pl, &plen);
-    CHECK(type == 2 && plen > 4 && rd32(pl) == 3 * 9, "prop list folder+2 files x9 props");
+    CHECK(type == 2 && plen > 4 && rd32(pl) == 3 * 12, "prop list folder+2 files x12 props");
     free(pl);
     type = test_recv(&code, &pl, &plen); free(pl);
 
@@ -1053,7 +1134,27 @@ int main(void) {
     uint32_t par_root[] = {0, 0, 0xFFFFFFFFu, 0, 0};
     test_send(0x9805, 14, par_root, 5); /* GetObjectPropList root */
     type = test_recv(&code, &pl, &plen);
-    CHECK(type == 2 && plen > 4 && rd32(pl) == 9, "prop list root = folder only");
+    CHECK(type == 2 && plen > 4 && rd32(pl) == 12, "prop list root = folder only");
+    free(pl);
+    type = test_recv(&code, &pl, &plen); free(pl);
+
+    uint32_t syncp[] = {0xD401};
+    test_send(0x1016, 15, syncp, 1); /* SetDevicePropValue SyncPartner */
+    {
+        uint8_t ds[12 + 1 + 6];
+        uint32_t tot = sizeof ds;
+        ds[0]=tot; ds[1]=tot>>8; ds[2]=0; ds[3]=0; ds[4]=2; ds[5]=0;
+        ds[6]=0x16; ds[7]=0x10; ds[8]=15; ds[9]=0; ds[10]=0; ds[11]=0;
+        ds[12]=3; ds[13]='P'; ds[14]=0; ds[15]='C'; ds[16]=0; ds[17]=0; ds[18]=0;
+        write_all(g_test_fd, ds, sizeof ds);
+    }
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK, "set sync partner accepted");
+    free(pl);
+    test_send(0x1015, 16, syncp, 1);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen == 7 && pl[0] == 3 && pl[1] == 'P',
+          "sync partner read back");
     free(pl);
     type = test_recv(&code, &pl, &plen); free(pl);
 

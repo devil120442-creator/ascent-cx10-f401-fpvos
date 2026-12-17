@@ -1,5 +1,5 @@
 #!/bin/sh
-# CX10 USB gallery (r94 candidate): switch the USB gadget from
+# CX10 USB gallery (r95 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
 #
@@ -254,7 +254,7 @@ start() {
     if ! step "link ffs.mtp into config" ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/ffs.mtp"; then
         fail_at "link-ffs.mtp"; return 1
     fi
-    echo 0x0105 > "$g/idProduct" || say "FAIL: idProduct write"
+    echo 0x0106 > "$g/idProduct"  # fresh PID: Windows may cache the failed r91-r94 0105 WPD instance || say "FAIL: idProduct write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -280,7 +280,7 @@ start() {
     [ ! -e "$g/configs/c.1/ncm.usb0" ] || { say "verify FAIL: ncm still linked"; ok=0; }
     pid=$(cat "$g/idProduct" 2>/dev/null)
     say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null)"
-    case "$pid" in *0105*) ;; *) say "verify FAIL: idProduct not 0x0105"; ok=0 ;; esac
+    case "$pid" in *0106*) ;; *) say "verify FAIL: idProduct not 0x0106"; ok=0 ;; esac
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     udc_state
     if [ "$ok" != 1 ]; then

@@ -1,13 +1,13 @@
-// cx10-usb-gallery-test v3: one-click auto test for the r94 USB
+// cx10-usb-gallery-test v4: one-click auto test for the r94 USB
 // gallery (MTP) switch. r91 was flashed and switched ON but no
 // device appeared in Windows Explorer (2026-12-17). This tool
 // splits the failure without manual Device Manager digging:
 //   1. Windows PnP snapshot of VID_1D6B devices (0104 = USB
-//      network NCM+ACM, 0105 = MTP gallery).
+//      network NCM+ACM, 0105/0106 = MTP gallery).
 //   2. SSH (gallery OFF) fetch of /run/cx10-usb-gallery.log plus
 //      gadget state, with sentinel + re-read on truncation.
 //   3. 90 s PnP watch while the user toggles USB gallery ON,
-//      detecting whether PID_0105 ever enumerates. r92 fell back
+//      detecting whether PID_0105/0106 ever enumerates. r92 fell back
 //      to OFF by itself (start failed and rolled back), so after
 //      the watch it SSHes again: if the switch rolled back, the
 //      network is back and /run/cx10-usb-gallery.fail names the
@@ -82,6 +82,10 @@ func queryPnP() ([]pnpDevice, string, error) {
 	return parsePnP(string(out)), string(out), err
 }
 
+func hasMTP(devs []pnpDevice) bool {
+	return hasPID(devs, "0105") || hasPID(devs, "0106")
+}
+
 func hasPID(devs []pnpDevice, pid string) bool {
 	for _, d := range devs {
 		if d.PID == pid {
@@ -93,7 +97,7 @@ func hasPID(devs []pnpDevice, pid string) bool {
 
 // verdict classifies the final PnP state.
 func verdict(devs []pnpDevice, sawMTP bool) string {
-	if sawMTP || hasPID(devs, "0105") {
+	if sawMTP || hasMTP(devs) {
 		return msgVerdictOK
 	}
 	if len(devs) == 0 {
@@ -103,6 +107,19 @@ func verdict(devs []pnpDevice, sawMTP bool) string {
 		return msgVerdictOnlyNet
 	}
 	return msgVerdictUnknown
+}
+
+// queryPnPDetail dumps problem code / driver / service for every
+// 1d6b device: status=OK class=WPD with no Explorer entry (r93/r94)
+// needs the problem code and driver binding, not just presence.
+func queryPnPDetail() string {
+	script := `Get-PnpDevice | Where-Object { $_.InstanceId -match 'VID_1D6B' } | ForEach-Object { $d=$_; "== $($d.InstanceId) name=$($d.FriendlyName) status=$($d.Status) class=$($d.Class) present=$($d.Present)"; Get-PnpDeviceProperty -InstanceId $d.InstanceId -ErrorAction SilentlyContinue | Where-Object { $_.KeyName -match 'ProblemCode|ProblemStatus|Driver|Service|Manufacturer|BusReportedDeviceDesc|DeviceDesc|LocationInfo|ContainerId' } | ForEach-Object { "   $($_.KeyName) = $($_.Data)" } }`
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Sprintf("PnP detail error: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 const sshCmd = `echo MODEL=$(cat /sys/firmware/devicetree/base/model 2>/dev/null); ` +
@@ -166,7 +183,7 @@ func main() {
 
 	exe, _ := os.Executable()
 	logPath := filepath.Join(filepath.Dir(exe),
-		"cx10-usb-gallery-test-v3-"+time.Now().Format("20060102-150405")+".log")
+		"cx10-usb-gallery-test-v4-"+time.Now().Format("20060102-150405")+".log")
 	lf, err := os.Create(logPath)
 	if err != nil {
 		lf = os.Stdout
@@ -192,6 +209,9 @@ func main() {
 	for _, d := range devs {
 		say("  %s  name=%q status=%s class=%s", d.InstanceID, d.Name, d.Status, d.Class)
 	}
+	if detail := queryPnPDetail(); detail != "" {
+		say("%s", detail)
+	}
 	say("")
 
 	say("%s", msgPhaseSSH)
@@ -204,12 +224,12 @@ func main() {
 
 	say("%s", msgWatch)
 	start := time.Now()
-	sawMTP := hasPID(devs, "0105")
+	sawMTP := hasMTP(devs)
 	deadline := start.Add(time.Duration(*watchSec) * time.Second)
 	for !sawMTP && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Second)
 		devs, _, err = queryPnP()
-		if err == nil && hasPID(devs, "0105") {
+		if err == nil && hasMTP(devs) {
 			sawMTP = true
 			say(msgWatchFound, time.Since(start).Round(time.Second))
 			for _, d := range devs {
@@ -237,7 +257,7 @@ func main() {
 	offOK := false
 	for time.Now().Before(offDeadline) {
 		devs, _, err = queryPnP()
-		if err == nil && !hasPID(devs, "0105") && hasPID(devs, "0104") {
+		if err == nil && !hasMTP(devs) && hasPID(devs, "0104") {
 			offOK = true
 			say(msgWatchOffFound, time.Since(offStart).Round(time.Second))
 			break
