@@ -1,6 +1,6 @@
 # CX10 USB 直播 Android 版 / Android viewer
 
-眼鏡 USB 直播的 Android 觀看 app v10（v9 實機聲音正常但影像第一幀後丟幀：餵幀等待 8ms→120ms、佇列過期上限 1.5MB、溢位清 TS/ADTS 半包、畫面停滯 watchdog；v9 接收/解碼分離佇列修偶爾卡頓、錄影加重，狀態列加佇列/溢位判讀；v8 修 r85 Pad 重連黑閃迴圈：render 上限約 60 fps、等 keyframe 放寬 4 秒、重連保留上一幀；v7 加聲音；v6 實機影像正常但音訊沒進來，v7 音訊解碼跨 session 保留、404 fallback 30 秒自動重試 /stream.ts、零音訊封包最多重連 2 次重觸發 cmd43，狀態列分段判讀音訊卡在哪一段）：USB-C 資料線
+眼鏡 USB 直播的 Android 觀看 app v12（Pad 5 v11 影片 2026-12-17：1536x864、AU 90 fps、顯示 40–42 fps、佇列 524→1217KB、捨層 0、峰值 1535KB 溢位重連 session=11；編碼全 tid0，temporal 捨層永不觸發。v12 批次處理佇列 chunk（64KB）、輸出 drain 節流 4ms、音訊 drain 50ms、餵幀等待 4ms 切片，佇列深時降 render（18→33/100ms，解碼鏈不動），捨層改 LoadShedder latch 到 keyframe（Dot v11 建議），狀態列加輸出 fps/tid峰值。候選，未實機確認。v10：v9 實機聲音正常但影像第一幀後丟幀：餵幀等待 8ms→120ms、佇列過期上限 1.5MB、溢位清 TS/ADTS 半包、畫面停滯 watchdog；v9 接收/解碼分離佇列修偶爾卡頓、錄影加重，狀態列加佇列/溢位判讀；v8 修 r85 Pad 重連黑閃迴圈：render 上限約 60 fps、等 keyframe 放寬 4 秒、重連保留上一幀；v7 加聲音；v6 實機影像正常但音訊沒進來，v7 音訊解碼跨 session 保留、404 fallback 30 秒自動重試 /stream.ts、零音訊封包最多重連 2 次重觸發 cmd43，狀態列分段判讀音訊卡在哪一段）：USB-C 資料線
 直連，眼鏡 r83+ 以 CDC-NCM（192.168.3.1）送 MPEG-TS
 （H.265 + AAC-LC 8 kHz mono 麥克風聲音，`/stream.ts`），
 MediaCodec 低延遲硬解影音、AudioTrack 低延遲播放。舊韌體
@@ -13,7 +13,7 @@ claim NCM 介面自己講 NTB16 + ARP/IPv4/TCP（Pad 5 等 kernel
 Pad 5 v2 已實機確認可播、延遲正常）。無 HUD、單一 viewer。
 Lite+ 有麥克風才有聲音，Lite 無麥克風沒聲屬正常。
 
-Android viewer v10 (v9 hardware: sound normal but picture dropped after the first frame; feed wait 8 ms to 120 ms, stale queue bound 1.5 MB, overflow clears TS/ADTS partials, frozen-picture watchdog; v9 receive/decode split queue fixes occasional stutter, worse while recording, queue/overflow in status line; v8 fixes the r85 Pad reconnect black-flash loop: ~60 fps render cap, 4 s keyframe wait, last frame kept across reconnects; v7 with audio; v6 picture was normal on hardware but no audio came in, v7 keeps the audio decoder across sessions, retries /stream.ts 30 s after a 404 fallback, reconnects at most twice on zero audio packets to retrigger cmd43, and names the stalled audio stage in the status line) for the CX10 USB live stream:
+Android viewer v12 (Pad 5 v11 video 2026-12-17: 1536x864, AU 90 fps, display 40-42 fps, queue 524->1217 KB, shed 0, overflow at 1535 KB peak, session=11; the encoder marks every AU tid 0 so temporal shedding never fired. v12 batches queued chunks (64 KB), throttles output drain to 4 ms and audio drain to 50 ms, waits for input buffers in 4 ms slices, sheds render load while the queue is deep (18->33/100 ms, decode chain untouched), latches the temporal-shed ceiling until the next keyframe (Dot v11 review), and shows decoder output fps / max temporal id. Candidate, not hardware-confirmed. v10: v9 hardware sound normal but picture dropped after the first frame; feed wait 8 ms to 120 ms, stale queue bound 1.5 MB, overflow clears TS/ADTS partials, frozen-picture watchdog; v9 receive/decode split queue fixes occasional stutter, worse while recording, queue/overflow in status line; v8 fixes the r85 Pad reconnect black-flash loop: ~60 fps render cap, 4 s keyframe wait, last frame kept across reconnects; v7 with audio; v6 picture was normal on hardware but no audio came in, v7 keeps the audio decoder across sessions, retries /stream.ts 30 s after a 404 fallback, reconnects at most twice on zero audio packets to retrigger cmd43, and names the stalled audio stage in the status line) for the CX10 USB live stream:
 MPEG-TS (H.265 + AAC-LC 8 kHz mono microphone audio,
 `/stream.ts`, goggles r83+) over CDC-NCM, MediaCodec low-latency
 video decode plus AAC decode to a low-latency AudioTrack. Older
@@ -29,9 +29,9 @@ has none.
 
 ## 安裝與測試（候選，未實機確認）
 
-1. 把 `cx10-usb-stream-android-v10.apk` 傳到手機/平板
+1. 把 `cx10-usb-stream-android-v12.apk` 傳到手機/平板
    （Xiaomi Pad 5），允許安裝未知來源 app 後安裝（覆蓋舊版，
-   versionCode 10）。
+   versionCode 12）。
 2. 眼鏡 r87/r86（聲音需 r83+；r87 修錄影時直播卡頓）：天空端連線有畫面（Lite+ 有
    麥克風），SYSTEM > USB 直播切 ON（預設 OFF）。
 3. 關掉 PC/iPhone 端播放器（單一 viewer，佔住會回 503）。
