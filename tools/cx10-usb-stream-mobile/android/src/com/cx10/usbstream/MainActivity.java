@@ -1,6 +1,11 @@
 package com.cx10.usbstream;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.SharedPreferences;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -33,6 +38,8 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.ScrollView;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -258,6 +265,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     };
     private Button connectButton;
+    // v17: selectable low-value HUD alarms (HudAlarm). Banner is
+    // top-centre, flashing; beep repeats while active.
+    private final HudAlarm hudAlarm = new HudAlarm();
+    private Button alarmButton;
+    private TextView alarmView;
+    private volatile String alarmBanner = "";
+    private long lastAlarmBeepMs;
+    private ToneGenerator alarmTone;
 
     private volatile boolean running;
     private volatile boolean wantConnect = true;
@@ -438,6 +453,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         rp.setMargins(0, dp(12), dp(14), 0);
         root.addView(recStatusView, rp);
 
+        alarmView = new TextView(this);
+        alarmView.setTextColor(0xffffffff);
+        alarmView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        alarmView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        alarmView.setBackground(pillBackground(0xd9b00020, 0xffff5252));
+        alarmView.setPadding(dp(20), dp(10), dp(20), dp(10));
+        alarmView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams ap = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        ap.setMargins(dp(14), dp(56), dp(14), 0);
+        root.addView(alarmView, ap);
+        loadAlarmPrefs();
+
         controlBar = new LinearLayout(this);
         controlBar.setOrientation(LinearLayout.HORIZONTAL);
         controlBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -492,6 +522,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         });
         controlBar.addView(bfButton);
+        alarmButton = pillButton(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showAlarmSettings();
+                pokeControls();
+            }
+        });
+        alarmButton.setText("警報");
+        controlBar.addView(alarmButton);
         debugButton = pillButton(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 setDebugVisible(!debugVisible);
@@ -541,6 +579,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onDestroy() {
         if (recorder != null) recorder.close();
+        if (alarmTone != null) { alarmTone.release(); alarmTone = null; }
         wantConnect = false;
         stopWorker();
         releaseAudioCodec();
@@ -654,6 +693,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     }, "cx10-rec-reconnect").start();
                 }
                 updateRecStatus();
+                updateAlarmBanner();
                 if (recorder.isWanted()) updateRecButton();
             }
             uiHandler.postDelayed(this, 500);
@@ -682,6 +722,152 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             recStatusView.setText(text);
             recStatusView.setVisibility(View.VISIBLE);
         }
+    }
+
+    // ---- Low-value alarms (v17) ------------------------------------------
+
+    private void loadAlarmPrefs() {
+        SharedPreferences prefs =
+                getSharedPreferences("cx10-alarms", MODE_PRIVATE);
+        hudAlarm.sound = prefs.getBoolean("sound", true);
+        for (HudAlarm.Item it : hudAlarm.items) {
+            it.enabled = prefs.getBoolean(it.key + ".on", it.enabled);
+            it.threshold = prefs.getFloat(it.key + ".thr",
+                    (float) it.threshold);
+        }
+    }
+
+    private void saveAlarmPrefs() {
+        SharedPreferences.Editor e =
+                getSharedPreferences("cx10-alarms", MODE_PRIVATE).edit();
+        e.putBoolean("sound", hudAlarm.sound);
+        for (HudAlarm.Item it : hudAlarm.items) {
+            e.putBoolean(it.key + ".on", it.enabled);
+            e.putFloat(it.key + ".thr", (float) it.threshold);
+        }
+        e.apply();
+    }
+
+    /** UI thread, on every drawn HUD packet. */
+    private void updateAlarms() {
+        alarmBanner = hudAlarm.evaluate(currentHud);
+        updateAlarmBanner();
+    }
+
+    /** Flash + beep while an alarm is active (500 ms tick). */
+    private void updateAlarmBanner() {
+        if (alarmView == null) return;
+        if (alarmBanner.isEmpty()) {
+            alarmView.setVisibility(View.GONE);
+            return;
+        }
+        alarmView.setText(alarmBanner);
+        // Flash by alternating alpha; text stays readable.
+        boolean phase = (System.currentTimeMillis() / 500) % 2 == 0;
+        alarmView.setAlpha(phase ? 1f : 0.45f);
+        alarmView.setVisibility(View.VISIBLE);
+        long now = System.currentTimeMillis();
+        if (hudAlarm.sound && now - lastAlarmBeepMs >= 2000) {
+            lastAlarmBeepMs = now;
+            try {
+                if (alarmTone == null) {
+                    alarmTone = new ToneGenerator(
+                            AudioManager.STREAM_ALARM, 80);
+                }
+                alarmTone.startTone(ToneGenerator.TONE_PROP_BEEP, 250);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private void showAlarmSettings() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(8));
+        TextView note = new TextView(this);
+        note.setText("勾選要監看的項目，低於門檻跳警報橫幅"
+                + (hudAlarm.sound ? "並嗶聲" : "")
+                + "。電池門檻為單節電壓，眼鏡顯示 PACK 時自動換算。");
+        box.addView(note);
+        final CheckBox soundBox = new CheckBox(this);
+        soundBox.setText("警報聲音");
+        soundBox.setChecked(hudAlarm.sound);
+        soundBox.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                hudAlarm.sound = soundBox.isChecked();
+                saveAlarmPrefs();
+            }
+        });
+        box.addView(soundBox);
+        for (final HudAlarm.Item it : hudAlarm.items) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            final CheckBox on = new CheckBox(this);
+            on.setChecked(it.enabled);
+            on.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    it.enabled = on.isChecked();
+                    saveAlarmPrefs();
+                    updateAlarms();
+                }
+            });
+            row.addView(on);
+            final TextView label = new TextView(this);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            final Runnable refresh = new Runnable() {
+                @Override public void run() {
+                    String cur = it.haveValue
+                            ? it.format(it.value)
+                                    + ("battery".equals(it.key)
+                                            && !it.valueLabel.isEmpty()
+                                            ? " " + it.valueLabel : "")
+                            : "--";
+                    label.setText(it.name + "  現在 " + cur
+                            + "  低於 " + it.format(it.threshold));
+                }
+            };
+            refresh.run();
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            row.addView(label, lp);
+            Button minus = new Button(this);
+            minus.setText("-");
+            minus.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    it.adjust(-1);
+                    saveAlarmPrefs();
+                    refresh.run();
+                    updateAlarms();
+                }
+            });
+            row.addView(minus);
+            Button plus = new Button(this);
+            plus.setText("+");
+            plus.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    it.adjust(1);
+                    saveAlarmPrefs();
+                    refresh.run();
+                    updateAlarms();
+                }
+            });
+            row.addView(plus);
+            box.addView(row);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("HUD 低值警報")
+                .setView(scroll)
+                .setPositiveButton("完成",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(
+                                    DialogInterface d, int w) {
+                                saveAlarmPrefs();
+                                updateAlarms();
+                            }
+                        })
+                .show();
     }
 
     private void updateHudButtons() {
@@ -773,7 +959,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     + " age=" + Math.max(0, now - currentHud.receivedMs)
                     + "ms";
         }
-        if (changed) updateHudOverlay();
+        if (changed) {
+            updateHudOverlay();
+            updateAlarms();
+        }
         boolean more;
         synchronized (pendingHud) {
             more = !pendingHud.isEmpty();
@@ -795,6 +984,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statHudSeq = 0;
         lastHudPacketMs = 0;
         statHud = "等待 HUD（眼鏡需 r113+）";
+        alarmBanner = hudAlarm.evaluate(null);
         hudHandler.post(new Runnable() {
             @Override public void run() {
                 if (hudOverlay != null) hudOverlay.clear();

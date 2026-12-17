@@ -105,6 +105,10 @@ type app struct {
 	hudCount int
 	hudErrs  int
 	dirty    bool
+	alarms   *hudAlarms // selectable low-value alarms (v6)
+	alarmSel int
+	alarmUI  bool // A-key settings panel open
+	flashPh  bool
 
 	frames   atomic.Int64
 	fps      atomic.Int64
@@ -221,6 +225,20 @@ func (a *app) refreshOverlay() {
 		a.pkt = nil
 		changed = true
 	}
+	// Low-value alarms follow the drawn packet; the banner
+	// flashes at 2 Hz and beeps every 2 s while active.
+	banner := a.alarms.evaluate(a.pkt)
+	if banner != "" {
+		phase := (now.UnixMilli()/500)%2 == 0
+		if phase != a.flashPh {
+			a.flashPh = phase
+			changed = true
+		}
+		if a.alarms.sound && now.Sub(a.alarms.lastBeep) >= 2*time.Second {
+			a.alarms.lastBeep = now
+			go beepAlarm()
+		}
+	}
 	if !changed {
 		a.mu.Unlock()
 		return
@@ -239,11 +257,18 @@ func (a *app) refreshOverlay() {
 			showBF = true
 		}
 	}
+	banner = a.alarms.banner
+	flash := a.flashPh
+	var settings []string
+	if a.alarmUI {
+		settings = a.alarms.settingsLines(a.alarmSel)
+	}
 	a.mu.Unlock()
 	status := a.statusLine()
 	w, h := a.resolution()
 
-	rgba := a.renderer.renderLive(w, h, pkt, showBF, status)
+	rgba := a.renderer.renderLiveAlarm(w, h, pkt, showBF, status,
+		banner, settings, flash)
 	sparse := sparsePixels(rgba)
 	a.mu.Lock()
 	a.overlay = sparse
@@ -324,8 +349,11 @@ func main() {
 		logf("-res must be 1080 or 720, got %d", *flagRes)
 		os.Exit(2)
 	}
+	alarms := newHudAlarms()
+	alarms.load()
 	a := &app{
 		renderer: r,
+		alarms:   alarms,
 		hudOn:    *flagHud,
 		res1080:  *flagRes == 1080,
 		status:   msgConnecting,

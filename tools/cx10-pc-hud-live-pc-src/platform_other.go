@@ -27,3 +27,5 @@ func hideConsole(cmd *exec.Cmd) {}
 func runWindow(a *app) error {
 	return fmt.Errorf("PC HUD live viewer is Windows-only")
 }
+
+func beepAlarm() {}

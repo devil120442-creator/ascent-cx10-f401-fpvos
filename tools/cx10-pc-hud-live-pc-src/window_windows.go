@@ -68,6 +68,7 @@ var (
 	pTextOutW           = gdi32.NewProc("TextOutW")
 	pSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
 	pGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
+	pBeep               = kernel32.NewProc("Beep")
 )
 
 const (
@@ -276,9 +277,47 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmKeyDown:
 		a := win.app
+		if a.alarmUI {
+			// Alarm settings panel captures navigation keys;
+			// A/Esc closes it instead of quitting.
+			a.mu.Lock()
+			switch wParam {
+			case 'A', vkEscape:
+				a.alarmUI = false
+			case 0x26: // VK_UP
+				a.alarmSel = (a.alarmSel + len(a.alarms.items) - 1) % len(a.alarms.items)
+			case 0x28: // VK_DOWN
+				a.alarmSel = (a.alarmSel + 1) % len(a.alarms.items)
+			case 0x25: // VK_LEFT
+				a.alarms.items[a.alarmSel].adjust(-1)
+				a.alarms.save()
+			case 0x27: // VK_RIGHT
+				a.alarms.items[a.alarmSel].adjust(1)
+				a.alarms.save()
+			case 0x20: // VK_SPACE
+				it := a.alarms.items[a.alarmSel]
+				it.enabled = !it.enabled
+				a.alarms.save()
+			case 'S':
+				a.alarms.sound = !a.alarms.sound
+				a.alarms.save()
+			case 'Q':
+				a.mu.Unlock()
+				pPostQuitMessage.Call(0)
+				return 0
+			}
+			a.dirty = true
+			a.mu.Unlock()
+			return 0
+		}
 		switch wParam {
 		case vkEscape, 'Q':
 			pPostQuitMessage.Call(0)
+		case 'A':
+			a.mu.Lock()
+			a.alarmUI = true
+			a.dirty = true
+			a.mu.Unlock()
 		case 'H':
 			a.mu.Lock()
 			a.hudOn = !a.hudOn
@@ -466,4 +505,10 @@ func toggleFullscreen(hwnd uintptr) {
 			swpNoZOrder|swpFrameChanged)
 		win.fullscreen = false
 	}
+}
+
+// beepAlarm sounds the low-value alarm (kernel32 Beep blocks
+// for its duration; callers run it in a goroutine).
+func beepAlarm() {
+	pBeep.Call(880, 250)
 }

@@ -14,6 +14,13 @@ import "math"
 // renderLive draws one HUD overlay. pkt may be nil (waiting for HUD);
 // statusLine is drawn at the bottom when non-empty.
 func (r *renderer) renderLive(w, h int, pkt *hudPacket, showBF bool, statusLine string) []byte {
+	return r.renderLiveAlarm(w, h, pkt, showBF, statusLine, "", nil, true)
+}
+
+// renderLiveAlarm additionally draws the low-value alarm banner
+// (flashing red strip, top centre) and, when settingsLines is
+// non-nil, the A-key alarm settings panel.
+func (r *renderer) renderLiveAlarm(w, h int, pkt *hudPacket, showBF bool, statusLine, alarmBanner string, settingsLines []string, flashOn bool) []byte {
 	c := newCanvas(w, h)
 	textScale := 1.0
 	theme := 0
@@ -53,6 +60,44 @@ func (r *renderer) renderLive(w, h int, pkt *hudPacket, showBF bool, statusLine 
 	}
 	if showBF && pkt != nil && pkt.osdFresh && pkt.grid != nil {
 		c.drawBF(r.bf, pkt.grid)
+	}
+	if alarmBanner != "" {
+		size := 34 * float64(h) / 1080
+		alpha := 235
+		if !flashOn {
+			alpha = 110
+		}
+		y0 := int(64 * float64(h) / 1080)
+		y1 := y0 + int(size*1.7)
+		for y := y0; y < y1 && y < h; y++ {
+			for x := 0; x < w; x++ {
+				c.blend(x, y, 176, 0, 32, uint8(alpha))
+			}
+		}
+		r.canvasText(c, alarmBanner,
+			(float64(w)-r.canvasAdvance(alarmBanner, size, 1))/2,
+			float64(y0)+size*1.25, size, rgb{1, 1, 1}, 1, 1)
+	}
+	if settingsLines != nil {
+		size := 26 * float64(h) / 1080
+		lineH := size * 1.45
+		boxW := float64(w) * 0.72
+		boxH := lineH*float64(len(settingsLines)) + size
+		x0 := (float64(w) - boxW) / 2
+		y0 := (float64(h) - boxH) / 2
+		for y := int(y0); y < int(y0+boxH) && y < h; y++ {
+			for x := int(x0); x < int(x0+boxW) && x < w; x++ {
+				c.blend(x, y, 4, 18, 32, 225)
+			}
+		}
+		for i, line := range settingsLines {
+			col := th.text
+			if i == 0 {
+				col = rgb{1, 0.45, 0.45}
+			}
+			r.canvasText(c, line, x0+size*0.7,
+				y0+size+lineH*float64(i), size, col, 1, 1)
+		}
 	}
 	if statusLine != "" {
 		size := 20 * float64(h) / 1080
