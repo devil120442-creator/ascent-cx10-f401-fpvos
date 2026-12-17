@@ -1,5 +1,5 @@
 #!/bin/sh
-# CX10 USB gallery (r93 candidate): switch the USB gadget from
+# CX10 USB gallery (r94 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
 #
@@ -48,10 +48,23 @@ marker=/run/cx10-usb-gallery.on
 ready=/run/cx10-usb-gallery.ready
 pidfile=/run/cx10-usb-gallery.pid
 log=/run/cx10-usb-gallery.log
+plog=/persist/cx10-usb-gallery.log
 failfile=/run/cx10-usb-gallery.fail
 daemon=/usr/sbin/cx10-gallery-mtp
 
-say() { echo "cx10-usb-gallery: $*" >> "$log"; echo "cx10-usb-gallery: $*"; }
+say() {
+    echo "cx10-usb-gallery: $*" >> "$log"
+    # Persistent copy (r94): /run dies with the reboot that is the
+    # only escape when OFF fails. Rotate at 256 KiB.
+    if [ -d /persist ]; then
+        sz=$(wc -c < "$plog" 2>/dev/null || echo 0)
+        if [ "$sz" -gt 262144 ] 2>/dev/null; then
+            tail -c 131072 "$plog" > "$plog.tmp" 2>/dev/null && mv "$plog.tmp" "$plog"
+        fi
+        echo "cx10-usb-gallery: $*" >> "$plog" 2>/dev/null || true
+    fi
+    echo "cx10-usb-gallery: $*"
+}
 # step NAME CMD...: run, log result, return CMD status.
 step() {
     name=$1; shift
@@ -104,17 +117,29 @@ ensure_os_desc() {
 
 restore_network() {
     # Back to the S40 state: NCM+ACM, composite class, product id
-    # 0x0104, usb0 addressed, DHCP alive. Verifies the result and
-    # returns nonzero if the network did not actually come back;
-    # the marker is only cleared on verified success.
-    unbind
-    rm -f "$g/configs/c.1/ffs.mtp"
+    # 0x0104, usb0 addressed, DHCP alive.
+    #
+    # r94: this must NEVER trap the user in MTP. r93 verified
+    # usb0/DHCP once, immediately after bind; usb0 can appear
+    # late, verify failed, the marker stayed, the S41 watchdog
+    # kept skipping (marker = gallery ON), and every OFF retry
+    # failed the same way -- "cannot switch back OFF" with the
+    # reboot as the only escape. Now: clear the marker FIRST so
+    # the watchdog can help, kill the daemon before unbind, wait
+    # for usb0 with retries, log the verify result, and always
+    # return 0 (best-effort rescue; watchdog + replug finish it).
+    rm -f "$marker" "$ready"
     if [ -s "$pidfile" ]; then
         kill "$(cat "$pidfile")" 2>/dev/null || true
-        sleep 1
+        i=0
+        while kill -0 "$(cat "$pidfile")" 2>/dev/null && [ "$i" -lt 20 ]; do
+            sleep 0.1; i=$((i + 1))
+        done
         kill -9 "$(cat "$pidfile")" 2>/dev/null || true
         rm -f "$pidfile"
     fi
+    unbind
+    rm -f "$g/configs/c.1/ffs.mtp"
     mountpoint -q "$ffs_dir" && umount "$ffs_dir" 2>/dev/null
     rmdir "$g/functions/ffs.mtp" 2>/dev/null || true
     echo 0x0104 > "$g/idProduct" 2>/dev/null || true
@@ -126,36 +151,40 @@ restore_network() {
     [ -e "$g/configs/c.1/ncm.usb0" ] || ln -s "$g/functions/ncm.usb0" "$g/configs/c.1/ncm.usb0"
     [ -e "$g/configs/c.1/acm.usb0" ] || ln -s "$g/functions/acm.usb0" "$g/configs/c.1/acm.usb0"
     ensure_os_desc
-    step "bind NCM+ACM" bind || return 1
+    step "bind NCM+ACM" bind || say "WARN: bind failed, watchdog will retry"
     soft_reconnect
-    ip address replace 192.168.3.1/24 dev usb0 2>/dev/null || true
-    ip link set usb0 up 2>/dev/null || true
-    if [ ! -s /run/ar9311-usb-udhcpd/pid ] || \
-       ! kill -0 "$(cat /run/ar9311-usb-udhcpd/pid 2>/dev/null)" 2>/dev/null; then
-        [ -f /run/ar9311-usb-udhcpd/conf ] && \
-            udhcpd /run/ar9311-usb-udhcpd/conf 2>>"$log" || true
-    fi
-    # Verify by device state, not by commands having run.
-    ok=1
-    [ "$(cat "$g/UDC" 2>/dev/null)" = "8000000.usb" ] || { say "verify FAIL: UDC not bound"; ok=0; }
-    [ -e "$g/configs/c.1/ncm.usb0" ] && [ -e "$g/configs/c.1/acm.usb0" ] || { say "verify FAIL: ncm/acm link missing"; ok=0; }
-    ip address show dev usb0 2>/dev/null | grep -q "192.168.3.1/24" || { say "verify FAIL: usb0 address missing"; ok=0; }
-    ip link show dev usb0 2>/dev/null | grep -q "state UP\|LOWER_UP\|,UP" || say "note: usb0 not UP yet (host may be unplugged)"
-    if [ -s /run/ar9311-usb-udhcpd/pid ] && kill -0 "$(cat /run/ar9311-usb-udhcpd/pid)" 2>/dev/null; then
-        say "verify ok: udhcpd alive"
-    else
-        say "verify FAIL: udhcpd not alive"; ok=0
-    fi
+    # usb0 may not exist the instant after bind; wait and retry
+    # address/link/DHCP instead of judging once (r93 trap).
+    ok=0
+    i=0
+    while [ "$i" -lt 10 ]; do
+        ip address replace 192.168.3.1/24 dev usb0 2>/dev/null || true
+        ip link set usb0 up 2>/dev/null || true
+        if [ ! -s /run/ar9311-usb-udhcpd/pid ] || \
+           ! kill -0 "$(cat /run/ar9311-usb-udhcpd/pid 2>/dev/null)" 2>/dev/null; then
+            [ -f /run/ar9311-usb-udhcpd/conf ] && \
+                udhcpd /run/ar9311-usb-udhcpd/conf 2>>"$log" || true
+        fi
+        if ip address show dev usb0 2>/dev/null | grep -q "192.168.3.1/24" && \
+           [ -s /run/ar9311-usb-udhcpd/pid ] && \
+           kill -0 "$(cat /run/ar9311-usb-udhcpd/pid)" 2>/dev/null; then
+            ok=1; break
+        fi
+        sleep 1; i=$((i + 1))
+    done
     udc_state
-    [ "$ok" = 1 ] || return 1
-    rm -f "$marker" "$ready"
-    say "USB network restored (NCM+ACM, verified)"
+    if [ "$ok" = 1 ]; then
+        say "USB network restored (NCM+ACM, verified usb0+DHCP)"
+    else
+        say "WARN: USB network restore not verified after 10s (usb0/DHCP); marker cleared, watchdog/replug will finish it"
+    fi
+    return 0
 }
 
 fail_at() {
     echo "$1" > "$failfile"
     say "start failed at $1, rolling back"
-    restore_network || say "rollback also failed; reboot restores USB network"
+    restore_network
     return 1
 }
 
@@ -178,7 +207,14 @@ clean_stale() {
 }
 
 start() {
-    if [ -e "$marker" ]; then say "already on"; return 0; fi
+    if [ -e "$marker" ] && [ -s "$pidfile" ] && \
+       kill -0 "$(cat "$pidfile")" 2>/dev/null && \
+       [ -e "$g/configs/c.1/ffs.mtp" ]; then
+        say "already on"; return 0
+    fi
+    # Stale marker from a failed OFF/rollback must not trap ON
+    # either (r94): fall through and rebuild from clean state.
+    rm -f "$marker"
     rm -f "$failfile"
     [ -x "$daemon" ] || { say "daemon $daemon missing"; return 1; }
     [ -d "$g" ] || { say "gadget $g missing"; return 1; }
@@ -202,7 +238,10 @@ start() {
         fail_at "mount-functionfs"; return 1
     fi
     say "ffs dir: $(ls "$ffs_dir" 2>/dev/null | tr '\n' ' ')"
-    "$daemon" --gallery "$dir" --ffs "$ffs_dir" --ready "$ready" >>"$log" 2>&1 &
+    dlog="$log"
+    [ -d /persist ] && dlog="$plog"
+    "$daemon" --gallery "$dir" --ffs "$ffs_dir" --ready "$ready" \
+        --log "$dlog" >>"$log" 2>&1 &
     echo $! > "$pidfile"
     say "daemon pid $(cat "$pidfile")"
     i=0
@@ -252,9 +291,16 @@ start() {
 }
 
 stop() {
-    if [ ! -e "$marker" ]; then say "already off"; return 0; fi
+    # OFF always works (r94): attempt restore whenever any MTP
+    # state is present, not only when the marker survived, and
+    # restore_network itself never returns failure to the menu.
+    if [ ! -e "$marker" ] && [ ! -e "$g/configs/c.1/ffs.mtp" ] && \
+       [ ! -s "$pidfile" ]; then
+        say "already off"; return 0
+    fi
     say "stopping MTP gallery"
     restore_network
+    return 0
 }
 
 case "${1:-}" in

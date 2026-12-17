@@ -1,5 +1,6 @@
-/* CX10 USB gallery MTP responder (r93 candidate; r91/r92 did
- * not stay ON on Windows, see UPDATE-2026-12-17-lou-base-r93).
+/* CX10 USB gallery MTP responder (r94 candidate; r93 enumerated
+ * as WPD on Windows but Explorer showed no device and the menu
+ * could not switch back OFF, see UPDATE-2026-12-17-lou-base-r94).
  *
  * Exposes ONLY the gallery (recordings) folder, read-only, as an MTP
  * device over FunctionFS (the lou-base kernel has
@@ -279,9 +280,16 @@ static bool send_container(uint16_t type, uint16_t code, uint32_t txn,
     hdr[4] = type; hdr[5] = type >> 8;
     hdr[6] = code; hdr[7] = code >> 8;
     hdr[8] = txn; hdr[9] = txn >> 8; hdr[10] = txn >> 16; hdr[11] = txn >> 24;
-    if (!write_all(g_out, hdr, 12)) return false;
-    if (n && !write_all(g_out, data, n)) return false;
-    return true;
+    /* Header+payload in ONE write: a 12-byte header as its own bulk
+     * transfer can leave strict WPD hosts waiting for a container
+     * that starts in the next packet (r94). */
+    uint8_t *pkt = malloc(12 + n);
+    if (!pkt) return false;
+    memcpy(pkt, hdr, 12);
+    if (n) memcpy(pkt + 12, data, n);
+    bool ok = write_all(g_out, pkt, 12 + n);
+    free(pkt);
+    return ok;
 }
 static bool send_data(uint16_t code, uint32_t txn, const Buf *b) {
     return send_container(2, code, txn, b->p, b->len);
@@ -313,7 +321,7 @@ static bool drain_data_phase(void) {
 /* ---------- datasets ---------- */
 static const uint16_t kOps[] = {
     0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008,
-    0x1009, 0x101B,
+    0x1009, 0x1014, 0x1015, 0x101B,
     0x9801, 0x9802, 0x9803, 0x9805, 0x9810,
 };
 static const uint16_t kProps[] = {
@@ -328,13 +336,14 @@ static void device_info(Buf *b) {
     buf_u16(b, 0);              /* FunctionalMode */
     buf_u16_array(b, kOps, sizeof kOps / sizeof kOps[0]);
     buf_u16_array(b, NULL, 0);  /* EventsSupported */
-    buf_u16_array(b, NULL, 0);  /* DevicePropertiesSupported */
+    static const uint16_t devprops[] = { 0xD402 }; /* FriendlyName */
+    buf_u16_array(b, devprops, 1);
     buf_u16_array(b, NULL, 0);  /* CaptureFormats */
     static const uint16_t play[] = { FMT_MP4, FMT_UNDEFINED, FMT_TEXT, FMT_ASSOCIATION };
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r93");
+    buf_str(b, "fpvOS r94");
     buf_str(b, "CX10-GALLERY");
 }
 static void storage_info(Buf *b) {
@@ -350,8 +359,8 @@ static void storage_info(Buf *b) {
     buf_u64(b, cap);
     buf_u64(b, freeb);
     buf_u32(b, 0xFFFFFFFF);     /* FreeSpaceInImages: n/a */
+    buf_str(b, "Ascent Goggles Gallery");
     buf_str(b, "Gallery");
-    buf_str(b, "");
 }
 static void object_info(Buf *b, const Object *o) {
     char date[32];
@@ -483,6 +492,11 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
     case 0x1001: /* GetDeviceInfo: allowed without a session */
         device_info(&b); have_data = true; break;
     case 0x1002: /* OpenSession */
+        if (g_session_open) {
+            rc = 0x201E; /* SessionAlreadyOpen, param = session id */
+            resp_par[0] = par[0] ? par[0] : 1; resp_npar = 1;
+            break;
+        }
         scan_gallery();
         g_session_open = true;
         break;
@@ -497,7 +511,7 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
             buf_u32_array(&b, ids, 1); have_data = true; break;
         }
         case 0x1005: /* GetStorageInfo */
-            if (par[0] != STORAGE_ID && par[0] != 0xFFFFFFFFu) rc = RC_INVALID_STORAGE;
+            if (par[0] != STORAGE_ID && par[0] != 0xFFFFFFFFu && par[0] != 0) rc = RC_INVALID_STORAGE;
             else { storage_info(&b); have_data = true; }
             break;
         case 0x1006: case 0x1007: { /* GetNumObjects / GetObjectHandles */
@@ -541,8 +555,20 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
         }
         case 0x100A: /* GetThumb: none advertised */
             rc = RC_OP_NOT_SUPPORTED; break;
-        case 0x1014: case 0x1015: /* device props: none advertised */
-            rc = RC_OP_NOT_SUPPORTED; break;
+        case 0x1014: /* GetDevicePropDesc: FriendlyName only */
+            if (par[0] != 0xD402) rc = RC_INVALID_PROP;
+            else {
+                buf_u16(&b, 0xD402); buf_u16(&b, 0xFFFF); buf_u8(&b, 0);
+                buf_str(&b, "Ascent Goggles Gallery"); /* default */
+                buf_str(&b, "Ascent Goggles Gallery"); /* current */
+                buf_u8(&b, 0); /* FormFlag none */
+                have_data = true;
+            }
+            break;
+        case 0x1015: /* GetDevicePropValue */
+            if (par[0] != 0xD402) rc = RC_INVALID_PROP;
+            else { buf_str(&b, "Ascent Goggles Gallery"); have_data = true; }
+            break;
         case 0x9801: /* GetObjectPropsSupported */
             buf_u16_array(&b, kProps, sizeof kProps / sizeof kProps[0]);
             have_data = true; break;
@@ -565,6 +591,7 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
                 Object *o = &g_objects[i];
                 bool target;
                 if (par[0] == 0xFFFFFFFFu) target = true;
+                else if (par[0] == 0) target = o->is_folder; /* root */
                 else if (par[0] == FOLDER_HANDLE)
                     target = o->is_folder || par[4] >= 1;
                 else target = o->handle == par[0];
@@ -580,7 +607,7 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
                     count++;
                 }
             }
-            if (par[0] != 0xFFFFFFFFu && !find_object(par[0])) {
+            if (par[0] != 0xFFFFFFFFu && par[0] != 0 && !find_object(par[0])) {
                 free(entries.p); rc = RC_INVALID_HANDLE; break;
             }
             buf_u32(&b, count);
@@ -688,6 +715,8 @@ static bool serve(void) {
 #endif
         }
         for (int i = 0; i < npar; i++) par[i] = rd32(pbuf + i * 4);
+        fprintf(stderr, "cx10-gallery-mtp: op %04x txn=%u par=%08x %08x %08x %08x %08x\n",
+                code, txn, par[0], par[1], par[2], par[3], par[4]);
         if (!handle_op(code, txn, par, npar)) {
 #ifdef HOST_TEST
             return true;
@@ -803,18 +832,27 @@ static bool write_descriptors(int ep0) {
 int main(int argc, char **argv) {
     const char *ffs_dir = "/run/ffs-mtp";
     const char *ready = "/run/cx10-usb-gallery.ready";
+    const char *logfile = NULL;
     snprintf(g_gallery, sizeof g_gallery, "%s", "/mnt/sd/fpvos/recordings");
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--gallery") && i + 1 < argc)
             snprintf(g_gallery, sizeof g_gallery, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--ffs") && i + 1 < argc) ffs_dir = argv[++i];
         else if (!strcmp(argv[i], "--ready") && i + 1 < argc) ready = argv[++i];
+        else if (!strcmp(argv[i], "--log") && i + 1 < argc) logfile = argv[++i];
         else { fprintf(stderr, "usage: %s [--gallery DIR] [--ffs DIR] [--ready FILE]\n", argv[0]); return 2; }
     }
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stderr, NULL, _IOLBF, 0);
+    if (logfile) {
+        /* Persistent log (r94): /run vanishes on the reboot that is
+         * the only escape when OFF fails, taking the evidence with
+         * it. Append to /persist when the script asks for it. */
+        int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
+    }
     fprintf(stderr, "cx10-gallery-mtp: start gallery=%s ffs=%s\n",
             g_gallery, ffs_dir);
 
@@ -1001,6 +1039,21 @@ int main(void) {
     CHECK(type == 2 && plen > 52 && rd32(pl + 38) == 0 &&
           rd16(pl + 42) == 1 && pl[52] == strlen("Gallery") + 1,
           "folder object info association=1");
+    free(pl);
+    type = test_recv(&code, &pl, &plen); free(pl);
+
+    uint32_t friendly[] = {0xD402};
+    test_send(0x1015, 13, friendly, 1); /* GetDevicePropValue */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen > 2, "friendly name device prop");
+    free(pl);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(code == RC_OK, "friendly name OK");
+    free(pl);
+    uint32_t par_root[] = {0, 0, 0xFFFFFFFFu, 0, 0};
+    test_send(0x9805, 14, par_root, 5); /* GetObjectPropList root */
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen > 4 && rd32(pl) == 9, "prop list root = folder only");
     free(pl);
     type = test_recv(&code, &pl, &plen); free(pl);
 

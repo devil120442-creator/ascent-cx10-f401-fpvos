@@ -1,4 +1,4 @@
-// cx10-usb-gallery-test v2: one-click auto test for the r93 USB
+// cx10-usb-gallery-test v3: one-click auto test for the r94 USB
 // gallery (MTP) switch. r91 was flashed and switched ON but no
 // device appeared in Windows Explorer (2026-12-17). This tool
 // splits the failure without manual Device Manager digging:
@@ -11,7 +11,10 @@
 //      to OFF by itself (start failed and rolled back), so after
 //      the watch it SSHes again: if the switch rolled back, the
 //      network is back and /run/cx10-usb-gallery.fail names the
-//      failing step.
+//      failing step. r93 then enumerated as WPD yet Explorer
+//      showed no device and the menu could not switch back OFF,
+//      so v3 also watches the OFF return (0105 gone, 0104 back,
+//      SSH reachable) and fetches the persistent /persist log.
 // Read-only on the goggles; one log beside the exe to send back.
 package main
 
@@ -115,6 +118,7 @@ const sshCmd = `echo MODEL=$(cat /sys/firmware/devicetree/base/model 2>/dev/null
 	`echo DAEMON_PID=$(cat /run/cx10-usb-gallery.pid 2>/dev/null); ` +
 	`ps w 2>/dev/null | grep -i gallery | grep -v grep; ` +
 	`echo ---GALLERY-LOG---; cat /run/cx10-usb-gallery.log 2>/dev/null; ` +
+	`echo ---PERSIST-LOG-TAIL---; tail -c 20000 /persist/cx10-usb-gallery.log 2>/dev/null; echo; ` +
 	`echo ---DMESG-USB---; dmesg 2>/dev/null | grep -iE 'dwc2|gadget|functionfs|ffs|mtp' | tail -30; ` +
 	`echo CX10-GALLERY-TEST-END`
 
@@ -162,7 +166,7 @@ func main() {
 
 	exe, _ := os.Executable()
 	logPath := filepath.Join(filepath.Dir(exe),
-		"cx10-usb-gallery-test-v2-"+time.Now().Format("20060102-150405")+".log")
+		"cx10-usb-gallery-test-v3-"+time.Now().Format("20060102-150405")+".log")
 	lf, err := os.Create(logPath)
 	if err != nil {
 		lf = os.Stdout
@@ -219,6 +223,30 @@ func main() {
 		if len(devs) == 0 {
 			say("(no 1d6b device present)")
 		}
+		for _, d := range devs {
+			say("  %s  name=%q status=%s class=%s", d.InstanceID, d.Name, d.Status, d.Class)
+		}
+	}
+	say("")
+	// r94: watch the OFF return too. r93 enumerated as WPD but
+	// Explorer showed nothing and OFF would not take; the log
+	// must prove 0105 leaves, 0104 returns and SSH answers.
+	say("%s", msgWatchOff)
+	offStart := time.Now()
+	offDeadline := offStart.Add(90 * time.Second)
+	offOK := false
+	for time.Now().Before(offDeadline) {
+		devs, _, err = queryPnP()
+		if err == nil && !hasPID(devs, "0105") && hasPID(devs, "0104") {
+			offOK = true
+			say(msgWatchOffFound, time.Since(offStart).Round(time.Second))
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if !offOK {
+		devs, _, _ = queryPnP()
+		say("%s", msgWatchOffNone)
 		for _, d := range devs {
 			say("  %s  name=%q status=%s class=%s", d.InstanceID, d.Name, d.Status, d.Class)
 		}
