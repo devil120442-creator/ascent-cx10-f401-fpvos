@@ -1,4 +1,8 @@
-/* CX10 USB gallery MTP responder (r110 candidate: r108
+/* CX10 USB gallery MTP responder (r111 candidate: MSC
+ * Gallery/.. cluster 2 -> 0 after Dot 22:02 offline FAT
+ * contrast (same 223 files, one-byte image diff); Pad 5
+ * cause unproven. Identity PID 0x0115 / CX10-GALLERY-R111 /
+ * bcdDevice 0x0111. r110 candidate: r108
  * replug fixed (user 21:34), Pad 5 still no disk; MSC cluster
  * geometry 64 KiB -> 8 KiB for Android vold/fsck_msdos (see
  * MSC header), watcher no longer resets a suspended host
@@ -536,7 +540,7 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r110");
+    buf_str(b, "fpvOS r111");
     buf_str(b, "CX10-GALLERY-R108"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {

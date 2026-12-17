@@ -1,4 +1,10 @@
-/* CX10 USB gallery mass-storage responder (r110 candidate:
+/* CX10 USB gallery mass-storage responder (r111 candidate:
+ * Dot 22:02 offline FAT contrast on the same 223 files:
+ * r110 image failed only Gallery/.. cluster=2 (parent is
+ * root, Microsoft FAT spec wants 0); r111 stores 0 and the
+ * image passes, differing in exactly one byte. Pad 5 cause
+ * still unproven. Identity PID 0x0115 / CX10-GALLERY-R111 /
+ * bcdDevice 0x0111 (valid BCD). r110 candidate:
  * r108 hardware (user 2026-12-17 21:34 Taipei): replug fixed,
  * Xiaomi Pad 5 still shows no disk. MBR was not (the only)
  * cause. Next Android-specific variable: cluster geometry.
@@ -420,7 +426,13 @@ static bool build_volume(void) {
         uint8_t *de = g_gallery_dir + off;
         memcpy(de, k ? dotdot : dot, 11);
         de[11] = 0x10;
-        uint32_t cl = k ? g_root_cluster : g_dir_cluster;
+        /* Dot 22:02 offline contrast: Gallery's parent is the
+         * FAT32 root directory, and the Microsoft FAT spec says
+         * the .. entry then stores cluster 0, not the root
+         * cluster number (2). Same 223-file image: original
+         * failed only this check; fixed image passes. Whether
+         * this is the Pad 5 mount cause is still unproven. */
+        uint32_t cl = k ? 0 : g_dir_cluster;
         uint16_t t, d; fat_time(gmtime_, &t, &d);
         put16(de + 14, t); put16(de + 16, d); put16(de + 18, d);
         put16(de + 20, (uint16_t)(cl >> 16));
@@ -624,7 +636,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
                 *residue = xfer - n;
                 return 0;
             } else if (cb[2] == 0x80) {
-                const char *serial = "CX10-GALLERY-R110";
+                const char *serial = "CX10-GALLERY-R111";
                 size_t sl = strlen(serial);
                 buf[3] = (uint8_t)sl;
                 memcpy(buf + 4, serial, sl);
@@ -637,7 +649,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             } else if (cb[2] == 0x83) {
                 buf[3] = 20;
                 buf[4] = 0x02; buf[5] = 0x01; buf[7] = 16;
-                memcpy(buf + 8, "CX10-GALLERY-R110", 16);
+                memcpy(buf + 8, "CX10-GALLERY-R111", 16);
                 uint32_t n = 24;
                 if (n > alloc) n = alloc;
                 if (n > xfer) n = xfer;
@@ -1085,7 +1097,7 @@ int main(int argc, char **argv) {
         int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
     }
-    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r110)\n", g_gallery, ffs_dir);
+    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r111)\n", g_gallery, ffs_dir);
     if (!scan_gallery() || !build_volume()) {
         fprintf(stderr, "cx10-gallery-msc: gallery scan/volume build failed\n");
         return 1;
@@ -1154,8 +1166,49 @@ static int bot(const uint8_t *cb, int cb_len, uint32_t xfer, bool dir_in,
     g_tag++;
     return csw[12];
 }
+static bool dump_image(const char *dump) {
+    FILE *df = fopen(dump, "wb");
+    if (!df) { perror("dump fopen"); return false; }
+    uint8_t sec[SECTOR];
+    static const uint8_t zero[SECTOR];
+    for (uint32_t lba = 0; lba < g_total_sectors; lba++) {
+        if (!read_sector(lba, sec)) {
+            fprintf(stderr, "dump read_sector failed lba=%u\n", lba);
+            fclose(df);
+            return false;
+        }
+        /* Sparse dump: seek over zero sectors, truncate to the
+         * full logical size at the end. Same image bytes. */
+        if (memcmp(sec, zero, SECTOR) == 0) {
+            if (fseek(df, SECTOR, SEEK_CUR) != 0) { perror("dump fseek"); fclose(df); return false; }
+        } else if (fwrite(sec, 1, SECTOR, df) != SECTOR) {
+            perror("dump fwrite"); fclose(df); return false;
+        }
+    }
+    if (fflush(df) != 0 || ftruncate(fileno(df), (off_t)g_total_sectors * SECTOR) != 0) {
+        perror("dump truncate"); fclose(df); return false;
+    }
+    fclose(df);
+    printf("dumped %u sectors to %s\n", g_total_sectors, dump);
+    return true;
+}
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    /* Offline FAT contrast (Dot 22:02): CX10_MSC_GALLERY=<dir>
+     * CX10_MSC_DUMP=<image> dumps the virtual disk for a given
+     * file set without the BOT test, so the same files can be
+     * checked before/after a format change. */
+    const char *env_gallery = getenv("CX10_MSC_GALLERY");
+    if (env_gallery) {
+        snprintf(g_gallery, sizeof g_gallery, "%s", env_gallery);
+        if (!scan_gallery() || !build_volume()) {
+            fprintf(stderr, "offline dump: scan/build failed\n");
+            return 1;
+        }
+        printf("offline dump: %d files, %u sectors\n", g_nfiles, g_total_sectors);
+        const char *dump = getenv("CX10_MSC_DUMP");
+        return dump && dump_image(dump) ? 0 : 1;
+    }
     char tmpl[] = "/tmp/cx10-gallery-msc-test-XXXXXX";
     char *dir = mkdtemp(tmpl);
     if (!dir) { perror("mkdtemp"); return 1; }
@@ -1174,7 +1227,7 @@ int main(void) {
     CHECK(scan_gallery() && g_nfiles == 2, "whitelist: 2 files (txt/symlink hidden)");
     CHECK(build_volume(), "volume builds");
     CHECK(g_total_clusters >= 65525, "FAT32 cluster count floor");
-    CHECK(SPC == 16, "r109/r110 conventional 8 KiB clusters");
+    CHECK(SPC == 16, "r109-r111 conventional 8 KiB clusters");
     { /* r110: 8.3 aliases unique at gallery scale (223 files
        * collapsed to 9 aliases before; fsck_msdos/vold) */
         static char aliases[512][12];
@@ -1191,16 +1244,7 @@ int main(void) {
     }
 
     const char *dump = getenv("CX10_MSC_DUMP");
-    if (dump) {
-        FILE *df = fopen(dump, "wb");
-        uint8_t sec[SECTOR];
-        for (uint32_t lba = 0; lba < g_total_sectors; lba++) {
-            CHECK(read_sector(lba, sec), "read_sector ok");
-            fwrite(sec, 1, SECTOR, df);
-        }
-        fclose(df);
-        printf("dumped %u sectors to %s\n", g_total_sectors, dump);
-    }
+    if (dump) CHECK(dump_image(dump), "dump image");
 
     g_ua_pending = true;  /* simulate replug DISABLE/UNBIND */
     int sv[2];
@@ -1299,6 +1343,15 @@ int main(void) {
     }
     CHECK(found_lfn, "LFN entry for fpvOS_0001.mp4");
     CHECK(!found_secret, "secret.txt not in volume");
+    /* Dot 22:02: Gallery/. is its own cluster; Gallery/.. must
+     * be 0 when the parent is the FAT32 root directory
+     * (Microsoft FAT spec), not the root cluster number 2. */
+    CHECK(buf[0] == '.' && buf[1] == ' ' &&
+          ((uint32_t)(buf[20] | buf[21] << 8) << 16 | (buf[26] | buf[27] << 8)) == g_dir_cluster,
+          "Gallery/. cluster is Gallery itself");
+    CHECK(buf[32] == '.' && buf[33] == '.' &&
+          ((uint32_t)(buf[52] | buf[53] << 8) << 16 | (buf[58] | buf[59] << 8)) == 0,
+          "Gallery/.. cluster is 0 (parent is root)");
     /* file data: first file sorted is fpvOS_0001.mp4 */
     uint32_t file_lba = data_start + (g_files[0].first_cluster - 2) * SPC;
     uint32_t blocks = (200000 + 511) / 512;

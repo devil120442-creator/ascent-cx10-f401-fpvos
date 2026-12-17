@@ -1,5 +1,9 @@
 #!/bin/sh
-# CX10 USB gallery (r110 candidate): r108 replug fixed
+# CX10 USB gallery (r111 candidate): MSC Gallery/.. cluster
+# 2 -> 0 (Dot 22:02 offline FAT contrast, same 223 files,
+# one-byte image diff; Pad 5 cause unproven). Identity PID
+# 0x0115 / CX10-GALLERY-R111 / bcdDevice 0x0111 (valid BCD).
+# r110 candidate: r108 replug fixed
 # (user 2026-12-17 21:34), Xiaomi Pad 5 still no disk.
 # MSC cluster geometry 64 KiB -> 8 KiB (conventional FAT32
 # for Android vold/fsck_msdos; MBR alone was not it) and
@@ -448,11 +452,11 @@ start() {
         { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
           echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
     fi
-    echo 0x0114 > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R110 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x0115 > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R111 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
     # bcdDevice must be valid BCD (nibbles 0-9); 0x010A/0x010B
     # writes are refused by the kernel (r100/r101 auto-OFF).
-    echo 0x0110 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x0111 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -482,13 +486,13 @@ start() {
     # configfs readback is lowercase hex (0x010f); normalise case
     # before comparing (r100 matched *010A* and always rolled back).
     pid_lc=$(printf %s "$pid" | tr 'A-F' 'a-f')
-    [ "$pid_lc" = "0x0114" ] || { say "verify FAIL: idProduct not 0x0114 (read $pid)"; ok=0; }
+    [ "$pid_lc" = "0x0115" ] || { say "verify FAIL: idProduct not 0x0115 (read $pid)"; ok=0; }
     # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
     # write would silently reuse a cached Windows identity.
-    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R110" ] || { say "verify FAIL: serial not CX10-GALLERY-R110"; ok=0; }
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R111" ] || { say "verify FAIL: serial not CX10-GALLERY-R111"; ok=0; }
     bcd=$(cat "$g/bcdDevice" 2>/dev/null)
     bcd_lc=$(printf %s "$bcd" | tr 'A-F' 'a-f')
-    [ "$bcd_lc" = "0x0110" ] || { say "verify FAIL: bcdDevice not 0x0110 (read $bcd)"; ok=0; }
+    [ "$bcd_lc" = "0x0111" ] || { say "verify FAIL: bcdDevice not 0x0111 (read $bcd)"; ok=0; }
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     kill -0 "$(cat "$msc_pidfile")" 2>/dev/null || { say "verify FAIL: msc daemon died after bind"; ok=0; }
     udc_state

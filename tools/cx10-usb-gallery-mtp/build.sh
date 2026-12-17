@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the CX10 USB gallery daemon (r110 candidate): one static
+# Build the CX10 USB gallery daemon (r111 candidate): one static
 # binary, MTP mode + --msc mass-storage mode (iPhone Files).
 set -e
 cd "$(dirname "$0")"
