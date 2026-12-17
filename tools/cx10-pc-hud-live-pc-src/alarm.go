@@ -71,10 +71,10 @@ func newHudAlarms() *hudAlarms {
 		items: []*alarmItem{
 			{key: "battery", name: "BATTERY", unit: "V", metricID: 1,
 				step: 0.05, min: 3.0, max: 26.0, hyst: 0.05,
-				decimals: 2, enabled: true, threshold: 3.50},
+				decimals: 2, enabled: false, threshold: 3.50},
 			{key: "rc", name: "RC", unit: "%", metricID: 3,
 				step: 5, min: 0, max: 100, hyst: 5,
-				enabled: true, threshold: 30},
+				enabled: false, threshold: 30},
 			{key: "mcs", name: "VIDEO MCS", metricID: 4,
 				step: 1, min: -2, max: 10, hyst: 1,
 				threshold: 2},

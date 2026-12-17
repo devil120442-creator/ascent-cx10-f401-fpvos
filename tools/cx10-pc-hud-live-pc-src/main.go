@@ -154,6 +154,26 @@ package main
 // -thread_queue_size 4 and -fps_mode passthrough so output
 // sync cannot buffer frames; audio chunks 100 ms -> 20 ms
 // and the waveOut queue cap 0.5 s -> 0.3 s.
+// v12 fixes "HUD but no picture, no sound" on v11 and follows
+// the user's rule: whatever resolution and frame rate come
+// in, use exactly that -- never auto-drop resolution or fps.
+// Dot's v11 review flagged both suspects before the report:
+// (1) probing 200k/100k can miss a late AAC stream or the
+// parameter sets (audio PES arrives every 128 ms, so a
+// 100 ms analyze window can end before the first audio PES;
+// joining mid-GOP, the SPS can sit beyond 200 KB), leaving
+// both decoders with nothing while the Go HUD scanner still
+// draws; (2) the explicit hwdownload after -hwaccel auto is
+// not guaranteed a hardware frame or a compatible software
+// pixel format on the N3450, so the graph can produce no
+// image at all. v12 restores the v5-known-good probing
+// (1M/1M), removes hwdownload (back to the v10 graph),
+// removes the fps drop filter and the 30/60 cap (source
+// frames pass through at the source rate), removes
+// -thread_queue_size 4, and escalation never changes
+// resolution or fps again: a stall resyncs at the same
+// native size/rate, a repeat stall only switches HW -> SW
+// decode. Alarm defaults are all OFF (user request).
 
 import (
 	"archive/zip"
@@ -197,7 +217,7 @@ var (
 	flagURL = flag.String("url", "http://192.168.3.1:8080/stream.ts", "live stream URL")
 	flagHud = flag.Bool("hud", true, "draw HUD overlay")
 	flagRes = flag.Int("res", 0, "start resolution: 0=native source size, 720 or 1080 manual scale (R cycles)")
-	flagFps = flag.Int("fps", 30, "start frame rate cap: 30 or 60 (T toggles)")
+	flagFps = flag.Int("fps", 30, "ignored: frame rate is native source rate (v12)")
 )
 
 type app struct {
@@ -372,15 +392,11 @@ func (a *app) onSourceSize(w, h int) {
 	}
 }
 
-// toggleFps flips the 30/60 fps cap and restarts the session so
-// ffmpeg re-applies the fps filter.
+// toggleFps is kept for the T key but no longer caps
+// anything: v12 passes the source frame rate through
+// unchanged (user rule), so there is nothing to toggle.
 func (a *app) toggleFps() {
-	a.mu.Lock()
-	a.fps60 = !a.fps60
-	fps := a.fpsCapLocked()
-	a.mu.Unlock()
-	logf("frame rate cap -> %d fps, restarting session", fps)
-	a.restartSession()
+	logf("frame rate is native (source rate, no cap)")
 }
 
 func (a *app) fpsCapLocked() int {
@@ -549,7 +565,6 @@ func (a *app) statusLine() string {
 	if a.resMode == resNative {
 		res = "NATIVE " + res
 	}
-	res += fmt.Sprintf("@%d", a.fpsCapLocked())
 	if a.srcW > 0 {
 		res += fmt.Sprintf(" src%dx%d", a.srcW, a.srcH)
 	}
@@ -785,42 +800,27 @@ func sessionReason(err error) string {
 // nodata / clean ends never degrade: the goggles not sending
 // is not a PC load problem.
 func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, effHeavy, allowResync bool) (bool, resMode, bool, string, string) {
+	// v12 user rule: whatever resolution and frame rate
+	// come in, use exactly that. Escalation NEVER changes
+	// mode or fps60; the only knob left is HW -> SW decode,
+	// plus resyncing at the same native size/rate to dump
+	// a backlog to the live edge.
 	switch reason {
 	case "noframe":
 		if rxBytes < 256*1024 {
 			return hw, mode, fps60, "", ""
 		}
 		if hw {
-			return false, mode, fps60, "retrying software decode", ""
-		}
-		if effHeavy {
-			// Manual override, not NATIVE: NATIVE would
-			// pick the same heavy size again and loop.
-			return hw, res720, fps60, "dropping to 1280x720 (manual override, R for NATIVE)", msgDegraded720
-		}
-		if fps60 {
-			return hw, mode, false, "dropping to 30 fps", ""
+			return false, mode, fps60, "retrying software decode (same native size/rate)", ""
 		}
 	case "stalled", "decoder-stalled":
-		if effHeavy && allowResync {
-			// v11: first stall at a heavy (native) size:
-			// reconnect at the SAME size, dumping the
-			// queued backlog to the live edge. Shedding
-			// to 720 on the first stall is what made an
-			// 864p air unit show 1280x720 in the status
-			// line; a repeat stall within 20 s still
-			// degrades below.
-			return hw, mode, fps60, "resyncing at same size (dumping backlog, keeping native)", msgResyncNative
-		}
-		if effHeavy {
-			return hw, res720, fps60, "dropping to 1280x720 (PC could not keep up; manual override, R for NATIVE)", msgDegraded720
-		}
-		if fps60 {
-			return hw, mode, false, "dropping to 30 fps (PC could not keep up)", ""
+		if allowResync {
+			return hw, mode, fps60, "resyncing at same native size/rate (dumping backlog)", msgResyncNative
 		}
 		if hw {
-			return false, mode, fps60, "retrying software decode (PC could not keep up)", ""
+			return false, mode, fps60, "retrying software decode at same native size/rate", msgResyncNative
 		}
+		return hw, mode, fps60, "resyncing at same native size/rate (dumping backlog)", msgResyncNative
 	}
 	return hw, mode, fps60, "", ""
 }
@@ -910,14 +910,8 @@ func ffmpegInputArgs() []string {
 	// and audio PCM bytes. Still no nobuffer (v5).
 	return []string{"-hide_banner", "-loglevel", "warning",
 		"-fflags", "discardcorrupt", "-flags", "low_delay",
-		"-probesize", "200000", "-analyzeduration", "100000",
-		"-max_delay", "0",
-		// v11: cap the demuxer->decoder packet queue; the
-		// default lets ffmpeg itself buffer stream behind
-		// a slow decoder, adding delay the Go tee bound
-		// cannot see. Backpressure belongs in the bounded
-		// Go queue, where it trips resync/degrade.
-		"-thread_queue_size", "4"}
+		"-probesize", "1000000", "-analyzeduration", "1000000",
+		"-max_delay", "0"}
 }
 
 // videoFFmpegArgs: native=true decodes at the source size
@@ -931,25 +925,18 @@ func videoFFmpegArgs(w, h, fps int, hwaccel, native bool) []string {
 	if hwaccel {
 		args = append(args, "-hwaccel", "auto")
 	}
-	// v11: with HW decode, drop frames BEFORE hwdownload so
-	// only the kept 30 fps are downloaded and converted to
-	// BGRA. Without the explicit hwdownload, filter-graph
-	// negotiation can insert the download/conversion before
-	// the fps filter and convert all 120 input fps -- at
-	// 864p BGRA that is ~635 MB/s of conversion on the
-	// N3450, enough to fill the tee queue and degrade the
-	// native size to 720 (the user's report). If hwaccel
-	// auto finds no HW decoder, hwdownload fails the graph
-	// and the noframe escalation retries software decode,
-	// whose args have no hwdownload.
-	dl := ""
-	if hwaccel {
-		dl = "hwdownload,"
-	}
-	vf := fmt.Sprintf("fps=%d,%sformat=bgra", fps, dl)
+	// v12: NO hwdownload and NO fps filter. The explicit
+	// hwdownload (v11) can fail the graph on the N3450
+	// (Dot v11 review; user report: HUD, no picture), and
+	// the fps drop filter capped the source rate at
+	// 30/60 -- the user rule is native resolution AND
+	// native frame rate, whatever comes in goes out.
+	// fps is kept in the signature for callers/tests but
+	// no longer caps anything.
+	_ = fps
+	vf := "format=bgra"
 	if !native {
-		vf = fmt.Sprintf("fps=%d,%sscale=%d:%d:flags=fast_bilinear,format=bgra",
-			fps, dl, w, h)
+		vf = fmt.Sprintf("scale=%d:%d:flags=fast_bilinear,format=bgra", w, h)
 	}
 	return append(args, "-i", "pipe:0",
 		"-map", "0:v:0", "-an", "-vf", vf,

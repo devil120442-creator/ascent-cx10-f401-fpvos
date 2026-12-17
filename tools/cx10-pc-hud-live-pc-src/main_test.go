@@ -388,47 +388,29 @@ func TestEscalate(t *testing.T) {
 	if _, _, _, act, _ := escalate(true, res1080, true, "", 1<<20, true, true, true); act != "" {
 		t.Fatalf("clean end escalated: %q", act)
 	}
-	// Bytes, no frames: HW -> SW -> manual 720 -> 30 fps -> stop.
+	// v12 user rule: native resolution AND native frame
+	// rate, never auto-dropped. Bytes/no frames: HW -> SW
+	// only, then stop; mode/fps never change.
 	hw, mode, fps, act, _ := escalate(true, resNative, true, "noframe", 1<<20, false, true, true)
 	if hw || mode != resNative || !fps || act == "" {
 		t.Fatalf("hw->sw: %v %v %v %q", hw, mode, fps, act)
 	}
-	hw, mode, fps, act, _ = escalate(hw, mode, fps, "noframe", 1<<20, false, true, true)
-	if hw || mode != res720 || !fps || act == "" {
-		t.Fatalf("NATIVE-heavy->manual720: %v %v %v %q", hw, mode, fps, act)
+	if _, mode2, fps2, act2, _ := escalate(hw, mode, fps, "noframe", 1<<20, false, true, true); mode2 != resNative || !fps2 || act2 != "" {
+		t.Fatalf("noframe must not drop res/fps: %v %v %q", mode2, fps2, act2)
 	}
-	hw, mode, fps, act, _ = escalate(hw, mode, fps, "noframe", 1<<20, false, false, true)
-	if hw || mode != res720 || fps || act == "" {
-		t.Fatalf("60->30: %v %v %v %q", hw, mode, fps, act)
-	}
-	if _, _, _, act, _ = escalate(false, res720, false, "noframe", 1<<20, false, false, true); act != "" {
-		t.Fatalf("escalated past 720/30/SW: %q", act)
-	}
-	// Stall at a heavy native size, first time (v11): resync
-	// at the SAME native size, dumping the backlog -- one
-	// stall must not shed the 864p the user asked for (the
-	// v10 status line showed 1280x720 src1536x864).
+	// Stall: resync at the SAME native size/rate; repeat
+	// stall only switches HW -> SW, never 720, never fps.
 	hw, mode, fps, act, msg := escalate(true, resNative, false, "decoder-stalled", 1<<20, true, true, true)
 	if !hw || mode != resNative || fps || act == "" || msg != msgResyncNative {
 		t.Fatalf("first stall must resync native: %v %v %v %q %q", hw, mode, fps, act, msg)
 	}
-	// Repeat stall within the resync window: degrade to
-	// manual 720 (override, never let NATIVE pick the heavy
-	// size again and loop), reason shown in the status line.
 	hw, mode, fps, act, msg = escalate(hw, mode, fps, "decoder-stalled", 1<<20, true, true, false)
-	if !hw || mode != res720 || fps || act == "" || msg != msgDegraded720 {
-		t.Fatalf("repeat stall NATIVE-heavy->manual720: %v %v %v %q %q", hw, mode, fps, act, msg)
+	if hw || mode != resNative || fps || act == "" || msg != msgResyncNative {
+		t.Fatalf("repeat stall hw->sw same native: %v %v %v %q %q", hw, mode, fps, act, msg)
 	}
-	hw, mode, fps, act, _ = escalate(hw, mode, true, "stalled", 1<<20, true, false, false)
-	if !hw || mode != res720 || fps || act == "" {
-		t.Fatalf("stall 60->30: %v %v %v %q", hw, mode, fps, act)
-	}
-	hw, mode, fps, act, _ = escalate(hw, mode, fps, "decoder-stalled", 1<<20, true, false, false)
-	if hw || mode != res720 || fps || act == "" {
-		t.Fatalf("stall hw->sw: %v %v %v %q", hw, mode, fps, act)
-	}
-	if _, _, _, act, _ = escalate(false, res720, false, "stalled", 1<<20, true, false, false); act != "" {
-		t.Fatalf("stall escalated past floor: %q", act)
+	hw, mode, fps, act, _ = escalate(hw, mode, fps, "stalled", 1<<20, true, true, false)
+	if hw || mode != resNative || fps || act == "" {
+		t.Fatalf("sw stall resync same native: %v %v %v %q", hw, mode, fps, act)
 	}
 }
 
@@ -587,39 +569,34 @@ func TestFFmpegArgsNoNobuffer(t *testing.T) {
 		if strings.Contains(joined, "nobuffer") {
 			t.Fatalf("nobuffer in ffmpeg args: %s", joined)
 		}
-		if !strings.Contains(joined, "-probesize 200000") ||
+		if !strings.Contains(joined, "-probesize 1000000") ||
 			!strings.Contains(joined, "pipe:0") {
 			t.Fatalf("probe bound / pipe input missing: %s", joined)
 		}
 	}
-	// Native decode: no scale filter at all (v9). HW path
-	// drops frames before hwdownload (v11) so only kept
-	// frames are downloaded/converted, never all 120 fps.
-	if got := strings.Join(videoFFmpegArgs(1536, 864, 30, true, true), " "); strings.Contains(got, "scale=") ||
-		!strings.Contains(got, "fps=30,hwdownload,format=bgra") {
-		t.Fatalf("native HW args must fps-drop before hwdownload, no scale: %s", got)
-	}
-	if got := strings.Join(videoFFmpegArgs(1536, 864, 30, false, true), " "); strings.Contains(got, "hwdownload") ||
-		!strings.Contains(got, "fps=30,format=bgra") {
-		t.Fatalf("native SW args must not hwdownload: %s", got)
-	}
-	if got := strings.Join(videoFFmpegArgs(1920, 1080, 60, false, false), " "); !strings.Contains(got, "fps=60,scale=1920:1080") {
-		t.Fatalf("1080 fps/scale missing: %s", got)
+	// v12: native resolution AND native frame rate -- no
+	// scale, no fps drop filter, no hwdownload (v11 graph
+	// produced HUD-only no picture on the N3450).
+	for _, hw := range []bool{true, false} {
+		got := strings.Join(videoFFmpegArgs(1536, 864, 30, hw, true), " ")
+		if strings.Contains(got, "scale=") || strings.Contains(got, "fps=") ||
+			strings.Contains(got, "hwdownload") || !strings.Contains(got, "format=bgra") {
+			t.Fatalf("native args must pass through untouched: %s", got)
+		}
 	}
 	if got := strings.Join(videoFFmpegArgs(1280, 720, 30, true, false), " "); !strings.Contains(got, "-hwaccel auto") ||
-		!strings.Contains(got, "fps=30,hwdownload,scale=1280:720:flags=fast_bilinear") {
-		t.Fatalf("720p30 hwaccel/hwdownload/fast_bilinear missing: %s", got)
+		!strings.Contains(got, "scale=1280:720:flags=fast_bilinear,format=bgra") || strings.Contains(got, "fps=") {
+		t.Fatalf("manual 720 args wrong: %s", got)
 	}
-	// v11 latency: bounded demuxer queue + passthrough
-	// output sync on every video attempt.
+	// v12: no tiny demuxer queue; passthrough output sync.
 	for _, args := range [][]string{
 		videoFFmpegArgs(1536, 864, 30, true, true),
 		videoFFmpegArgs(1280, 720, 30, false, false),
 	} {
 		joined := strings.Join(args, " ")
-		if !strings.Contains(joined, "-thread_queue_size 4") ||
+		if strings.Contains(joined, "thread_queue_size") ||
 			!strings.Contains(joined, "-fps_mode passthrough") {
-			t.Fatalf("latency args missing: %s", joined)
+			t.Fatalf("v12 latency args wrong: %s", joined)
 		}
 	}
 }

@@ -11,10 +11,15 @@ func alarmPacket(metrics ...metric) *hudPacket {
 
 func TestHudAlarms(t *testing.T) {
 	a := newHudAlarms()
-	if !a.byKey("battery").enabled || !a.byKey("rc").enabled ||
-		a.byKey("mcs").enabled {
-		t.Fatal("defaults: battery+rc on, mcs off")
+	// v12: all alarms default OFF (user request).
+	for _, it := range a.items {
+		if it.enabled {
+			t.Fatalf("alarm %s defaults on, want all off", it.key)
+		}
 	}
+	// Enable battery+rc for the trigger tests below.
+	a.byKey("battery").enabled = true
+	a.byKey("rc").enabled = true
 	healthy := alarmPacket(
 		metric{id: 1, valid: true, label: "CELL", value: "4.10"},
 		metric{id: 3, valid: true, label: "LQ", value: "95"})
@@ -50,6 +55,7 @@ func TestHudAlarms(t *testing.T) {
 
 func TestHudAlarmPackScaling(t *testing.T) {
 	a := newHudAlarms()
+	a.byKey("battery").enabled = true // defaults all OFF (v12)
 	full := alarmPacket(metric{id: 1, valid: true, label: "PACK", value: "16.40"})
 	if b := a.evaluate(full); b != "" {
 		t.Fatalf("4S full banner %q", b)
@@ -87,7 +93,7 @@ func TestHudAlarmAdjustAndSettings(t *testing.T) {
 	}
 	lines := a.settingsLines(0)
 	if len(lines) != len(a.items)+2 ||
-		!strings.HasPrefix(lines[1], "> [x] BATTERY") {
+		!strings.HasPrefix(lines[1], "> [ ] BATTERY") {
 		t.Fatalf("settings lines %q", lines)
 	}
 }
