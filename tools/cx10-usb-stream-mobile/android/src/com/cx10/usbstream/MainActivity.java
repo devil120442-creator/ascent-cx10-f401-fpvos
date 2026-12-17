@@ -53,7 +53,15 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v14 (canopy-font
+ * CX10 USB live stream viewer for Android, v15 (tablet
+ * recording: control-bar REC button muxes the received H.265
+ * access units + AAC frames into MP4 under Movies/CX10
+ * without re-encoding, HUD not burned in; starts at a
+ * keyframe, waits up to 2 s for the microphone track before
+ * recording video-only, rolls to a new segment file on
+ * reconnect/format change, and stops with a visible error if
+ * storage falls behind instead of stalling the live picture.
+ * v14 (canopy-font
  * perspective HUD matching the goggles, Trick Score drawing
  * from packet v2/r115, hidden debug panel + auto-hiding
  * pill controls). v13 (tablet HUD:
@@ -220,6 +228,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private HudOverlayView hudOverlay;
     private Button hudButton;
     private Button bfButton;
+    private Button recButton;
+    private Mp4Recorder recorder;
+    private volatile String statRecord = "未錄影";
+    private volatile int videoWidth;
+    private volatile int videoHeight;
     private boolean hudEnabled = true;
     private int bfMode; // 0 follow goggles, 1 off, 2 on
     private volatile int sessionCount;
@@ -411,6 +424,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         controlBar.setPadding(dp(8), dp(6), dp(8), dp(6));
         controlBar.setVisibility(View.GONE);
 
+        recorder = new Mp4Recorder(this, new Mp4Recorder.Listener() {
+            @Override public void onRecordState(String message) {
+                statRecord = message;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { updateRecButton(); }
+                });
+            }
+        });
+        recButton = pillButton(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (recorder.isWanted()) {
+                    recorder.stop();
+                } else {
+                    recorder.start();
+                }
+                updateRecButton();
+                pokeControls();
+            }
+        });
+        controlBar.addView(recButton);
         hudButton = pillButton(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 hudEnabled = !hudEnabled;
@@ -471,11 +504,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         setStatus("等待畫面 Surface…\n眼鏡 r83+ 有聲音（Lite 無麥克風沒聲正常）、r113+ 平板繪製 HUD、天空端連線有畫面、SYSTEM > USB 直播 ON\n"
-                + "USB-C 資料線直連，USB 權限對話框請點允許");
+                + "USB-C 資料線直連，USB 權限對話框請點允許；點膠囊開控制列，● 錄影存 Movies/CX10（不燒 HUD）");
     }
 
     @Override
     protected void onDestroy() {
+        if (recorder != null) recorder.close();
         wantConnect = false;
         stopWorker();
         releaseAudioCodec();
@@ -499,6 +533,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surface = null;
+        // Finalize the recording file while we still can; a
+        // segment left open across backgrounding risks a
+        // corrupt MP4 if the process is killed.
+        if (recorder != null) recorder.stop();
         stopWorker();
     }
 
@@ -558,7 +596,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         updateHudButtons();
     }
 
+    private void updateRecButton() {
+        if (recButton == null || recorder == null) return;
+        if (!recorder.isWanted()) {
+            recButton.setText("● 錄影");
+        } else if (recorder.isRecording()) {
+            long s = recorder.durationMs() / 1000;
+            recButton.setText(String.format(Locale.US,
+                    "■ %d:%02d", s / 60, s % 60));
+        } else {
+            recButton.setText("■ 待命");
+        }
+    }
+
     private void updateHudButtons() {
+        updateRecButton();
         if (hudButton != null) {
             hudButton.setText(hudEnabled ? "HUD ON" : "HUD OFF");
         }
@@ -1153,6 +1205,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // units, 33-bit unwrap shared with HUD PTS so both land on
         // one microsecond timeline.
         private final ArrayDeque<Long> videoPtsQueue = new ArrayDeque<>();
+        private final ArrayDeque<Long> audioPtsQueue = new ArrayDeque<>();
+        private long lastAudioRawPtsUs = -1;
         private long lastRawPts90 = -1;
         private long ptsWrapOffset90;
         private long lastVideoPtsUs;
@@ -1175,6 +1229,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             parser = new AnnexBParser(new AnnexBParser.Listener() {
                 @Override
                 public void onParameterSets(byte[] vps, byte[] sps, byte[] pps) {
+                    // Recorder dimensions straight from the SPS:
+                    // waiting for decoder output format could miss
+                    // the first keyframe (long GOP).
+                    int[] dims = HevcSps.dimensions(sps);
+                    if (dims != null) {
+                        videoWidth = dims[0];
+                        videoHeight = dims[1];
+                    }
                     byte[] all = new byte[vps.length + sps.length + pps.length];
                     System.arraycopy(vps, 0, all, 0, vps.length);
                     System.arraycopy(sps, 0, all, vps.length, sps.length);
@@ -1207,6 +1269,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     }
                     if (temporalId > statMaxTid) {
                         statMaxTid = temporalId;
+                    }
+                    // v15 recording gets every received AU,
+                    // before temporal shedding / decoder-busy
+                    // drops: the file keeps full frame rate even
+                    // when the live view sheds render load.
+                    if (recorder != null) {
+                        recorder.offerVideo(data, keyframe,
+                                tsMode ? ptsUs
+                                        : System.nanoTime() / 1000,
+                                csd, videoWidth, videoHeight);
                     }
                     // Load shedding: temporal layers above the
                     // base can be dropped without breaking the
@@ -1261,7 +1333,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 @Override
                 public void onAudioFrame(byte[] data, int sampleRate,
                                          int channels, byte[] csd0) {
-                    feedAudio(data, sampleRate, channels, csd0);
+                    // Recording PTS from the TS audio PES queue;
+                    // extra frames in one PES step by frame
+                    // duration (1024 samples).
+                    Long queued = audioPtsQueue.poll();
+                    long rawPtsUs;
+                    if (queued != null) {
+                        rawPtsUs = queued;
+                    } else if (lastAudioRawPtsUs >= 0) {
+                        rawPtsUs = lastAudioRawPtsUs
+                                + 1024000000L / sampleRate;
+                    } else {
+                        rawPtsUs = System.nanoTime() / 1000;
+                    }
+                    lastAudioRawPtsUs = rawPtsUs;
+                    feedAudio(data, sampleRate, channels, csd0, rawPtsUs);
                 }
             });
             demuxer = new TSDemuxer(new TSDemuxer.Listener() {
@@ -1278,6 +1364,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     videoPtsQueue.add(unwrapPts90(pts90));
                     while (videoPtsQueue.size() > 240) {
                         videoPtsQueue.poll();
+                    }
+                }
+                @Override
+                public void onAudioPts(long pts90) {
+                    audioPtsQueue.add(unwrapPts90(pts90));
+                    while (audioPtsQueue.size() > 64) {
+                        audioPtsQueue.poll();
                     }
                 }
                 @Override
@@ -1568,6 +1661,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     "%s %s  %s  session=%d\n%.1f Mbps  AU %.0f fps  餵入 %d  輸出 %.0f fps  顯示 %.0f fps  丟棄 %d  佇列 %dKB  峰值 %dKB  捨層 %d  tid峰值 %d  等待峰值 %dms  溢位 %d"
                             + "\n聲音 %s  音訊封包 %d  音訊幀 %d  音訊丟棄 %d"
                             + "\nHUD %s  HUD封包 %d  HUD錯誤 %d"
+                            + "\n錄影 %s"
                             + "\n上次錯誤：%s",
                     statVideoState, statSize, statNet, sessionCount,
                     statBytes * 8.0 / secs / 1e6,
@@ -1579,6 +1673,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     audioDiag, demuxer.audioPackets,
                     statAudioFrames, statAudioDropped,
                     statHud, statHudPackets, statHudErrors,
+                    recorder != null && recorder.isRecording()
+                            ? statRecord + " " + (recorder.durationMs() / 1000)
+                                    + "s " + (recorder.bytesWritten() / 1024)
+                                    + "KB"
+                            : statRecord,
                     lastError));
         }
 
@@ -1741,6 +1840,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         final int vw = f.getInteger(MediaFormat.KEY_WIDTH);
                         final int vh = f.getInteger(MediaFormat.KEY_HEIGHT);
                         statSize = vw + "x" + vh;
+                        videoWidth = vw;
+                        videoHeight = vh;
                         runOnUiThread(new Runnable() {
                             @Override public void run() { fitSurface(vw, vh); }
                         });
@@ -1883,7 +1984,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void feedAudio(byte[] data, int sampleRate, int channels,
-                           byte[] csd0) {
+                           byte[] csd0, long rawPtsUs) {
+        // Recording first: a decoder-busy drop below must not
+        // punch a hole in the recorded audio track.
+        if (recorder != null) {
+            recorder.offerAudio(data, rawPtsUs, sampleRate, channels,
+                    csd0);
+        }
         if (audioCodec == null || !audioCodecStarted
                 || sampleRate != audioSampleRate
                 || channels != audioChannels
@@ -2007,7 +2114,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (first.length() > 42) {
                     first = first.substring(0, 42) + "…";
                 }
-                pillView.setText("● " + first);
+                if (recorder != null && recorder.isRecording()) {
+                    long s = recorder.durationMs() / 1000;
+                    pillView.setText(String.format(Locale.US,
+                            "●REC %d:%02d ", s / 60, s % 60) + first);
+                    updateRecButton();
+                } else {
+                    pillView.setText("● " + first);
+                }
             }
         });
     }

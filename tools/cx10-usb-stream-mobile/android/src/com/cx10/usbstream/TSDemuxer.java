@@ -32,6 +32,10 @@ public final class TSDemuxer {
          *  with the stream timeline and draw HUD against the frame
          *  it belongs to. */
         default void onVideoPts(long pts90) { }
+        /** Audio PES PTS (90 kHz, 33-bit), before that PES
+         *  payload. Lets the v15 recorder stamp AAC frames on
+         *  the same timeline as video instead of guessing. */
+        default void onAudioPts(long pts90) { }
         /** One complete HUD packet (PES payload) with its PTS. */
         default void onHudData(byte[] data, long pts90) { }
     }
@@ -227,6 +231,10 @@ public final class TSDemuxer {
             videoBatch.write(pkt, pos, end - pos);
         } else {
             audioPackets++;
+            if (pusi && pts90 >= 0) {
+                flushBatches(); // previous audio payload first
+                listener.onAudioPts(pts90);
+            }
             if (videoBatch.size() > 0) {
                 byte[] d = videoBatch.toByteArray();
                 videoBatch.reset();
