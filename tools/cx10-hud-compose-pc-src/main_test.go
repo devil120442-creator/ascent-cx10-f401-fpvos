@@ -134,7 +134,7 @@ func TestTelemetryAndRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	px := r.render(1536, 864, &samples[0], hud)
+	px := r.render(1536, 864, &samples[0], hud, samples[0].us)
 	if len(px) != 1536*864*4 {
 		t.Fatalf("overlay size %d", len(px))
 	}
@@ -188,7 +188,7 @@ func TestRenderLayoutBFOffByDefault(t *testing.T) {
 		return n
 	}
 	*flagBFOSD = false
-	px := r.render(1536, 864, s, hud)
+	px := r.render(1536, 864, s, hud, s.us)
 	if n := count(px, 0, 0, 1536, 120); n != 0 {
 		t.Fatalf("BF OSD drawn while off: %d px in top band", n)
 	}
@@ -199,9 +199,46 @@ func TestRenderLayoutBFOffByDefault(t *testing.T) {
 		t.Fatalf("panels overlap centre bottom: %d px", n)
 	}
 	*flagBFOSD = true
-	px = r.render(1536, 864, s, hud)
+	px = r.render(1536, 864, s, hud, s.us)
 	*flagBFOSD = false
 	if count(px, 0, 0, 1536, 120) == 0 {
 		t.Fatal("BF OSD not drawn when enabled")
+	}
+}
+
+func TestTrickReplay(t *testing.T) {
+	s := &sample{us: 1000000, values: map[string]float64{
+		"trick.on": 1, "trick.flying": 1, "trick.score": 300, "trick.tricks": 2,
+		"trick.combo_n": 2, "trick.combo_mult": 2, "trick.combo_points": 200,
+		"trick.combo_ms": 2500, "trick.combo_left_ms": 1800,
+		"trick.have_last": 1, "trick.last_points": 300, "trick.last_kind": 0,
+		"trick.last_turns": 2, "trick.last_age_ms": 500,
+		"trick.banked_age_ms": -1, "trick.summary_age_ms": -1,
+	}, text: map[string]string{"trick.last_name": "DOUBLE BACKFLIP"}}
+	ts, ok := trickFromSample(s)
+	if !ok || ts.lastName != "DOUBLE BACKFLIP" || ts.comboMult != 2 || ts.lastAgeMs != 500 {
+		t.Fatalf("trick parse wrong: %+v ok=%v", ts, ok)
+	}
+	if !trickAnimating(s, s.us) || trickAnimating(s, s.us+10000000) {
+		t.Fatal("trickAnimating window wrong")
+	}
+	r, err := newRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	px := r.render(1536, 864, s, nil, s.us)
+	lit := 0
+	for i := 3; i < len(px); i += 4 {
+		if px[i] > 0 {
+			lit++
+		}
+	}
+	if lit == 0 {
+		t.Fatal("trick overlay drew nothing")
+	}
+	// Old recordings without trick.* draw nothing and do not animate.
+	old := &sample{us: 0, values: map[string]float64{}, text: map[string]string{}}
+	if _, ok := trickFromSample(old); ok || trickAnimating(old, 0) {
+		t.Fatal("legacy sample must have no tricks")
 	}
 }

@@ -243,7 +243,7 @@ func newRenderer() (*renderer, error) {
 // (view.cpp: 24px at 36/1080), and - only when enabled, matching the
 // goggles' Betaflight OSD setting which is off by default here - the
 // Betaflight OSD grid.
-func (r *renderer) render(w, h int, s *sample, hud *hudData) []byte {
+func (r *renderer) render(w, h int, s *sample, hud *hudData, frameUs uint64) []byte {
 	c := newCanvas(w, h)
 	if s == nil {
 		return c.px
@@ -275,6 +275,7 @@ func (r *renderer) render(w, h int, s *sample, hud *hudData) []byte {
 		r.canvasText(c, clock, (float64(w)-r.canvasAdvance(clock, size, textScale))/2,
 			36*float64(h)/1080, size, th.text, 0.9, textScale)
 	}
+	r.drawTricks(c, s, frameUs, textScale)
 	if *flagBFOSD && s.values["osd.fresh"] != 0 {
 		c.drawBF(r.bf, &s.grid)
 	}

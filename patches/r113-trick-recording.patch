@@ -1,0 +1,253 @@
+# CX10 r113: trick score recorded into telemetry sidecar + playback/export replay.
+# Hunks touching trick recording/restore only, from the CX10 runtime tree
+# (73a812c + CX10 changes). See docs/updates/UPDATE-2026-12-17-lou-base-r113-trick-recording.md
+diff --git a/app/ascent_export.cpp b/app/ascent_export.cpp
+
+index 98ea937..b910f5e 100644
+--- a/app/ascent_export.cpp
++++ b/app/ascent_export.cpp
+@@ -82,6 +83,7 @@ void hud_sample(Model &m, HudCache &cache, std::shared_ptr<const media::TimedTel
+     b.playback_dx = b.playback_dy = b.playback_bank = 0;
+     b.playback_warning = 0;
+     b.playback_clock.clear();
++    b.playback_tricks_valid = false;
+     // A snapshot that failed while recording is stored empty (ascent_main):
+     // the last good one stays on screen while it is fresh enough.
+     if (s && s->sample.hud.empty())
+@@ -110,6 +112,7 @@ void hud_sample(Model &m, HudCache &cache, std::shared_ptr<const media::TimedTel
+     const auto clock = sample.text.find("clock");
+     if (clock != sample.text.end())
+         b.playback_clock = clock->second;
++    b.playback_tricks_valid = app::playback_tricks(sample, us, b.playback_tricks);
+ }
+ void run(int argc, char **argv) {
+     require(argc == 8, "Usage: kestrel-export INPUT OUTPUT.part ASSETS SETTINGS DECODER ENCODER STYLE");
+diff --git a/app/ascent_main.cpp b/app/ascent_main.cpp
+
+index 9a8572c..8b9d10e 100644
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -926,6 +1173,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                 ts.score=tv.score;ts.best=tv.best;ts.tricks=tv.tricks;
+                 ts.combo_n=tv.combo_n;ts.combo_mult=motion::TrickScore::mult(std::max(1,tv.combo_n));ts.combo_points=tv.combo_points;
+                 ts.last_points=tv.last.points;ts.last_name=tv.have_last?tv.last.name:"";
++                ts.last_kind=tv.have_last?int(tv.last.kind):-1;ts.last_turns=tv.last.turns;ts.last_dir=tv.last.dir;
+                 ts.banked_points=tv.banked_points;ts.banked_n=tv.banked_n;ts.banked_mult=motion::TrickScore::mult(std::max(1,tv.banked_n));
+                 ts.score_before=tv.score_before;
+                 ts.ended_score=tv.ended.score;ts.ended_tricks=tv.ended.tricks;ts.ended_best_combo=tv.ended.best_combo;
+@@ -1188,9 +1477,32 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                     fprintf(stderr,"telemetry snapshot: %s\n",e.what());
+                 }
+             }
++            // r113: HUD state for the tablet viewer (Android v13),
++            // ~10 Hz while a /stream.ts viewer is connected.
++            if(live_sink.hud_viewer_connected()) {
++                static uint64_t last_hud_us=0;
++                static uint32_t hud_seq=0;
++                if(ui_now-last_hud_us>=100000) {
++                    last_hud_us=ui_now;
++                    try {
++                        auto packet=dvr::build_live_hud_packet(
++                            ++hud_seq,ui_now,
++                            kestrel_ui::hud_ipc::encode(
++                                controller.hud_data(ui_now,false)),
++                            &model.backend.bf_grid,
++                            model.clock_text(std::time(nullptr),ui_now),
++                            model.backend.serial.fresh(ui_now),
++                            model.bf_osd);
++                        if(!packet.empty())
++                            live_sink.feed_hud(std::move(packet),ui_now);
++                    } catch(const std::exception& e) {
++                        fprintf(stderr,"live HUD snapshot: %s\n",e.what());
++                    }
++                }
++            }
+             model.backend.playback_hud.reset();model.backend.playback_osd_fresh=false;
+             model.backend.playback_dx=model.backend.playback_dy=model.backend.playback_bank=0;
+-            model.backend.playback_warning=0;model.backend.playback_clock.clear();
++            model.backend.playback_warning=0;model.backend.playback_clock.clear();model.backend.playback_tricks_valid=false;
+             model.backend.playback_telemetry_error=playback.telemetry_error;
+             if(playback.playing && !playback.seeking && video.stamp_us>=playback.started_us && video.pts_us>=playback.present_from_us) {
+                 model.backend.playback_position_us=video.pts_us;
+@@ -1208,6 +1520,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
+                         model.backend.playback_bank=std::clamp(app::reading(*sample,"motion.bank_rad"),-1.0,1.0);
+                         model.backend.playback_warning=int(std::clamp(app::reading(*sample,"link.warning"),0.0,2.0));
+                         const auto clock=sample->text.find("clock");if(clock!=sample->text.end())model.backend.playback_clock=clock->second;
++                        model.backend.playback_tricks_valid=app::playback_tricks(*sample,video.pts_us,model.backend.playback_tricks);
+                     }catch(const std::exception& e){model.backend.playback_telemetry_error=e.what();}
+                 }
+             }
+diff --git a/app/recorded_hud.hpp b/app/recorded_hud.hpp
+
+index 8023388..57b80bb 100644
+--- a/app/recorded_hud.hpp
++++ b/app/recorded_hud.hpp
+@@ -40,9 +40,60 @@ inline std::shared_ptr<const media::TelemetrySample> record_hud(const kestrel_ui
+     const auto status=imu.status();motion::Quat q;
+     const bool orientation=status.live && imu.orientation_at(status.newest_us,&q);v["imu.orientation_valid"]=orientation;
+     if(orientation){v["imu.qw"]=q.w;v["imu.qx"]=q.x;v["imu.qy"]=q.y;v["imu.qz"]=q.z;}
++    {   // Trick Score state, so playback/export/PC compose can replay the
++        // popup, combo and flight card. Event times as ages at snapshot
++        // time (no monotonic clock in the file); restore puts them on the
++        // recording timeline. combo_left_ms counts down to banking.
++        const auto& ts=b.tricks;auto age=[&](int64_t t){return t?double(std::min<int64_t>(15000,std::max<int64_t>(0,ts.now_ms-t))):-1.0;};   // capped: past every animation, stops changing
++        v["trick.on"]=ts.on;v["trick.flying"]=ts.flying;v["trick.score"]=ts.score;v["trick.best"]=ts.best;
++        v["trick.tricks"]=ts.tricks;v["trick.combo_n"]=ts.combo_n;v["trick.combo_mult"]=ts.combo_mult;
++        v["trick.combo_points"]=ts.combo_points;v["trick.combo_ms"]=double(ts.combo_ms);
++        v["trick.combo_left_ms"]=ts.combo_until_ms>ts.now_ms?double(ts.combo_until_ms-ts.now_ms):0;
++        v["trick.have_last"]=ts.have_last;v["trick.last_points"]=ts.last_points;
++        v["trick.last_kind"]=ts.last_kind;v["trick.last_turns"]=ts.last_turns;v["trick.last_dir"]=ts.last_dir;
++        v["trick.last_age_ms"]=ts.have_last?age(ts.last_ms):-1;
++        text["trick.last_name"]=ts.last_name;
++        v["trick.banked_points"]=ts.banked_points;v["trick.banked_n"]=ts.banked_n;
++        v["trick.banked_mult"]=ts.banked_mult;v["trick.score_before"]=ts.score_before;
++        v["trick.banked_age_ms"]=age(ts.banked_ms);
++        v["trick.summary"]=ts.summary;v["trick.summary_age_ms"]=ts.summary?age(ts.summary_ms):-1;
++        v["trick.summary_for_ms"]=double(ts.summary_for_ms);v["trick.new_best"]=ts.new_best;
++        v["trick.ended_score"]=ts.ended_score;v["trick.ended_tricks"]=ts.ended_tricks;
++        v["trick.ended_best_combo"]=ts.ended_best_combo;text["trick.best_trick"]=ts.best_trick;
++    }
+     s->hud=kestrel_ui::hud_ipc::encode(controller.hud_data(now,true));return s;
+ }
+ inline double reading(const media::TelemetrySample& s,const char* key,double fallback=0) {
+     const auto i=s.values.find(key);return i==s.values.end()?fallback:i->second;
+ }
++// The recorded Trick Score state at a recording position: event ages become
++// times on a synthetic timeline whose now is the position, so the live
++// popup/combo/card animation code replays unchanged. False: no trick data
++// (a recording from before it was recorded).
++inline bool playback_tricks(const media::TelemetrySample& s,uint64_t pts_us,kestrel_ui::TrickState& ts) {
++    if(!s.values.count("trick.on"))return false;
++    auto get=[&](const char* k,double fb=0){return reading(s,k,fb);};
++    auto txt=[&](const char* k){const auto i=s.text.find(k);return i==s.text.end()?std::string():i->second;};
++    ts={};ts.now_ms=int64_t(pts_us/1000);
++    ts.on=get("trick.on")!=0;ts.flying=get("trick.flying")!=0;ts.summary=get("trick.summary")!=0;
++    ts.new_best=get("trick.new_best")!=0;ts.have_last=get("trick.have_last")!=0;
++    ts.score=int(get("trick.score"));ts.best=int(get("trick.best"));ts.tricks=int(get("trick.tricks"));
++    ts.combo_n=int(get("trick.combo_n"));ts.combo_mult=std::max(1,int(get("trick.combo_mult")));
++    ts.combo_points=int(get("trick.combo_points"));ts.combo_ms=int64_t(get("trick.combo_ms"));
++    if(ts.combo_ms<=0)ts.combo_ms=2500;
++    ts.combo_until_ms=ts.now_ms+int64_t(std::max(0.0,get("trick.combo_left_ms")));
++    ts.last_points=int(get("trick.last_points"));ts.last_kind=int(get("trick.last_kind",-1));
++    ts.last_turns=std::max(1,int(get("trick.last_turns")));ts.last_dir=int(get("trick.last_dir"));
++    ts.last_name=txt("trick.last_name");
++    auto at=[&](const char* k){const double a=get(k,-1);return a<0?int64_t(0):ts.now_ms-int64_t(a);};
++    ts.last_ms=ts.have_last?at("trick.last_age_ms"):0;
++    ts.banked_points=int(get("trick.banked_points"));ts.banked_n=int(get("trick.banked_n"));
++    ts.banked_mult=std::max(1,int(get("trick.banked_mult")));ts.score_before=int(get("trick.score_before"));
++    ts.banked_ms=at("trick.banked_age_ms");
++    ts.summary_ms=ts.summary?at("trick.summary_age_ms"):0;
++    ts.summary_for_ms=int64_t(get("trick.summary_for_ms"));if(ts.summary_for_ms<=0)ts.summary_for_ms=10000;
++    ts.ended_score=int(get("trick.ended_score"));ts.ended_tricks=int(get("trick.ended_tricks"));
++    ts.ended_best_combo=int(get("trick.ended_best_combo"));ts.best_trick=txt("trick.best_trick");
++    return true;
++}
+ }
+diff --git a/ui/backend_state.hpp b/ui/backend_state.hpp
+
+index 339f2ff..1a462b3 100644
+--- a/ui/backend_state.hpp
++++ b/ui/backend_state.hpp
+@@ -116,6 +116,7 @@ struct TrickState {
+     bool stats_page = false;           // Betaflight's STATS page is up: the card keeps clear of it
+     int score = 0, best = 0, tricks = 0, combo_n = 0, combo_mult = 1, combo_points = 0;
+     int last_points = 0;
++    int last_kind = -1, last_turns = 1, last_dir = 1;   // motion::TrickKind, for the popup's move
+     int banked_points = 0, banked_n = 0, banked_mult = 1, score_before = 0;
+     int ended_score = 0, ended_tricks = 0, ended_best_combo = 0;
+     int64_t now_ms = 0, combo_until_ms = 0, combo_ms = 2500, last_ms = 0, banked_ms = 0, summary_ms = 0, summary_for_ms = 10000;
+@@ -190,6 +191,7 @@ struct BackendState : ReceiverState {
+     float playback_dx=0,playback_dy=0,playback_bank=0;
+     int playback_warning=0;
+     std::string playback_clock;
++    TrickState playback_tricks; bool playback_tricks_valid=false;   // recorded tricks, restored
+     std::array<uint16_t,53*20> bf_grid{};
+     bool bf_available=false;
+     float hud_dx=0,hud_dy=0,hud_bank=0;
+diff --git a/ui_lvgl/view_tricks.cpp b/ui_lvgl/view_tricks.cpp
+
+index f3c4668..d00ca72 100644
+--- a/ui_lvgl/view_tricks.cpp
++++ b/ui_lvgl/view_tricks.cpp
+@@ -149,10 +149,13 @@ void View::trick_text(lv_layer_t* layer, const std::string& s, float x, float ba
+ 
+ // Where each part sits, and whether it moved: each area repainted when it changes.
+ void View::update_tricks(uint64_t now) {
+-    const TrickState& ts = model_.backend.tricks;
++    const bool replay = model_.scene == SceneMode::GalleryPlayback;
++    const TrickState& ts = replay ? model_.backend.playback_tricks : model_.backend.tricks;
+     const float u = unit(), cx = width_ * 0.5f;
+     const int64_t t = ts.now_ms;
+-    const bool show = ts.on && !model_.menu_open && model_.scene == SceneMode::Live && !model_.channel_open;
++    const bool show = ts.on && !model_.menu_open && !model_.channel_open &&
++        (model_.scene == SceneMode::Live ||
++         (replay && model_.backend.playback_tricks_valid && model_.playback_hud_enabled));
+     const int64_t age = ts.have_last ? t - ts.last_ms : kFar;
+     const int64_t bq = ts.banked_ms ? t - ts.banked_ms : kFar;
+     const bool scoring = show && ts.flying && (ts.tricks > 0 || ts.combo_n > 0);
+@@ -192,7 +195,8 @@ void View::update_tricks(uint64_t now) {
+ }
+ 
+ void View::draw_tricks(lv_layer_t* layer) {
+-    const TrickState& ts = model_.backend.tricks;
++    const TrickState& ts = model_.scene == SceneMode::GalleryPlayback
++        ? model_.backend.playback_tricks : model_.backend.tricks;
+     const auto& theme = hud_theme_at(model_.theme);
+     const float u = unit(), cx = width_ * 0.5f;
+     const int64_t t = ts.now_ms;
+@@ -333,7 +337,7 @@ void View::draw_tricks(lv_layer_t* layer) {
+         if (ts.new_best && ca >= 1450) {
+             const float b = clamp01((ca - 1450) / 200.0f) * (0.8f + 0.2f * std::sin(ca / 1000.0f * 6.0f));
+             box(layer, x0 + 330 * u, y0 + 76 * u, 168 * u, 46 * u, 23 * u, kLime, a * b);
+-            trick_text(layer, "NEW BEST", x0 + 414 * u, y0 + 108 * u, 24 * u, 1, kInk, a * b);
++            trick_text(layer, "新最佳", x0 + 414 * u, y0 + 108 * u, 24 * u, 1, kInk, a * b);
+             sparks(trick_areas_[2], x0 + 414 * u, y0 + 100 * u, 24, kLime, 600 * u, (ca - 1450) / 1000.0f, 4 * u, uint32_t(ts.summary_ms));
+         } else if (!ts.new_best && ts.best > 0) {
+             trick_text(layer, "BEST " + commas(ts.best), x0 + 340 * u, y0 + 110 * u, 22 * u, 0, theme.quiet,
+@@ -343,7 +347,7 @@ void View::draw_tricks(lv_layer_t* layer) {
+         const float fx = x0 + 530 * u;
+         trick_text(layer, "TRICKS", fx, y0 + 62 * u, 19 * u, 0, theme.quiet, a * f1);
+         trick_text(layer, std::to_string(ts.ended_tricks), fx, y0 + 108 * u, 34 * u, 0, kWhite, a * f1);
+-        trick_text(layer, "BEST COMBO", fx + 130 * u, y0 + 62 * u, 19 * u, 0, theme.quiet, a * f2);
++        trick_text(layer, "最佳連招", fx + 130 * u, y0 + 62 * u, 19 * u, 0, theme.quiet, a * f2);
+         trick_text(layer, ts.ended_best_combo > 0 ? commas(ts.ended_best_combo) : "-", fx + 130 * u, y0 + 108 * u, 34 * u, 0,
+                    kWhite, a * f2);
+         if (!ts.best_trick.empty()) {
+@@ -352,7 +356,7 @@ void View::draw_tricks(lv_layer_t* layer) {
+             float bpx = 28 * u;
+             const float bw = text_.canvas_advance(ts.best_trick, bpx);
+             if (bw > slot) bpx = std::max(14 * u, bpx * slot / bw);
+-            trick_text(layer, "BEST TRICK", fx + 320 * u, y0 + 62 * u, 19 * u, 0, theme.quiet, a * f3);
++            trick_text(layer, "最佳技巧", fx + 320 * u, y0 + 62 * u, 19 * u, 0, theme.quiet, a * f3);
+             trick_text(layer, ts.best_trick, fx + 320 * u, y0 + 108 * u, bpx, 0, kGold, a * f3);
+         }
+     }
+@@ -423,7 +427,7 @@ void View::draw_library(lv_layer_t* layer) {
+     // The page and the list.
+     box(layer, 0, 0, float(width_), float(height_), 0, theme.ground, 0.55f);
+     box(layer, X(90), Y(50), 1740 * sx, 980 * sy, 22 * u, theme.ground, 0.92f, kCyan, 0.25f, 2 * u);
+-    trick_text(layer, "TRICK LIBRARY", X(140), Y(118), fit("TRICK LIBRARY", 40 * u * ts, 330 * sx), 0, theme.text, 1);
++    trick_text(layer, "技巧庫", X(140), Y(118), fit("技巧庫", 40 * u * ts, 330 * sx), 0, theme.text, 1);
+     int landed_n = 0;
+     for (const auto& s : stats) if (s.landed > 0) landed_n++;
+     const std::string landed_line = std::to_string(landed_n) + " / " + std::to_string(moves.size()) + " LANDED";
+@@ -449,8 +453,8 @@ void View::draw_library(lv_layer_t* layer) {
+         text_.canvas(layer, moves[k].name, X(188), base, fs * u, false, on ? theme.text : landed ? kLight : theme.quiet, 1);
+         text_.canvas(layer, std::to_string(moves[k].points[0]), X(690), base, (fs - 2) * u, true, on ? kLime : theme.quiet, 1);
+     }
+-    text_.canvas(layer, "UP / DOWN: choose    OK: again    BACK: close", X(140), Y(1000),
+-                 fit("UP / DOWN: choose    OK: again    BACK: close", 20 * u * ts, 1640 * sx), false, theme.quiet, 1);
++    text_.canvas(layer, "上下：選擇    OK：再來    BACK：關閉", X(140), Y(1000),
++                 fit("上下：選擇    OK：再來    BACK：關閉", 20 * u * ts, 1640 * sx), false, theme.quiet, 1);
+ 
+     // ---- the stage ----
+     const TrickLibraryMove& m = moves[sel];
+@@ -648,7 +652,7 @@ void View::draw_library(lv_layer_t* layer) {
+         px += w + 10 * u;
+     }
+     const TrickLibraryStat st = sel < int(stats.size()) ? stats[sel] : TrickLibraryStat{};
+-    trick_text(layer, st.landed ? "LANDED " + std::to_string(st.landed) : "NOT LANDED YET", bx + bw - 34 * u, by + 62 * u, 26 * u, 2,
++    trick_text(layer, st.landed ? "已落地 " + std::to_string(st.landed) : "尚未落地", bx + bw - 34 * u, by + 62 * u, 26 * u, 2,
+                st.landed ? kCyan : theme.quiet, 1);
+     {
+         const float gx = bx + bw - 334 * u, gw = 300 * u, gh = 10 * u, gyb = by + 80 * u;

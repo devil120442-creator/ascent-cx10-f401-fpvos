@@ -662,7 +662,7 @@ func compose(ffmpeg, ffprobe string, r *renderer, file, out string, index, total
 	for i := 0; i < frames; i++ {
 		us := uint64(float64(i) / overlayFPS * 1e6)
 		s := sampleAt(samples, us)
-		if s != lastSample || lastOverlay == nil {
+		if s != lastSample || lastOverlay == nil || trickAnimating(s, us) {
 			var hud *hudData
 			if s != nil && len(s.hud) > 0 {
 				key := string(s.hud)
@@ -675,7 +675,7 @@ func compose(ffmpeg, ffprobe string, r *renderer, file, out string, index, total
 			} else if hudCache != nil && s != nil {
 				hud = hudCache // empty snapshot: keep last good HUD
 			}
-			lastOverlay = r.render(info.width, info.height, s, hud)
+			lastOverlay = r.render(info.width, info.height, s, hud, us)
 			lastSample = s
 		}
 		if _, err := stdin.Write(lastOverlay); err != nil {
