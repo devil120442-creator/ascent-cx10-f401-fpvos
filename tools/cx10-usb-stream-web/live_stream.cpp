@@ -407,6 +407,14 @@ int LiveStreamSink::serve(int client, int listen_fd) {
         const uint64_t want = pts90(arrival_ms > 128 ? arrival_ms - 128 : arrival_ms);
         uint64_t pts = audio_next_pts ? audio_next_pts : want;
         if (want > pts + 2 * 11520) pts = want;
+        // r112: bound the other direction too. Sample-count PTS can
+        // run ahead of the wall clock (air-unit sample clock, burst
+        // delivery); players then buffer video to sync (VLC ~3 s,
+        // Safari stall) or hold audio. Drop frames until the audio
+        // timeline is back within ~256 ms of wall time; PTS stays
+        // monotonic because audio_next_pts does not advance.
+        if (audio_next_pts && audio_next_pts > want + 2 * 11520)
+            return true;
         audio_next_pts = pts + 11520;
         audio_frames++;
         return mux.audio(wrapped.data(), wrapped.size(), pts);
