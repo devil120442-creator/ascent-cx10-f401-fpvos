@@ -21,6 +21,12 @@ package main
 // ffmpeg stderr goes to the log, and the status line shows RX
 // bytes + decode mode + the last error so the failure stage is
 // visible in the window instead of a blank picture.
+// v4 fixes the all-white window photographed on v3: NULL class
+// background + StretchDIBits-only paint meant a failed blit left
+// a silent white client area. Paint now fills black, blits via a
+// DIB section + StretchBlt (StretchDIBits only as logged
+// fallback), draws the status line with GDI text while there is
+// no frame, and logs the first paint/blit result.
 
 import (
 	"archive/zip"

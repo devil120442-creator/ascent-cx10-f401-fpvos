@@ -151,3 +151,24 @@ func compositeBGRA(frame []byte, overlay []sparsePixel) {
 		frame[i+3] = 255
 	}
 }
+
+// letterboxRect fits a fw x fh frame into a cw x ch client area,
+// centred. Pure for tests; the Windows paint path uses it so a
+// wrong rectangle cannot silently draw off-window.
+func letterboxRect(cw, ch, fw, fh int) (dx, dy, dw, dh int) {
+	if cw <= 0 || ch <= 0 || fw <= 0 || fh <= 0 {
+		return 0, 0, 0, 0
+	}
+	dw, dh = cw, cw*fh/fw
+	if dh > ch {
+		dh = ch
+		dw = ch * fw / fh
+	}
+	if dw <= 0 {
+		dw = 1
+	}
+	if dh <= 0 {
+		dh = 1
+	}
+	return (cw - dw) / 2, (ch - dh) / 2, dw, dh
+}

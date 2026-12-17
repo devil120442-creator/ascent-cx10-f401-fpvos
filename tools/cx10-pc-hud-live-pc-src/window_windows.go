@@ -2,9 +2,23 @@
 
 package main
 
-// Native Win32 window (pure Go syscalls, no cgo): StretchDIBits of
-// the composited BGRA frame, letterboxed. A timer message pulls the
-// newest frame so the message loop never blocks on decode.
+// Native Win32 window (pure Go syscalls, no cgo): the composited
+// BGRA frame is copied into a top-down DIB section and StretchBlt
+// letterboxed to the client area. A timer message pulls the newest
+// frame so the message loop never blocks on decode.
+//
+// v4 fixes the all-white window the user photographed on v3 (and
+// v1/v2 "no picture" was the same window): the class had a NULL
+// background brush and paint relied solely on StretchDIBits of a
+// top-down DIB, so when that blit produced nothing the client area
+// stayed the default white with no status text and no log trace --
+// indistinguishable from "no stream". Now the background is a
+// black stock brush, WM_ERASEBKGND is claimed, the frame goes
+// through a DIB section + StretchBlt (the standard GDI video path)
+// with StretchDIBits only as a logged fallback, the no-frame state
+// draws the status line with plain GDI text over the placeholder,
+// and the first paint / first blit result (with GetLastError) goes
+// to the log so a blank window can never again be silent.
 
 import (
 	"fmt"
@@ -20,28 +34,40 @@ var (
 	gdi32    = syscall.NewLazyDLL("gdi32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
-	pRegisterClassExW  = user32.NewProc("RegisterClassExW")
-	pCreateWindowExW   = user32.NewProc("CreateWindowExW")
-	pDefWindowProcW    = user32.NewProc("DefWindowProcW")
-	pGetMessageW       = user32.NewProc("GetMessageW")
-	pTranslateMessage  = user32.NewProc("TranslateMessage")
-	pDispatchMessageW  = user32.NewProc("DispatchMessageW")
-	pPostQuitMessage   = user32.NewProc("PostQuitMessage")
-	pShowWindow        = user32.NewProc("ShowWindow")
-	pUpdateWindow      = user32.NewProc("UpdateWindow")
-	pGetClientRect     = user32.NewProc("GetClientRect")
-	pLoadCursorW       = user32.NewProc("LoadCursorW")
-	pSetTimer          = user32.NewProc("SetTimer")
-	pBeginPaint        = user32.NewProc("BeginPaint")
-	pEndPaint          = user32.NewProc("EndPaint")
-	pInvalidateRect    = user32.NewProc("InvalidateRect")
-	pGetWindowLongW    = user32.NewProc("GetWindowLongW")
-	pSetWindowLongW    = user32.NewProc("SetWindowLongW")
-	pSetWindowPos      = user32.NewProc("SetWindowPos")
-	pGetSystemMetrics  = user32.NewProc("GetSystemMetrics")
-	pStretchDIBits     = gdi32.NewProc("StretchDIBits")
-	pSetStretchBltMode = gdi32.NewProc("SetStretchBltMode")
-	pGetModuleHandleW  = kernel32.NewProc("GetModuleHandleW")
+	pRegisterClassExW   = user32.NewProc("RegisterClassExW")
+	pCreateWindowExW    = user32.NewProc("CreateWindowExW")
+	pDefWindowProcW     = user32.NewProc("DefWindowProcW")
+	pGetMessageW        = user32.NewProc("GetMessageW")
+	pTranslateMessage   = user32.NewProc("TranslateMessage")
+	pDispatchMessageW   = user32.NewProc("DispatchMessageW")
+	pPostQuitMessage    = user32.NewProc("PostQuitMessage")
+	pShowWindow         = user32.NewProc("ShowWindow")
+	pUpdateWindow       = user32.NewProc("UpdateWindow")
+	pGetClientRect      = user32.NewProc("GetClientRect")
+	pLoadCursorW        = user32.NewProc("LoadCursorW")
+	pSetTimer           = user32.NewProc("SetTimer")
+	pBeginPaint         = user32.NewProc("BeginPaint")
+	pEndPaint           = user32.NewProc("EndPaint")
+	pInvalidateRect     = user32.NewProc("InvalidateRect")
+	pGetWindowLongW     = user32.NewProc("GetWindowLongW")
+	pSetWindowLongW     = user32.NewProc("SetWindowLongW")
+	pSetWindowPos       = user32.NewProc("SetWindowPos")
+	pGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
+	pStretchDIBits      = gdi32.NewProc("StretchDIBits")
+	pSetStretchBltMode  = gdi32.NewProc("SetStretchBltMode")
+	pFillRect           = user32.NewProc("FillRect")
+	pGetStockObject     = gdi32.NewProc("GetStockObject")
+	pCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
+	pCreateDIBSection   = gdi32.NewProc("CreateDIBSection")
+	pSelectObject       = gdi32.NewProc("SelectObject")
+	pStretchBlt         = gdi32.NewProc("StretchBlt")
+	pDeleteObject       = gdi32.NewProc("DeleteObject")
+	pDeleteDC           = gdi32.NewProc("DeleteDC")
+	pSetBkMode          = gdi32.NewProc("SetBkMode")
+	pSetTextColor       = gdi32.NewProc("SetTextColor")
+	pTextOutW           = gdi32.NewProc("TextOutW")
+	pSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
+	pGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
 )
 
 const (
@@ -49,11 +75,12 @@ const (
 	wsPopup            = 0x80000000
 	wsVisible          = 0x10000000
 
-	wmDestroy = 0x0002
-	wmPaint   = 0x000F
-	wmClose   = 0x0010
-	wmKeyDown = 0x0100
-	wmTimer   = 0x0113
+	wmDestroy    = 0x0002
+	wmPaint      = 0x000F
+	wmEraseBkgnd = 0x0014
+	wmClose      = 0x0010
+	wmKeyDown    = 0x0100
+	wmTimer      = 0x0113
 
 	vkEscape = 0x1B
 	swShow   = 5
@@ -124,6 +151,19 @@ type winState struct {
 	fullscreen bool
 	savedStyle uintptr
 	savedRect  rect
+
+	// DIB section the frame is copied into for StretchBlt;
+	// recreated when the frame size changes (R key).
+	memDC   uintptr
+	dib     uintptr
+	oldBmp  uintptr
+	dibBits unsafe.Pointer
+	dibW    int
+	dibH    int
+
+	paints         int
+	blitLogged     bool
+	blitFailLogged bool
 }
 
 var win *winState
@@ -135,16 +175,23 @@ func hideConsole(cmd *exec.Cmd) {
 func runWindow(a *app) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	pSetProcessDPIAware.Call()
 	win = &winState{app: a}
 	hInst, _, _ := pGetModuleHandleW.Call(0)
 	className, _ := syscall.UTF16PtrFromString("Cx10PcHudLive")
 	title, _ := syscall.UTF16PtrFromString(msgTitle)
 	cursor, _, _ := pLoadCursorW.Call(0, 32512) // IDC_ARROW
+	blackBrush, _, _ := pGetStockObject.Call(4) // BLACK_BRUSH
 	wc := wndClassEx{
-		cbSize:        uint32(unsafe.Sizeof(wndClassEx{})),
-		lpfnWndProc:   syscall.NewCallback(wndProc),
-		hInstance:     hInst,
-		hCursor:       cursor,
+		cbSize:      uint32(unsafe.Sizeof(wndClassEx{})),
+		style:       0x0003, // CS_HREDRAW|CS_VREDRAW
+		lpfnWndProc: syscall.NewCallback(wndProc),
+		hInstance:   hInst,
+		hCursor:     cursor,
+		// Never the default white: even before the first paint
+		// (or if a blit fails) the window must read as a video
+		// surface, not a blank white page.
+		hbrBackground: blackBrush,
 		lpszClassName: className,
 	}
 	if r, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
@@ -219,6 +266,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			pInvalidateRect.Call(hwnd, 0, 0)
 		}
 		return 0
+	case wmEraseBkgnd:
+		return 1 // paint fills black itself; no white flash
 	case wmPaint:
 		var ps paintStruct
 		hdc, _, _ := pBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -262,25 +311,68 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	return r
 }
 
+// ensureDIB (re)creates the top-down DIB section at fw x fh.
+func ensureDIB(hdc uintptr, fw, fh int) bool {
+	if win.dib != 0 && win.dibW == fw && win.dibH == fh {
+		return true
+	}
+	if win.memDC == 0 {
+		memDC, _, err := pCreateCompatibleDC.Call(hdc)
+		if memDC == 0 {
+			logf("paint: CreateCompatibleDC failed: %v", err)
+			return false
+		}
+		win.memDC = memDC
+	}
+	if win.dib != 0 {
+		pSelectObject.Call(win.memDC, win.oldBmp)
+		pDeleteObject.Call(win.dib)
+		win.dib, win.dibBits = 0, nil
+	}
+	bi := bitmapInfoHeader{
+		size:     uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+		width:    int32(fw),
+		height:   int32(-fh), // top-down, matches BGRA frame order
+		planes:   1,
+		bitCount: 32,
+	}
+	var bits unsafe.Pointer
+	dib, _, err := pCreateDIBSection.Call(hdc,
+		uintptr(unsafe.Pointer(&bi)), 0, // DIB_RGB_COLORS
+		uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if dib == 0 || bits == nil {
+		logf("paint: CreateDIBSection %dx%d failed: %v", fw, fh, err)
+		return false
+	}
+	old, _, _ := pSelectObject.Call(win.memDC, dib)
+	win.dib, win.oldBmp, win.dibBits = dib, old, bits
+	win.dibW, win.dibH = fw, fh
+	return true
+}
+
 func paint(hdc, hwnd uintptr) {
 	var rc rect
 	pGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 	cw, ch := int(rc.right-rc.left), int(rc.bottom-rc.top)
+	win.paints++
 	if cw <= 0 || ch <= 0 {
+		if win.paints == 1 {
+			logf("paint: empty client rect %dx%d", cw, ch)
+		}
 		return
 	}
+	// Black background first: letterbox bars and any blit failure
+	// stay black, never white.
+	blackBrush, _, _ := pGetStockObject.Call(4) // BLACK_BRUSH
+	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), blackBrush)
+
 	fw, fh := win.app.resolution()
 	var pix []byte
-	if win.frame != nil && time.Since(win.frameAt) <= 2*time.Second {
+	fresh := win.frame != nil && time.Since(win.frameAt) <= 2*time.Second
+	if fresh {
 		fw, fh, pix = win.frame.w, win.frame.h, win.frame.pix
 	}
-	// Letterbox 16:9.
-	dw, dh := cw, cw*fh/fw
-	if dh > ch {
-		dh = ch
-		dw = ch * fw / fh
-	}
-	dx, dy := (cw-dw)/2, (ch-dh)/2
+	dx, dy, dw, dh := letterboxRect(cw, ch, fw, fh)
 	if pix == nil {
 		pix = make([]byte, fw*fh*4)
 		// Dark grey placeholder until the first frame.
@@ -295,21 +387,61 @@ func paint(hdc, hwnd uintptr) {
 			compositeBGRA(pix, overlay)
 		}
 	}
-	bi := bitmapInfoHeader{
-		size:     uint32(unsafe.Sizeof(bitmapInfoHeader{})),
-		width:    int32(fw),
-		height:   int32(-fh), // top-down
-		planes:   1,
-		bitCount: 32,
-	}
 	pSetStretchBltMode.Call(hdc, 3) // COLORONCOLOR
-	pStretchDIBits.Call(hdc,
-		uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh),
-		0, 0, uintptr(fw), uintptr(fh),
-		uintptr(unsafe.Pointer(&pix[0])),
-		uintptr(unsafe.Pointer(&bi)),
-		0,          // DIB_RGB_COLORS
-		0x00CC0020) // SRCCOPY
+	blitOK := false
+	var blitErr error
+	if ensureDIB(hdc, fw, fh) && len(pix) >= fw*fh*4 {
+		copy(unsafe.Slice((*byte)(win.dibBits), fw*fh*4), pix)
+		r, _, err := pStretchBlt.Call(hdc,
+			uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh),
+			win.memDC, 0, 0, uintptr(fw), uintptr(fh),
+			0x00CC0020) // SRCCOPY
+		blitOK, blitErr = r != 0, err
+	}
+	if !blitOK {
+		// Logged fallback: the v1-v3 path. If this also fails the
+		// log carries both results instead of a silent white box.
+		bi := bitmapInfoHeader{
+			size:     uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+			width:    int32(fw),
+			height:   int32(-fh),
+			planes:   1,
+			bitCount: 32,
+		}
+		r, _, err := pStretchDIBits.Call(hdc,
+			uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh),
+			0, 0, uintptr(fw), uintptr(fh),
+			uintptr(unsafe.Pointer(&pix[0])),
+			uintptr(unsafe.Pointer(&bi)),
+			0,          // DIB_RGB_COLORS
+			0x00CC0020) // SRCCOPY
+		if !win.blitFailLogged {
+			win.blitFailLogged = true
+			logf("paint: StretchBlt failed (%v); StretchDIBits fallback r=%d err=%v client=%dx%d frame=%dx%d fresh=%v",
+				blitErr, int32(r), err, cw, ch, fw, fh, fresh)
+		}
+		blitOK = r != 0
+	}
+	if win.paints == 1 || (blitOK && !win.blitLogged) {
+		win.blitLogged = blitOK
+		logf("paint #%d: client=%dx%d frame=%dx%d fresh=%v blitOK=%v",
+			win.paints, cw, ch, fw, fh, fresh, blitOK)
+	}
+	if !fresh {
+		// Plain GDI text over the placeholder: readable even if
+		// every DIB path fails, so the window always says why
+		// there is no picture yet.
+		pSetBkMode.Call(hdc, 1)             // TRANSPARENT
+		pSetTextColor.Call(hdc, 0x00FFFFFF) // white
+		for i, line := range []string{msgTitle, win.app.statusLine()} {
+			u16, err := syscall.UTF16FromString(line)
+			if err != nil || len(u16) == 0 {
+				continue
+			}
+			pTextOutW.Call(hdc, 16, uintptr(16+i*24),
+				uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)-1))
+		}
+	}
 }
 
 func toggleFullscreen(hwnd uintptr) {

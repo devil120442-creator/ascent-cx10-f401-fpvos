@@ -407,3 +407,20 @@ func TestSessionWatchdog(t *testing.T) {
 		t.Fatalf("noframe took %v", took)
 	}
 }
+
+func TestLetterboxRect(t *testing.T) {
+	// 1920x1080 frame in the N3450-sized window: full width,
+	// centred vertically, never larger than the client area.
+	dx, dy, dw, dh := letterboxRect(1100, 700, 1920, 1080)
+	if dw != 1100 || dh != 618 || dx != 0 || dy != 41 {
+		t.Fatalf("letterbox = %d,%d %dx%d", dx, dy, dw, dh)
+	}
+	// Tall client: height-bound.
+	dx, dy, dw, dh = letterboxRect(800, 1000, 1280, 720)
+	if dh != 450 || dw != 800 || dx != 0 || dy != 275 {
+		t.Fatalf("letterbox tall = %d,%d %dx%d", dx, dy, dw, dh)
+	}
+	if _, _, dw, dh := letterboxRect(0, 700, 1920, 1080); dw != 0 || dh != 0 {
+		t.Fatalf("letterbox zero client = %dx%d", dw, dh)
+	}
+}
