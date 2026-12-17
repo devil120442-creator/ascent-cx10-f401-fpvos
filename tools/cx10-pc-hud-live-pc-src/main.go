@@ -174,6 +174,32 @@ package main
 // resolution or fps again: a stall resyncs at the same
 // native size/rate, a repeat stall only switches HW -> SW
 // decode. Alarm defaults are all OFF (user request).
+// v13 fixes "native 864p only 41 fps, software decode, stutter"
+// (user video: status SW, 41 fps) plus the blurry status line.
+// Cause chain: v12 converted EVERY source frame to BGRA
+// (864p120 = ~637 MB/s through the pipe), composited the HUD
+// on every frame and GDI-scaled at paint, although the panel
+// refreshes at 60 Hz and the window timer already dropped
+// half the frames unseen. That pipeline saturated the N3450,
+// the tee queue filled, the session stalled and escalation
+// dropped HW decode straight to software -- and software
+// HEVC 864p on that CPU is ~41 fps, the reported stutter.
+// v13 keeps native decode resolution AND native decode rate
+// (the user rule) and cuts only work nobody can see:
+// (1) explicit HW ladder qsv -> d3d11va -> dxva2 -> SW, so
+// one HW path stalling no longer loses hardware decode
+// entirely (was -hwaccel auto -> SW in one step);
+// (2) an fps filter at the PANEL refresh rate sits before
+// format=bgra, so download/BGRA conversion/pipe/composite
+// only run on frames the panel can actually show (decode
+// itself still runs at the full source rate in hardware);
+// (3) HUD compositing moved from the reader (every decoded
+// frame) to paint (only the frame actually shown, once);
+// (4) the status line is drawn by GDI at window resolution
+// after the blit instead of being baked into the native-size
+// overlay and nearest-neighbour downscaled with the picture
+// (the blurry bottom text). Status shows decoder/show fps
+// and the actual decode path (QSV/D3D11VA/DXVA2/SW).
 
 import (
 	"archive/zip"
@@ -189,6 +215,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -205,9 +232,10 @@ const (
 )
 
 type videoFrame struct {
-	pix []byte
-	w   int
-	h   int
+	pix        []byte
+	w          int
+	h          int
+	composited bool // HUD already blended (paint does it once)
 }
 
 //go:embed assets/ffmpeg.exe.zip
@@ -244,7 +272,8 @@ type app struct {
 	cancel     context.CancelFunc // cancels current session (R key / quit)
 	status     string
 	lastErr    string
-	decodeHW   bool
+	decodeMode string // qsv | d3d11va | dxva2 | "" (software)
+	presentHz  int    // panel refresh; conversion cap (v13)
 	hudOn      bool
 	bfMode     int // 0 follow goggles, 1 off, 2 on
 	muted      bool
@@ -258,9 +287,11 @@ type app struct {
 	alarmUI    bool // A-key settings panel open
 	flashPh    bool
 
-	frames atomic.Int64
-	fps    atomic.Int64
-	audioB atomic.Int64 // PCM bytes this session (0 = no sound path)
+	frames    atomic.Int64
+	fps       atomic.Int64 // decoded (post-conversion) fps
+	presented atomic.Int64 // frames pulled for display
+	showFps   atomic.Int64
+	audioB    atomic.Int64 // PCM bytes this session (0 = no sound path)
 	// restartGen increments when onSourceSize decides the
 	// running session must restart at a new native size; the
 	// session loop checks it after scanner.feed so the chunk
@@ -530,10 +561,12 @@ func (a *app) refreshOverlay() {
 		settings = a.alarms.settingsLines(a.alarmSel)
 	}
 	a.mu.Unlock()
-	status := a.statusLine()
 	w, h := a.resolution()
 
-	rgba := a.renderer.renderLiveAlarm(w, h, pkt, showBF, status,
+	// v13: status line is NOT baked into the overlay; paint
+	// draws it with GDI at window resolution so it stays
+	// crisp instead of downscaling with the picture.
+	rgba := a.renderer.renderLiveAlarm(w, h, pkt, showBF, "",
 		banner, settings, flash)
 	a.mu.Lock()
 	a.sparseIdx = (a.sparseIdx + 1) % len(a.sparseBufs)
@@ -568,12 +601,12 @@ func (a *app) statusLine() string {
 	if a.srcW > 0 {
 		res += fmt.Sprintf(" src%dx%d", a.srcW, a.srcH)
 	}
-	dec := "SW"
-	if a.decodeHW {
-		dec = "HW"
+	dec := strings.ToUpper(a.decodeMode)
+	if dec == "" {
+		dec = "SW"
 	}
-	line := fmt.Sprintf("%s | %s | %s %d fps RX %.1fMB AUD %.1fMB %s | %s%s | %s",
-		a.status, hud, res, a.fps.Load(),
+	line := fmt.Sprintf("%s | %s | %s %d/%d fps RX %.1fMB AUD %.1fMB %s | %s%s | %s",
+		a.status, hud, res, a.fps.Load(), a.showFps.Load(),
 		float64(a.rxBytes.Load())/1048576,
 		float64(a.audioB.Load())/1048576, dec, bf, mute, msgKeys)
 	if a.lastErr != "" {
@@ -629,21 +662,23 @@ func main() {
 	alarms := newHudAlarms()
 	alarms.load()
 	screenW, screenH := screenSize()
-	logf("primary screen detected: %dx%d (display only; decode is native)",
-		screenW, screenH)
+	presentHz := screenRefreshHz()
+	logf("primary screen detected: %dx%d @%dHz (decode native; conversion capped at panel rate)",
+		screenW, screenH, presentHz)
 	a := &app{
-		renderer: r,
-		alarms:   alarms,
-		hudOn:    *flagHud,
-		resMode:  map[int]resMode{0: resNative, 720: res720, 1080: res1080}[*flagRes],
-		fps60:    *flagFps == 60,
-		screenW:  screenW,
-		screenH:  screenH,
-		status:   msgConnecting,
-		frameCh:  make(chan *videoFrame, 1),
-		freeCh:   make(chan []byte, 4),
-		restart:  make(chan struct{}, 1),
-		quit:     make(chan struct{}),
+		renderer:  r,
+		alarms:    alarms,
+		hudOn:     *flagHud,
+		resMode:   map[int]resMode{0: resNative, 720: res720, 1080: res1080}[*flagRes],
+		fps60:     *flagFps == 60,
+		screenW:   screenW,
+		screenH:   screenH,
+		presentHz: presentHz,
+		status:    msgConnecting,
+		frameCh:   make(chan *videoFrame, 1),
+		freeCh:    make(chan []byte, 4),
+		restart:   make(chan struct{}, 1),
+		quit:      make(chan struct{}),
 	}
 	go a.fpsLoop()
 	go a.overlayLoop()
@@ -656,7 +691,7 @@ func main() {
 }
 
 func (a *app) fpsLoop() {
-	var last int64
+	var last, lastShown int64
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -667,6 +702,9 @@ func (a *app) fpsLoop() {
 			n := a.frames.Load()
 			a.fps.Store(n - last)
 			last = n
+			shown := a.presented.Load()
+			a.showFps.Store(shown - lastShown)
+			lastShown = shown
 			a.mu.Lock()
 			a.dirty = true // status line fps/age
 			a.mu.Unlock()
@@ -688,7 +726,8 @@ func (a *app) overlayLoop() {
 }
 
 func (a *app) sessionLoop(ffmpeg string) {
-	hwaccel := true
+	activeLadder = detectDecodeLadder(ffmpeg)
+	mode := activeLadder[0]
 	var lastStall time.Time // last heavy-size stall (v11 resync)
 	for {
 		select {
@@ -698,9 +737,9 @@ func (a *app) sessionLoop(ffmpeg string) {
 		}
 		framesBefore := a.frames.Load()
 		a.mu.Lock()
-		a.decodeHW = hwaccel
+		a.decodeMode = mode
 		a.mu.Unlock()
-		err := a.session(ffmpeg, hwaccel)
+		err := a.session(ffmpeg, mode)
 		select {
 		case <-a.quit:
 			return
@@ -725,8 +764,8 @@ func (a *app) sessionLoop(ffmpeg string) {
 			// only a repeat stall within 20 s degrades.
 			allowResync := time.Since(lastStall) > 20*time.Second
 			a.mu.Lock()
-			hwaccel, a.resMode, a.fps60, action, statusMsg = escalate(
-				hwaccel, a.resMode, a.fps60, reason,
+			mode, a.resMode, a.fps60, action, statusMsg = escalate(
+				mode, a.resMode, a.fps60, reason,
 				a.rxBytes.Load(), gotFrames, a.heavyLocked(),
 				allowResync)
 			if action != "" {
@@ -799,30 +838,91 @@ func sessionReason(err error) string {
 // reconnect is always lighter than the session that failed.
 // nodata / clean ends never degrade: the goggles not sending
 // is not a PC load problem.
-func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, effHeavy, allowResync bool) (bool, resMode, bool, string, string) {
+// hwLadder is the decode-path order (v13). v12 used
+// -hwaccel auto and escalated straight to software when the
+// session stalled; on the N3450 software HEVC 864p is ~41 fps
+// (the user's stutter video, status SW). One HW path failing
+// must not lose hardware decode entirely: try each explicit
+// path before software. "" = software decode.
+var hwLadder = []string{"qsv", "d3d11va", "dxva2", ""}
+
+// detectDecodeLadder auto-detects which GPU hardware decode
+// paths this machine's ffmpeg actually offers (-hwaccels),
+// keeping the preference order above and always ending in
+// software. Blindly trying qsv on a non-Intel GPU (or
+// d3d11va where the driver lacks HEVC) wastes a stall cycle
+// per dead path before reaching one that works; detection
+// is logged so the status/log show what was found. Parse
+// failure falls back to the full ladder (previous behaviour).
+func detectDecodeLadder(ffmpeg string) []string {
+	out, err := exec.Command(ffmpeg, "-hide_banner", "-hwaccels").Output()
+	if err != nil {
+		logf("hwaccel detect failed (%v); trying full ladder %v", err, hwLadder)
+		return hwLadder
+	}
+	avail := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		avail[strings.TrimSpace(line)] = true
+	}
+	var ladder []string
+	for _, m := range hwLadder {
+		if m == "" || avail[m] {
+			ladder = append(ladder, m)
+		}
+	}
+	if len(ladder) == 0 {
+		ladder = []string{""}
+	}
+	logf("GPU hw decode detected: %v (ffmpeg -hwaccels)", ladder)
+	return ladder
+}
+
+// activeLadder is set once at startup from detection; tests
+// use the full hwLadder default.
+var activeLadder = hwLadder
+
+func nextDecodeMode(cur string) string {
+	for i, m := range activeLadder {
+		if m == cur && i+1 < len(activeLadder) {
+			return activeLadder[i+1]
+		}
+	}
+	return ""
+}
+
+func decodeModeName(m string) string {
+	if m == "" {
+		return "software"
+	}
+	return strings.ToUpper(m)
+}
+
+func escalate(dec string, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, effHeavy, allowResync bool) (string, resMode, bool, string, string) {
 	// v12 user rule: whatever resolution and frame rate
 	// come in, use exactly that. Escalation NEVER changes
-	// mode or fps60; the only knob left is HW -> SW decode,
-	// plus resyncing at the same native size/rate to dump
-	// a backlog to the live edge.
+	// mode or fps60; v13 walks the HW ladder
+	// (qsv -> d3d11va -> dxva2 -> software) at the same
+	// native size/rate, plus resyncing to dump a backlog.
 	switch reason {
 	case "noframe":
 		if rxBytes < 256*1024 {
-			return hw, mode, fps60, "", ""
+			return dec, mode, fps60, "", ""
 		}
-		if hw {
-			return false, mode, fps60, "retrying software decode (same native size/rate)", ""
+		if dec != "" {
+			next := nextDecodeMode(dec)
+			return next, mode, fps60, "retrying " + decodeModeName(next) + " decode (same native size/rate)", ""
 		}
 	case "stalled", "decoder-stalled":
 		if allowResync {
-			return hw, mode, fps60, "resyncing at same native size/rate (dumping backlog)", msgResyncNative
+			return dec, mode, fps60, "resyncing at same native size/rate (dumping backlog)", msgResyncNative
 		}
-		if hw {
-			return false, mode, fps60, "retrying software decode at same native size/rate", msgResyncNative
+		if dec != "" {
+			next := nextDecodeMode(dec)
+			return next, mode, fps60, "retrying " + decodeModeName(next) + " decode at same native size/rate", msgResyncNative
 		}
-		return hw, mode, fps60, "resyncing at same native size/rate (dumping backlog)", msgResyncNative
+		return dec, mode, fps60, "resyncing at same native size/rate (dumping backlog)", msgResyncNative
 	}
-	return hw, mode, fps60, "", ""
+	return dec, mode, fps60, "", ""
 }
 
 // teeQueueLimit bounds the video tee queue by bytes. The
@@ -920,23 +1020,31 @@ func ffmpegInputArgs() []string {
 // (fast_bilinear: bilinear quality is invisible on a
 // spectator view but costs real CPU on the N3450). fps
 // first so scale/format only run on kept frames.
-func videoFFmpegArgs(w, h, fps int, hwaccel, native bool) []string {
+func videoFFmpegArgs(w, h, presentHz int, decMode string, native bool) []string {
 	args := ffmpegInputArgs()
-	if hwaccel {
-		args = append(args, "-hwaccel", "auto")
+	if decMode != "" {
+		args = append(args, "-hwaccel", decMode)
+	} else {
+		// Software last resort: skip the deblocking loop
+		// filter (small quality cost, real speed on the
+		// N3450) and let ffmpeg use every core.
+		args = append(args, "-threads", "0", "-skip_loop_filter", "all")
 	}
-	// v12: NO hwdownload and NO fps filter. The explicit
-	// hwdownload (v11) can fail the graph on the N3450
-	// (Dot v11 review; user report: HUD, no picture), and
-	// the fps drop filter capped the source rate at
-	// 30/60 -- the user rule is native resolution AND
-	// native frame rate, whatever comes in goes out.
-	// fps is kept in the signature for callers/tests but
-	// no longer caps anything.
-	_ = fps
-	vf := "format=bgra"
+	// v13: decode stays native resolution AND native rate;
+	// the fps filter caps only CONVERSION to the panel
+	// refresh rate. It sits before format=bgra so dropped
+	// frames are never downloaded/converted/piped (864p120
+	// BGRA was ~637 MB/s; at a 60 Hz panel half of it was
+	// discarded unseen by the window timer anyway, after
+	// saturating the CPU and stalling the session into
+	// software decode at 41 fps). No explicit hwdownload
+	// (v11 graph risk): format=bgra negotiates the download.
+	if presentHz < 24 || presentHz > 240 {
+		presentHz = 60
+	}
+	vf := fmt.Sprintf("fps=%d,format=bgra", presentHz)
 	if !native {
-		vf = fmt.Sprintf("scale=%d:%d:flags=fast_bilinear,format=bgra", w, h)
+		vf = fmt.Sprintf("fps=%d,scale=%d:%d:flags=fast_bilinear,format=bgra", presentHz, w, h)
 	}
 	return append(args, "-i", "pipe:0",
 		"-map", "0:v:0", "-an", "-vf", vf,
@@ -973,9 +1081,9 @@ type decoderSet struct {
 	startedAt  time.Time // for the tee startup grace (v11)
 }
 
-func (a *app) startDecoders(ffmpeg string, hwaccel bool, w, h int, native bool) (*decoderSet, error) {
+func (a *app) startDecoders(ffmpeg string, decMode string, w, h int, native bool) (*decoderSet, error) {
 	d := &decoderSet{done: make(chan struct{}), startedAt: time.Now()}
-	vcmd := exec.Command(ffmpeg, videoFFmpegArgs(w, h, a.fpsCap(), hwaccel, native)...)
+	vcmd := exec.Command(ffmpeg, videoFFmpegArgs(w, h, a.presentHz, decMode, native)...)
 	acmd := exec.Command(ffmpeg, audioFFmpegArgs()...)
 	hideConsole(vcmd)
 	hideConsole(acmd)
@@ -1034,7 +1142,7 @@ func (a *app) startDecoders(ffmpeg string, hwaccel bool, w, h int, native bool) 
 	a.sessionW, a.sessionH = w, h
 	a.decoding = true
 	a.mu.Unlock()
-	logf("decoders started: decode %dx%d native=%v", w, h, native)
+	logf("decoders started: decode %dx%d native=%v path=%s presentCap=%dHz", w, h, native, decodeModeName(decMode), a.presentHz)
 	return d, nil
 }
 
@@ -1092,7 +1200,7 @@ const (
 )
 
 // session runs one connection: HTTP TS in, ffmpeg video+audio out.
-func (a *app) session(ffmpeg string, hwaccel bool) error {
+func (a *app) session(ffmpeg string, decMode string) error {
 	a.setStatus(msgConnecting)
 	a.rxBytes.Store(0)
 	a.audioB.Store(0)
@@ -1171,8 +1279,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	if err != nil {
 		return err
 	}
-	logf("connecting %s (decode %s)", *flagURL,
-		map[bool]string{true: "HW", false: "SW"}[hwaccel])
+	logf("connecting %s (decode %s)", *flagURL, decodeModeName(decMode))
 	resp, err := client.Do(req)
 	if err != nil {
 		return fail(err)
@@ -1203,7 +1310,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 		w, h, known := a.decodeSizeLocked()
 		native := a.resMode == resNative && known
 		a.mu.Unlock()
-		d, err := a.startDecoders(ffmpeg, hwaccel, w, h, native)
+		d, err := a.startDecoders(ffmpeg, decMode, w, h, native)
 		if err != nil {
 			return err
 		}
@@ -1345,16 +1452,11 @@ func (a *app) videoReader(r io.Reader, done chan struct{}, w, h int) {
 			a.recycle(pix)
 			return
 		}
-		// Composite under the lock: the sparse backing
-		// arrays rotate in refreshOverlay, and compositing
-		// outside the lock raced the producer wrapping onto
-		// the same slot (Dot v7/v9). Sparse compositing is
-		// short; the lock is never held across I/O here.
-		a.mu.Lock()
-		if a.overlay != nil && a.overlayW == w && a.overlayH == h {
-			compositeBGRA(pix, a.overlay)
-		}
-		a.mu.Unlock()
+		// v13: no compositing here. The reader used to blend
+		// the HUD into every decoded frame, including frames
+		// the 60 Hz window timer then discarded unseen.
+		// Paint composites only the frame it actually shows
+		// (once, under the lock -- Dot v7/v9 sparse race).
 		if a.frames.Add(1) == 1 {
 			logf("first decoded frame %dx%d", w, h)
 		}

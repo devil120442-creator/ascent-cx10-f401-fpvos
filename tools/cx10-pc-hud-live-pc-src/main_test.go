@@ -382,35 +382,43 @@ func TestWatchdogReason(t *testing.T) {
 
 func TestEscalate(t *testing.T) {
 	// No bytes / clean end: decoder change cannot help.
-	if hw, mode, fps, act, _ := escalate(true, resNative, true, "nodata", 0, false, true, true); !hw || mode != resNative || !fps || act != "" {
-		t.Fatalf("nodata escalated: %v %v %v %q", hw, mode, fps, act)
+	if dec, mode, fps, act, _ := escalate("qsv", resNative, true, "nodata", 0, false, true, true); dec != "qsv" || mode != resNative || !fps || act != "" {
+		t.Fatalf("nodata escalated: %v %v %v %q", dec, mode, fps, act)
 	}
-	if _, _, _, act, _ := escalate(true, res1080, true, "", 1<<20, true, true, true); act != "" {
+	if _, _, _, act, _ := escalate("qsv", res1080, true, "", 1<<20, true, true, true); act != "" {
 		t.Fatalf("clean end escalated: %q", act)
 	}
-	// v12 user rule: native resolution AND native frame
-	// rate, never auto-dropped. Bytes/no frames: HW -> SW
-	// only, then stop; mode/fps never change.
-	hw, mode, fps, act, _ := escalate(true, resNative, true, "noframe", 1<<20, false, true, true)
-	if hw || mode != resNative || !fps || act == "" {
-		t.Fatalf("hw->sw: %v %v %v %q", hw, mode, fps, act)
+	// v13 HW ladder: noframe walks qsv -> d3d11va -> dxva2
+	// -> software, never dropping res/fps, never straight
+	// to software (v12 did, and SW 864p is ~41 fps).
+	dec, mode, fps, act, _ := escalate("qsv", resNative, true, "noframe", 1<<20, false, true, true)
+	if dec != "d3d11va" || mode != resNative || !fps || act == "" {
+		t.Fatalf("qsv->d3d11va: %v %v %v %q", dec, mode, fps, act)
 	}
-	if _, mode2, fps2, act2, _ := escalate(hw, mode, fps, "noframe", 1<<20, false, true, true); mode2 != resNative || !fps2 || act2 != "" {
-		t.Fatalf("noframe must not drop res/fps: %v %v %q", mode2, fps2, act2)
+	dec, _, _, _, _ = escalate(dec, resNative, true, "noframe", 1<<20, false, true, true)
+	if dec != "dxva2" {
+		t.Fatalf("d3d11va->dxva2: %v", dec)
 	}
-	// Stall: resync at the SAME native size/rate; repeat
-	// stall only switches HW -> SW, never 720, never fps.
-	hw, mode, fps, act, msg := escalate(true, resNative, false, "decoder-stalled", 1<<20, true, true, true)
-	if !hw || mode != resNative || fps || act == "" || msg != msgResyncNative {
-		t.Fatalf("first stall must resync native: %v %v %v %q %q", hw, mode, fps, act, msg)
+	dec, _, _, _, _ = escalate(dec, resNative, true, "noframe", 1<<20, false, true, true)
+	if dec != "" {
+		t.Fatalf("dxva2->software: %q", dec)
 	}
-	hw, mode, fps, act, msg = escalate(hw, mode, fps, "decoder-stalled", 1<<20, true, true, false)
-	if hw || mode != resNative || fps || act == "" || msg != msgResyncNative {
-		t.Fatalf("repeat stall hw->sw same native: %v %v %v %q %q", hw, mode, fps, act, msg)
+	if _, mode2, fps2, act2, _ := escalate(dec, resNative, true, "noframe", 1<<20, false, true, true); mode2 != resNative || !fps2 || act2 != "" {
+		t.Fatalf("software noframe must not drop res/fps: %v %v %q", mode2, fps2, act2)
 	}
-	hw, mode, fps, act, _ = escalate(hw, mode, fps, "stalled", 1<<20, true, true, false)
-	if hw || mode != resNative || fps || act == "" {
-		t.Fatalf("sw stall resync same native: %v %v %v %q", hw, mode, fps, act)
+	// Stall: resync at the SAME native size/rate/path;
+	// repeat stall walks one ladder step, never 720/fps.
+	dec, mode, fps, act, msg := escalate("qsv", resNative, false, "decoder-stalled", 1<<20, true, true, true)
+	if dec != "qsv" || mode != resNative || fps || act == "" || msg != msgResyncNative {
+		t.Fatalf("first stall must resync native: %v %v %v %q %q", dec, mode, fps, act, msg)
+	}
+	dec, mode, fps, act, msg = escalate(dec, resNative, false, "decoder-stalled", 1<<20, true, true, false)
+	if dec != "d3d11va" || mode != resNative || fps || act == "" || msg != msgResyncNative {
+		t.Fatalf("repeat stall next HW path same native: %v %v %v %q %q", dec, mode, fps, act, msg)
+	}
+	dec, mode, fps, act, _ = escalate("", resNative, false, "stalled", 1<<20, true, true, false)
+	if dec != "" || mode != resNative || fps || act == "" {
+		t.Fatalf("sw stall resync same native: %v %v %v %q", dec, mode, fps, act)
 	}
 }
 
@@ -508,7 +516,7 @@ func TestSessionWatchdog(t *testing.T) {
 		*flagURL = srv.URL + "/stream.ts"
 		defer func() { *flagURL = old }()
 		start := time.Now()
-		err := newApp().session("ffmpeg", false)
+		err := newApp().session("ffmpeg", "")
 		return err, time.Since(start)
 	}
 
@@ -560,9 +568,9 @@ func TestSessionWatchdog(t *testing.T) {
 // do not catch it, so pin the args here.
 func TestFFmpegArgsNoNobuffer(t *testing.T) {
 	for _, args := range [][]string{
-		videoFFmpegArgs(1536, 864, 30, true, true),
-		videoFFmpegArgs(1920, 1080, 60, true, false),
-		videoFFmpegArgs(1280, 720, 30, false, false),
+		videoFFmpegArgs(1536, 864, 60, "qsv", true),
+		videoFFmpegArgs(1920, 1080, 60, "qsv", false),
+		videoFFmpegArgs(1280, 720, 60, "", false),
 		audioFFmpegArgs(),
 	} {
 		joined := strings.Join(args, " ")
@@ -574,29 +582,38 @@ func TestFFmpegArgsNoNobuffer(t *testing.T) {
 			t.Fatalf("probe bound / pipe input missing: %s", joined)
 		}
 	}
-	// v12: native resolution AND native frame rate -- no
-	// scale, no fps drop filter, no hwdownload (v11 graph
-	// produced HUD-only no picture on the N3450).
-	for _, hw := range []bool{true, false} {
-		got := strings.Join(videoFFmpegArgs(1536, 864, 30, hw, true), " ")
-		if strings.Contains(got, "scale=") || strings.Contains(got, "fps=") ||
-			strings.Contains(got, "hwdownload") || !strings.Contains(got, "format=bgra") {
-			t.Fatalf("native args must pass through untouched: %s", got)
+	// v13: native decode resolution/rate, conversion capped
+	// at panel refresh (fps filter BEFORE format=bgra), no
+	// scale in native mode, no explicit hwdownload, explicit
+	// HW path (never -hwaccel auto -> straight to SW).
+	for _, dec := range []string{"qsv", "d3d11va", "dxva2"} {
+		got := strings.Join(videoFFmpegArgs(1536, 864, 60, dec, true), " ")
+		if strings.Contains(got, "scale=") || strings.Contains(got, "hwdownload") ||
+			!strings.Contains(got, "fps=60,format=bgra") ||
+			!strings.Contains(got, "-hwaccel "+dec) {
+			t.Fatalf("native %s args wrong: %s", dec, got)
 		}
 	}
-	if got := strings.Join(videoFFmpegArgs(1280, 720, 30, true, false), " "); !strings.Contains(got, "-hwaccel auto") ||
-		!strings.Contains(got, "scale=1280:720:flags=fast_bilinear,format=bgra") || strings.Contains(got, "fps=") {
+	if got := strings.Join(videoFFmpegArgs(1536, 864, 60, "", true), " "); strings.Contains(got, "-hwaccel") ||
+		!strings.Contains(got, "-skip_loop_filter all") || !strings.Contains(got, "fps=60,format=bgra") {
+		t.Fatalf("software args wrong: %s", got)
+	}
+	if got := strings.Join(videoFFmpegArgs(1280, 720, 60, "qsv", false), " "); !strings.Contains(got, "-hwaccel qsv") ||
+		!strings.Contains(got, "fps=60,scale=1280:720:flags=fast_bilinear,format=bgra") {
 		t.Fatalf("manual 720 args wrong: %s", got)
 	}
-	// v12: no tiny demuxer queue; passthrough output sync.
+	// Implausible panel rate falls back to 60.
+	if got := strings.Join(videoFFmpegArgs(1536, 864, 0, "qsv", true), " "); !strings.Contains(got, "fps=60,") {
+		t.Fatalf("presentHz fallback wrong: %s", got)
+	}
 	for _, args := range [][]string{
-		videoFFmpegArgs(1536, 864, 30, true, true),
-		videoFFmpegArgs(1280, 720, 30, false, false),
+		videoFFmpegArgs(1536, 864, 60, "qsv", true),
+		videoFFmpegArgs(1280, 720, 60, "", false),
 	} {
 		joined := strings.Join(args, " ")
 		if strings.Contains(joined, "thread_queue_size") ||
 			!strings.Contains(joined, "-fps_mode passthrough") {
-			t.Fatalf("v12 latency args wrong: %s", joined)
+			t.Fatalf("latency args wrong: %s", joined)
 		}
 	}
 }
@@ -669,7 +686,7 @@ func TestSessionNativeDecode(t *testing.T) {
 		quit:    make(chan struct{}),
 	}
 	done := make(chan error, 1)
-	go func() { done <- a.session("ffmpeg", false) }()
+	go func() { done <- a.session("ffmpeg", "") }()
 	select {
 	case f := <-a.frameCh:
 		if f.w != 640 || f.h != 360 {

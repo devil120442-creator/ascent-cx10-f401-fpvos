@@ -31,3 +31,5 @@ func runWindow(a *app) error {
 func beepAlarm() {}
 
 func screenSize() (int, int) { return 0, 0 }
+
+func screenRefreshHz() int { return 60 }

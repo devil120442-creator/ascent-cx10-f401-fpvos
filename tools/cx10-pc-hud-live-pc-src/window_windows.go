@@ -69,6 +69,13 @@ var (
 	pSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
 	pGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
 	pBeep               = kernel32.NewProc("Beep")
+	pGetDC              = user32.NewProc("GetDC")
+	pReleaseDC          = user32.NewProc("ReleaseDC")
+	pGetDeviceCaps      = gdi32.NewProc("GetDeviceCaps")
+	pCreateFontW        = gdi32.NewProc("CreateFontW")
+	pDrawTextW          = user32.NewProc("DrawTextW")
+	pSetBkColor         = gdi32.NewProc("SetBkColor")
+	pSelectObject2      = gdi32.NewProc("SelectObject")
 )
 
 const (
@@ -255,6 +262,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				}
 				win.frame = f
 				win.frameAt = time.Now()
+				win.app.presented.Add(1)
 				got = true
 			default:
 				goto pulled
@@ -407,6 +415,18 @@ func paint(hdc, hwnd uintptr) {
 	fresh := win.frame != nil && time.Since(win.frameAt) <= 2*time.Second
 	if fresh {
 		fw, fh, pix = win.frame.w, win.frame.h, win.frame.pix
+		// v13: composite the HUD here, only on the frame
+		// actually shown and only once (alpha would stack
+		// on repaint). Under the lock: sparse buffers
+		// rotate in refreshOverlay (Dot v7/v9 race).
+		if !win.frame.composited {
+			win.app.mu.Lock()
+			if win.app.overlay != nil && win.app.overlayW == fw && win.app.overlayH == fh {
+				compositeBGRA(pix, win.app.overlay)
+			}
+			win.app.mu.Unlock()
+			win.frame.composited = true
+		}
 	}
 	dx, dy, dw, dh := letterboxRect(cw, ch, fw, fh)
 	// Fill only the letterbox bars black, never the area the
@@ -490,6 +510,7 @@ func paint(hdc, hwnd uintptr) {
 		logf("paint #%d: client=%dx%d frame=%dx%d fresh=%v blitOK=%v",
 			win.paints, cw, ch, fw, fh, fresh, blitOK)
 	}
+	drawStatusStrip(hdc, cw, ch)
 	if !fresh {
 		// Plain GDI text over the placeholder: readable even if
 		// every DIB path fails, so the window always says why
@@ -544,4 +565,65 @@ func screenSize() (int, int) {
 	sw, _, _ := pGetSystemMetrics.Call(smCxScreen)
 	sh, _, _ := pGetSystemMetrics.Call(smCyScreen)
 	return int(sw), int(sh)
+}
+
+// drawStatusStrip draws the status line with GDI at window
+// resolution (v13). It used to be baked into the native-size
+// HUD overlay and nearest-neighbour downscaled with the
+// picture (COLORONCOLOR), which made the small bottom text
+// blurry. A solid dark strip + ClearType font at the actual
+// window size stays crisp at any decode resolution.
+func drawStatusStrip(hdc uintptr, cw, ch int) {
+	const stripH = 26
+	if cw <= 0 || ch <= stripH {
+		return
+	}
+	blackBrush, _, _ := pGetStockObject.Call(4) // BLACK_BRUSH
+	bar := rect{0, int32(ch - stripH), int32(cw), int32(ch)}
+	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&bar)), blackBrush)
+	face, _ := syscall.UTF16PtrFromString("Microsoft JhengHei UI")
+	font, _, _ := pCreateFontW.Call(
+		uintptr(^uintptr(16)), // -17 px height
+		0, 0, 0,
+		600, // FW_SEMIBOLD
+		0, 0, 0,
+		1, // DEFAULT_CHARSET
+		0, 0,
+		5, // CLEARTYPE_QUALITY
+		0, 0,
+		uintptr(unsafe.Pointer(face)))
+	if font != 0 {
+		old, _, _ := pSelectObject2.Call(hdc, font)
+		defer func() {
+			pSelectObject2.Call(hdc, old)
+			pDeleteObject.Call(font)
+		}()
+	}
+	pSetBkMode.Call(hdc, 1) // TRANSPARENT
+	pSetTextColor.Call(hdc, 0x00FFFFFF)
+	line := win.app.statusLine()
+	u16, err := syscall.UTF16FromString(line)
+	if err != nil || len(u16) == 0 {
+		return
+	}
+	rc := rect{8, int32(ch - stripH + 3), int32(cw - 8), int32(ch)}
+	// DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS
+	pDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u16[0])),
+		uintptr(len(u16)-1), uintptr(unsafe.Pointer(&rc)),
+		0x0001|0x0004|0x0020|0x8000)
+}
+
+// screenRefreshHz reports the primary panel refresh rate
+// (v13 conversion cap); 60 when unknown/implausible.
+func screenRefreshHz() int {
+	hdc, _, _ := pGetDC.Call(0)
+	if hdc == 0 {
+		return 60
+	}
+	defer pReleaseDC.Call(0, hdc)
+	hz, _, _ := pGetDeviceCaps.Call(hdc, 116) // VREFRESH
+	if hz < 24 || hz > 240 {
+		return 60
+	}
+	return int(hz)
 }
