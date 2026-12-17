@@ -19,4 +19,6 @@ const (
 	msgNoData       = "No data: check goggles USB Live ON, close other players"
 	msgNoFrame      = "Data but no picture: switching decoder"
 	msgStalled      = "Picture stalled: reconnecting"
+	msgResyncNative = "resync at native size (dumping backlog)"
+	msgDegraded720  = "PC could not keep up, dropped to 720 (R for NATIVE)"
 )

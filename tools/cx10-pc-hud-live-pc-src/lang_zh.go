@@ -19,4 +19,6 @@ const (
 	msgNoData       = "無資料：確認眼鏡 USB 直播 ON、關閉其他播放器"
 	msgNoFrame      = "有資料無畫面：自動切換解碼方式"
 	msgStalled      = "畫面停滯：重新連線"
+	msgResyncNative = "原生尺寸重同步（清積壓）"
+	msgDegraded720  = "PC 跟不上已降 720（R 回原生）"
 )

@@ -127,6 +127,33 @@ package main
 // AUD counter in the status line so "no sound" is
 // diagnosable from the window/log. Overlay compositing now
 // holds the app lock (Dot v7/v9 sparse-buffer race).
+// v11 fixes "no flicker, but ~1 s delay and the status line
+// shows 720 while the air unit is 864p120" on v10 (screenshot:
+// 1280x720@30 src1536x864, no NATIVE prefix). The source was
+// detected correctly; the native session had auto-degraded to
+// manual 720 after one decoder-stalled, and the backlog that
+// filled the 2 MiB tee queue never drained at 720 either, so
+// the picture sat ~1 s behind the live edge. Three causes:
+// (1) one stall permanently shed the native size the user
+// asked for, even a startup/probing burst; (2) the tee queue
+// bound WAS the steady-state delay whenever the decoder ran
+// at/below realtime; (3) per-frame CPU copies (paint copied
+// every frame into a DIB before StretchBlt, and the fps
+// filter could negotiate BGRA conversion of all 120 input
+// fps before dropping to 30). v11: a first stall at a heavy
+// native size resyncs at the SAME native size (dumping the
+// backlog to the live edge) and only a repeat stall within
+// 20 s degrades to manual 720, with the reason shown in the
+// status line; the tee bound drops 2 MiB -> 768 KiB with a
+// 3 s startup grace (hard cap 4 MiB) so the pre-roll flush
+// and probing burst cannot trip a stall; paint blits
+// StretchDIBits directly from the frame (no full-frame copy,
+// GDI_ERROR checked, DIB+StretchBlt as logged fallback); HW
+// decode drops frames before hwdownload (fps,hwdownload,...)
+// so only kept frames are downloaded/converted; ffmpeg gets
+// -thread_queue_size 4 and -fps_mode passthrough so output
+// sync cannot buffer frames; audio chunks 100 ms -> 20 ms
+// and the waveOut queue cap 0.5 s -> 0.3 s.
 
 import (
 	"archive/zip"
@@ -647,6 +674,7 @@ func (a *app) overlayLoop() {
 
 func (a *app) sessionLoop(ffmpeg string) {
 	hwaccel := true
+	var lastStall time.Time // last heavy-size stall (v11 resync)
 	for {
 		select {
 		case <-a.quit:
@@ -675,24 +703,36 @@ func (a *app) sessionLoop(ffmpeg string) {
 			// ladder instead. No bytes at all = goggles not
 			// sending; changing decode settings cannot help.
 			reason := sessionReason(err)
-			var action string
+			var action, statusMsg string
+			// v11: a first stall at a heavy native size
+			// resyncs at the same size instead of shedding
+			// to 720 (the user's 864p-shows-720 report);
+			// only a repeat stall within 20 s degrades.
+			allowResync := time.Since(lastStall) > 20*time.Second
 			a.mu.Lock()
-			hwaccel, a.resMode, a.fps60, action = escalate(
+			hwaccel, a.resMode, a.fps60, action, statusMsg = escalate(
 				hwaccel, a.resMode, a.fps60, reason,
-				a.rxBytes.Load(), gotFrames, a.heavyLocked())
+				a.rxBytes.Load(), gotFrames, a.heavyLocked(),
+				allowResync)
 			if action != "" {
 				a.overlay = nil
 				a.dirty = true
 				degraded = true
+				if statusMsg != "" {
+					a.lastErr = statusMsg
+				}
 			}
 			a.mu.Unlock()
+			if reason == "stalled" || reason == "decoder-stalled" {
+				lastStall = time.Now()
+			}
 			if action != "" {
 				logf("session %s (RX %d bytes, frames +%d); %s",
 					reason, a.rxBytes.Load(),
 					a.frames.Load()-framesBefore, action)
 			}
 		}
-		if err != nil {
+		if err != nil && !degraded {
 			a.mu.Lock()
 			a.lastErr = err.Error()
 			a.dirty = true
@@ -744,50 +784,78 @@ func sessionReason(err error) string {
 // reconnect is always lighter than the session that failed.
 // nodata / clean ends never degrade: the goggles not sending
 // is not a PC load problem.
-func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, effHeavy bool) (bool, resMode, bool, string) {
+func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, effHeavy, allowResync bool) (bool, resMode, bool, string, string) {
 	switch reason {
 	case "noframe":
 		if rxBytes < 256*1024 {
-			return hw, mode, fps60, ""
+			return hw, mode, fps60, "", ""
 		}
 		if hw {
-			return false, mode, fps60, "retrying software decode"
+			return false, mode, fps60, "retrying software decode", ""
 		}
 		if effHeavy {
 			// Manual override, not NATIVE: NATIVE would
 			// pick the same heavy size again and loop.
-			return hw, res720, fps60, "dropping to 1280x720 (manual override, R for NATIVE)"
+			return hw, res720, fps60, "dropping to 1280x720 (manual override, R for NATIVE)", msgDegraded720
 		}
 		if fps60 {
-			return hw, mode, false, "dropping to 30 fps"
+			return hw, mode, false, "dropping to 30 fps", ""
 		}
 	case "stalled", "decoder-stalled":
+		if effHeavy && allowResync {
+			// v11: first stall at a heavy (native) size:
+			// reconnect at the SAME size, dumping the
+			// queued backlog to the live edge. Shedding
+			// to 720 on the first stall is what made an
+			// 864p air unit show 1280x720 in the status
+			// line; a repeat stall within 20 s still
+			// degrades below.
+			return hw, mode, fps60, "resyncing at same size (dumping backlog, keeping native)", msgResyncNative
+		}
 		if effHeavy {
-			return hw, res720, fps60, "dropping to 1280x720 (PC could not keep up; manual override, R for NATIVE)"
+			return hw, res720, fps60, "dropping to 1280x720 (PC could not keep up; manual override, R for NATIVE)", msgDegraded720
 		}
 		if fps60 {
-			return hw, mode, false, "dropping to 30 fps (PC could not keep up)"
+			return hw, mode, false, "dropping to 30 fps (PC could not keep up)", ""
 		}
 		if hw {
-			return false, mode, fps60, "retrying software decode (PC could not keep up)"
+			return false, mode, fps60, "retrying software decode (PC could not keep up)", ""
 		}
 	}
-	return hw, mode, fps60, ""
+	return hw, mode, fps60, "", ""
 }
 
-// teeQueueLimit bounds the video tee queue by bytes. v7 set
-// 8 MiB to absorb bursts instead of reconnecting, but at
-// ~25 Mbps that is ~2.7 s of buffered stream: when the
-// decoder runs even slightly below realtime the queue fills
-// and the viewer sits seconds behind the live edge (v9
-// "huge delay") before the stall finally degrades. 2 MiB
-// (~0.7 s) still absorbs GC / paint hiccups, caps the
-// buffered delay, and trips the auto-degrade sooner so a
-// too-heavy size is shed instead of lagging further.
-const teeQueueLimit = 2 << 20
+// teeQueueLimit bounds the video tee queue by bytes. The
+// bound IS the steady-state delay whenever the decoder runs
+// at or below realtime: the queue stays full and the picture
+// sits that many bytes behind the live edge (v7 8 MiB ~2.7 s
+// at 25 Mbps, v10 2 MiB ~0.7 s; the user still measured
+// ~1 s total on v10 at the degraded 720p). v11 drops it to
+// 768 KiB (~0.25 s at 25 Mbps) so a marginal decoder
+// resyncs/degrades sooner instead of lagging further, with
+// a startup grace: during the first teeGrace after the
+// decoders start, the pre-roll flush and ffmpeg probing
+// burst may exceed the bound up to teeHardLimit without
+// tripping a stall -- otherwise the flush itself fills the
+// queue and the next chunk degrades the native size before
+// decoding even begins.
+const (
+	teeQueueLimit = 768 << 10
+	teeHardLimit  = 4 << 20
+	teeGrace      = 3 * time.Second
+)
 
-func teeStalled(queued int64, chunkLen int) bool {
-	return queued > 0 && queued+int64(chunkLen) > teeQueueLimit
+func teeStalled(queued int64, chunkLen int, age time.Duration) bool {
+	if queued <= 0 {
+		return false
+	}
+	if queued+int64(chunkLen) > teeHardLimit {
+		return true
+	}
+	if age < teeGrace {
+		return false
+	}
+	return queued+int64(chunkLen) > teeQueueLimit
 }
 
 // watchdogReason classifies a stuck session. Pure for tests.
@@ -830,17 +898,26 @@ func watchdogMessage(reason string) string {
 // Bound probing explicitly instead so startup stays ~1 s.
 // Pure for tests.
 func ffmpegInputArgs() []string {
-	// Probe bounds halved in v10 (1M -> 500k) plus
-	// -max_delay 0: probing is startup latency on every
-	// (re)connect, and the audio decoder must find the AAC
-	// stream quickly or the restart cycle eats all sound.
-	// Host drip test (synthetic 1536x864@120 HEVC+AAC TS
-	// over a pipe): same output bytes as the 1M bounds,
-	// first video frame 0.27 s -> 0.12 s. Still no nobuffer.
+	// Probe bounds: 1M (v5) -> 500k (v10) -> 200k/100k
+	// (v11) plus -max_delay 0. Probing is not just startup
+	// latency: frames that arrive during probing are
+	// already old when output starts, and a decoder running
+	// at realtime never drains that backlog, so the probe
+	// window becomes permanent delay. Host drip test
+	// (synthetic 1536x864@120 HEVC+AAC TS over a pipe at
+	// realtime rate): first-frame lag 0.30 s at 500k/500k
+	// -> 0.12 s at 200k/100k, identical video frame count
+	// and audio PCM bytes. Still no nobuffer (v5).
 	return []string{"-hide_banner", "-loglevel", "warning",
 		"-fflags", "discardcorrupt", "-flags", "low_delay",
-		"-probesize", "500000", "-analyzeduration", "500000",
-		"-max_delay", "0"}
+		"-probesize", "200000", "-analyzeduration", "100000",
+		"-max_delay", "0",
+		// v11: cap the demuxer->decoder packet queue; the
+		// default lets ffmpeg itself buffer stream behind
+		// a slow decoder, adding delay the Go tee bound
+		// cannot see. Backpressure belongs in the bounded
+		// Go queue, where it trips resync/degrade.
+		"-thread_queue_size", "4"}
 }
 
 // videoFFmpegArgs: native=true decodes at the source size
@@ -854,13 +931,33 @@ func videoFFmpegArgs(w, h, fps int, hwaccel, native bool) []string {
 	if hwaccel {
 		args = append(args, "-hwaccel", "auto")
 	}
-	vf := fmt.Sprintf("fps=%d,format=bgra", fps)
+	// v11: with HW decode, drop frames BEFORE hwdownload so
+	// only the kept 30 fps are downloaded and converted to
+	// BGRA. Without the explicit hwdownload, filter-graph
+	// negotiation can insert the download/conversion before
+	// the fps filter and convert all 120 input fps -- at
+	// 864p BGRA that is ~635 MB/s of conversion on the
+	// N3450, enough to fill the tee queue and degrade the
+	// native size to 720 (the user's report). If hwaccel
+	// auto finds no HW decoder, hwdownload fails the graph
+	// and the noframe escalation retries software decode,
+	// whose args have no hwdownload.
+	dl := ""
+	if hwaccel {
+		dl = "hwdownload,"
+	}
+	vf := fmt.Sprintf("fps=%d,%sformat=bgra", fps, dl)
 	if !native {
-		vf = fmt.Sprintf("fps=%d,scale=%d:%d:flags=fast_bilinear,format=bgra",
-			fps, w, h)
+		vf = fmt.Sprintf("fps=%d,%sscale=%d:%d:flags=fast_bilinear,format=bgra",
+			fps, dl, w, h)
 	}
 	return append(args, "-i", "pipe:0",
 		"-map", "0:v:0", "-an", "-vf", vf,
+		// Passthrough: the fps filter already sets the
+		// output rate; ffmpeg's default output sync can
+		// hold frames back to match timestamps, which is
+		// pure added latency on a live pipe.
+		"-fps_mode", "passthrough",
 		"-flush_packets", "1",
 		"-f", "rawvideo", "pipe:1")
 }
@@ -886,10 +983,11 @@ type decoderSet struct {
 	vQueued    atomic.Int64
 	vPeak      atomic.Int64
 	aqDrops    atomic.Int64
+	startedAt  time.Time // for the tee startup grace (v11)
 }
 
 func (a *app) startDecoders(ffmpeg string, hwaccel bool, w, h int, native bool) (*decoderSet, error) {
-	d := &decoderSet{done: make(chan struct{})}
+	d := &decoderSet{done: make(chan struct{}), startedAt: time.Now()}
 	vcmd := exec.Command(ffmpeg, videoFFmpegArgs(w, h, a.fpsCap(), hwaccel, native)...)
 	acmd := exec.Command(ffmpeg, audioFFmpegArgs()...)
 	hideConsole(vcmd)
@@ -954,8 +1052,8 @@ func (a *app) startDecoders(ffmpeg string, hwaccel bool, w, h int, native bool) 
 }
 
 func (d *decoderSet) stop() {
-	logf("video tee queue peak %.1f MiB (limit %d MiB), audio tee drops %d",
-		float64(d.vPeak.Load())/1048576, teeQueueLimit>>20, d.aqDrops.Load())
+	logf("video tee queue peak %.1f MiB (limit %d KiB), audio tee drops %d",
+		float64(d.vPeak.Load())/1048576, teeQueueLimit>>10, d.aqDrops.Load())
 	close(d.done)
 	if d.sink != nil {
 		d.sink.Close()
@@ -972,7 +1070,7 @@ func (d *decoderSet) stop() {
 // false when the video queue is over its byte bound (the
 // decoder cannot keep up; the session ends and degrades).
 func (d *decoderSet) enqueue(chunk []byte) bool {
-	if teeStalled(d.vQueued.Load(), len(chunk)) {
+	if teeStalled(d.vQueued.Load(), len(chunk), time.Since(d.startedAt)) {
 		return false
 	}
 	q := d.vQueued.Add(int64(len(chunk)))
@@ -1299,7 +1397,7 @@ func (a *app) videoReader(r io.Reader, done chan struct{}, w, h int) {
 }
 
 func (a *app) audioReader(r io.Reader, sink audioSink, done chan struct{}) {
-	buf := make([]byte, 19200) // 100 ms of 48 kHz stereo s16le
+	buf := make([]byte, 3840) // 20 ms of 48 kHz stereo s16le (v11: was 100 ms)
 	for {
 		n, err := io.ReadFull(r, buf)
 		if n > 0 {

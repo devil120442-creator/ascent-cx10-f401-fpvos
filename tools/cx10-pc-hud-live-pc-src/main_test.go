@@ -382,64 +382,84 @@ func TestWatchdogReason(t *testing.T) {
 
 func TestEscalate(t *testing.T) {
 	// No bytes / clean end: decoder change cannot help.
-	if hw, mode, fps, act := escalate(true, resNative, true, "nodata", 0, false, true); !hw || mode != resNative || !fps || act != "" {
+	if hw, mode, fps, act, _ := escalate(true, resNative, true, "nodata", 0, false, true, true); !hw || mode != resNative || !fps || act != "" {
 		t.Fatalf("nodata escalated: %v %v %v %q", hw, mode, fps, act)
 	}
-	if _, _, _, act := escalate(true, res1080, true, "", 1<<20, true, true); act != "" {
+	if _, _, _, act, _ := escalate(true, res1080, true, "", 1<<20, true, true, true); act != "" {
 		t.Fatalf("clean end escalated: %q", act)
 	}
 	// Bytes, no frames: HW -> SW -> manual 720 -> 30 fps -> stop.
-	hw, mode, fps, act := escalate(true, resNative, true, "noframe", 1<<20, false, true)
+	hw, mode, fps, act, _ := escalate(true, resNative, true, "noframe", 1<<20, false, true, true)
 	if hw || mode != resNative || !fps || act == "" {
 		t.Fatalf("hw->sw: %v %v %v %q", hw, mode, fps, act)
 	}
-	hw, mode, fps, act = escalate(hw, mode, fps, "noframe", 1<<20, false, true)
+	hw, mode, fps, act, _ = escalate(hw, mode, fps, "noframe", 1<<20, false, true, true)
 	if hw || mode != res720 || !fps || act == "" {
 		t.Fatalf("NATIVE-heavy->manual720: %v %v %v %q", hw, mode, fps, act)
 	}
-	hw, mode, fps, act = escalate(hw, mode, fps, "noframe", 1<<20, false, false)
+	hw, mode, fps, act, _ = escalate(hw, mode, fps, "noframe", 1<<20, false, false, true)
 	if hw || mode != res720 || fps || act == "" {
 		t.Fatalf("60->30: %v %v %v %q", hw, mode, fps, act)
 	}
-	if _, _, _, act = escalate(false, res720, false, "noframe", 1<<20, false, false); act != "" {
+	if _, _, _, act, _ = escalate(false, res720, false, "noframe", 1<<20, false, false, true); act != "" {
 		t.Fatalf("escalated past 720/30/SW: %q", act)
 	}
-	// Stall: shed load manual-720 -> 30 fps -> SW; degrade
-	// must override NATIVE, never let it pick the heavy
-	// native size again and loop.
-	hw, mode, fps, act = escalate(true, resNative, true, "decoder-stalled", 1<<20, true, true)
-	if !hw || mode != res720 || !fps || act == "" {
-		t.Fatalf("stall NATIVE-heavy->manual720: %v %v %v %q", hw, mode, fps, act)
+	// Stall at a heavy native size, first time (v11): resync
+	// at the SAME native size, dumping the backlog -- one
+	// stall must not shed the 864p the user asked for (the
+	// v10 status line showed 1280x720 src1536x864).
+	hw, mode, fps, act, msg := escalate(true, resNative, false, "decoder-stalled", 1<<20, true, true, true)
+	if !hw || mode != resNative || fps || act == "" || msg != msgResyncNative {
+		t.Fatalf("first stall must resync native: %v %v %v %q %q", hw, mode, fps, act, msg)
 	}
-	hw, mode, fps, act = escalate(hw, mode, fps, "stalled", 1<<20, true, false)
+	// Repeat stall within the resync window: degrade to
+	// manual 720 (override, never let NATIVE pick the heavy
+	// size again and loop), reason shown in the status line.
+	hw, mode, fps, act, msg = escalate(hw, mode, fps, "decoder-stalled", 1<<20, true, true, false)
+	if !hw || mode != res720 || fps || act == "" || msg != msgDegraded720 {
+		t.Fatalf("repeat stall NATIVE-heavy->manual720: %v %v %v %q %q", hw, mode, fps, act, msg)
+	}
+	hw, mode, fps, act, _ = escalate(hw, mode, true, "stalled", 1<<20, true, false, false)
 	if !hw || mode != res720 || fps || act == "" {
 		t.Fatalf("stall 60->30: %v %v %v %q", hw, mode, fps, act)
 	}
-	hw, mode, fps, act = escalate(hw, mode, fps, "decoder-stalled", 1<<20, true, false)
+	hw, mode, fps, act, _ = escalate(hw, mode, fps, "decoder-stalled", 1<<20, true, false, false)
 	if hw || mode != res720 || fps || act == "" {
 		t.Fatalf("stall hw->sw: %v %v %v %q", hw, mode, fps, act)
 	}
-	if _, _, _, act = escalate(false, res720, false, "stalled", 1<<20, true, false); act != "" {
+	if _, _, _, act, _ = escalate(false, res720, false, "stalled", 1<<20, true, false, false); act != "" {
 		t.Fatalf("stall escalated past floor: %q", act)
 	}
 }
 
 func TestTeeStalled(t *testing.T) {
+	past := teeGrace + time.Second
 	// Empty queue never stalls (single huge chunk still passes).
-	if teeStalled(0, teeQueueLimit+1) {
+	if teeStalled(0, teeQueueLimit+1, past) {
 		t.Fatal("empty queue stalled")
 	}
-	if teeStalled(teeQueueLimit-100, 100) {
+	if teeStalled(teeQueueLimit-100, 100, past) {
 		t.Fatal("at-limit queue stalled")
 	}
-	if !teeStalled(teeQueueLimit-100, 101) {
+	if !teeStalled(teeQueueLimit-100, 101, past) {
 		t.Fatal("over-limit queue not stalled")
 	}
-	// v10: 2 MiB cap (~0.7 s at 25 Mbps). The v7-v9 8 MiB
-	// queue buffered ~2.7 s of stream behind a decoder that
-	// ran below realtime -- the "huge delay".
-	if teeQueueLimit != 2<<20 {
-		t.Fatalf("teeQueueLimit = %d, want 2 MiB", teeQueueLimit)
+	// v11 startup grace: the pre-roll flush + probing burst
+	// may exceed the bound without tripping a stall (that
+	// stall degraded native 864p to 720 on v10), but the
+	// hard cap always trips.
+	if teeStalled(teeQueueLimit, 65536, time.Second) {
+		t.Fatal("startup grace queue stalled")
+	}
+	if !teeStalled(teeHardLimit, 1, time.Second) {
+		t.Fatal("hard cap not stalled during grace")
+	}
+	// v11: 768 KiB cap (~0.25 s at 25 Mbps). The bound is
+	// the steady-state delay behind a decoder running at
+	// or below realtime (v7 8 MiB ~2.7 s, v10 2 MiB ~0.7 s
+	// plus ffmpeg/GDI buffering measured ~1 s by the user).
+	if teeQueueLimit != 768<<10 {
+		t.Fatalf("teeQueueLimit = %d, want 768 KiB", teeQueueLimit)
 	}
 }
 
@@ -567,22 +587,40 @@ func TestFFmpegArgsNoNobuffer(t *testing.T) {
 		if strings.Contains(joined, "nobuffer") {
 			t.Fatalf("nobuffer in ffmpeg args: %s", joined)
 		}
-		if !strings.Contains(joined, "-probesize 500000") ||
+		if !strings.Contains(joined, "-probesize 200000") ||
 			!strings.Contains(joined, "pipe:0") {
 			t.Fatalf("probe bound / pipe input missing: %s", joined)
 		}
 	}
-	// Native decode: no scale filter at all (v9).
+	// Native decode: no scale filter at all (v9). HW path
+	// drops frames before hwdownload (v11) so only kept
+	// frames are downloaded/converted, never all 120 fps.
 	if got := strings.Join(videoFFmpegArgs(1536, 864, 30, true, true), " "); strings.Contains(got, "scale=") ||
+		!strings.Contains(got, "fps=30,hwdownload,format=bgra") {
+		t.Fatalf("native HW args must fps-drop before hwdownload, no scale: %s", got)
+	}
+	if got := strings.Join(videoFFmpegArgs(1536, 864, 30, false, true), " "); strings.Contains(got, "hwdownload") ||
 		!strings.Contains(got, "fps=30,format=bgra") {
-		t.Fatalf("native args must not scale: %s", got)
+		t.Fatalf("native SW args must not hwdownload: %s", got)
 	}
 	if got := strings.Join(videoFFmpegArgs(1920, 1080, 60, false, false), " "); !strings.Contains(got, "fps=60,scale=1920:1080") {
 		t.Fatalf("1080 fps/scale missing: %s", got)
 	}
 	if got := strings.Join(videoFFmpegArgs(1280, 720, 30, true, false), " "); !strings.Contains(got, "-hwaccel auto") ||
-		!strings.Contains(got, "fps=30,scale=1280:720:flags=fast_bilinear") {
-		t.Fatalf("720p30 hwaccel/fast_bilinear missing: %s", got)
+		!strings.Contains(got, "fps=30,hwdownload,scale=1280:720:flags=fast_bilinear") {
+		t.Fatalf("720p30 hwaccel/hwdownload/fast_bilinear missing: %s", got)
+	}
+	// v11 latency: bounded demuxer queue + passthrough
+	// output sync on every video attempt.
+	for _, args := range [][]string{
+		videoFFmpegArgs(1536, 864, 30, true, true),
+		videoFFmpegArgs(1280, 720, 30, false, false),
+	} {
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, "-thread_queue_size 4") ||
+			!strings.Contains(joined, "-fps_mode passthrough") {
+			t.Fatalf("latency args missing: %s", joined)
+		}
 	}
 }
 

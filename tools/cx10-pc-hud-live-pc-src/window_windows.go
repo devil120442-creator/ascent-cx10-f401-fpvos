@@ -441,19 +441,14 @@ func paint(hdc, hwnd uintptr) {
 		win.app.mu.Unlock()
 	}
 	pSetStretchBltMode.Call(hdc, 3) // COLORONCOLOR
+	// v11: StretchDIBits straight from the frame buffer --
+	// no full-frame copy into a DIB section first. Success
+	// is the number of scan lines copied; 0 and GDI_ERROR
+	// (-1) are failures (Dot v4 review: r != 0 alone let
+	// GDI_ERROR pass as success).
 	blitOK := false
 	var blitErr error
-	if ensureDIB(hdc, fw, fh) && len(pix) >= fw*fh*4 {
-		copy(unsafe.Slice((*byte)(win.dibBits), fw*fh*4), pix)
-		r, _, err := pStretchBlt.Call(hdc,
-			uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh),
-			win.memDC, 0, 0, uintptr(fw), uintptr(fh),
-			0x00CC0020) // SRCCOPY
-		blitOK, blitErr = r != 0, err
-	}
-	if !blitOK {
-		// Logged fallback: the v1-v3 path. If this also fails the
-		// log carries both results instead of a silent white box.
+	if len(pix) >= fw*fh*4 {
 		bi := bitmapInfoHeader{
 			size:     uint32(unsafe.Sizeof(bitmapInfoHeader{})),
 			width:    int32(fw),
@@ -468,12 +463,27 @@ func paint(hdc, hwnd uintptr) {
 			uintptr(unsafe.Pointer(&bi)),
 			0,          // DIB_RGB_COLORS
 			0x00CC0020) // SRCCOPY
-		if !win.blitFailLogged {
+		blitOK, blitErr = int32(r) > 0, err
+		if !blitOK && !win.blitFailLogged {
 			win.blitFailLogged = true
-			logf("paint: StretchBlt failed (%v); StretchDIBits fallback r=%d err=%v client=%dx%d frame=%dx%d fresh=%v",
-				blitErr, int32(r), err, cw, ch, fw, fh, fresh)
+			logf("paint: StretchDIBits failed r=%d err=%v client=%dx%d frame=%dx%d fresh=%v; DIB fallback",
+				int32(r), err, cw, ch, fw, fh, fresh)
 		}
+	}
+	if !blitOK && ensureDIB(hdc, fw, fh) && len(pix) >= fw*fh*4 {
+		// Logged fallback: DIB section + StretchBlt (the
+		// v4-v10 primary path). If this also fails the log
+		// carries both results instead of a silent box.
+		copy(unsafe.Slice((*byte)(win.dibBits), fw*fh*4), pix)
+		r, _, err := pStretchBlt.Call(hdc,
+			uintptr(dx), uintptr(dy), uintptr(dw), uintptr(dh),
+			win.memDC, 0, 0, uintptr(fw), uintptr(fh),
+			0x00CC0020) // SRCCOPY
 		blitOK = r != 0
+		if !blitOK {
+			logf("paint: StretchBlt fallback also failed (%v); StretchDIBits err=%v client=%dx%d frame=%dx%d fresh=%v",
+				err, blitErr, cw, ch, fw, fh, fresh)
+		}
 	}
 	if win.paints == 1 || (blitOK && !win.blitLogged) {
 		win.blitLogged = blitOK

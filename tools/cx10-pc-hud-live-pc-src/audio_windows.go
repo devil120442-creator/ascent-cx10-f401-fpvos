@@ -3,7 +3,7 @@
 package main
 
 // waveOut PCM playback (48 kHz stereo s16le from ffmpeg). Buffers
-// are queued as they arrive; if the queue grows past ~0.5 s the
+// are queued as they arrive; if the queue grows past ~0.3 s the
 // oldest unplayed audio is dropped by resetting, so latency cannot
 // accumulate. Mute drops samples instead of queueing silence.
 
@@ -94,7 +94,7 @@ func (s *waveSink) Write(pcm []byte) {
 	if s.handle == 0 || s.closed {
 		return
 	}
-	// Reap finished headers; cap queued audio at ~0.5 s.
+	// Reap finished headers; cap queued audio at ~0.3 s (v11).
 	queued := 0
 	keepH := s.hdrs[:0]
 	keepB := s.bufs[:0]
@@ -109,7 +109,7 @@ func (s *waveSink) Write(pcm []byte) {
 		keepB = append(keepB, s.bufs[i])
 	}
 	s.hdrs, s.bufs = keepH, keepB
-	if queued > 48000*4/2 {
+	if queued > 48000*4*3/10 {
 		pWaveOutReset.Call(s.handle)
 		for _, h := range s.hdrs {
 			pWaveOutUnprepare.Call(s.handle, uintptr(unsafe.Pointer(h)),
