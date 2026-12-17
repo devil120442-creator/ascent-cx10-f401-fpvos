@@ -1,4 +1,20 @@
-/* CX10 USB gallery mass-storage responder (r108 candidate:
+/* CX10 USB gallery mass-storage responder (r109 candidate:
+ * r108 hardware (user 2026-12-17 21:34 Taipei): replug fixed,
+ * Xiaomi Pad 5 still shows no disk. MBR was not (the only)
+ * cause. Next Android-specific variable: cluster geometry.
+ * r103-r108 used 128 sectors/cluster (64 KiB, the FAT32 max,
+ * chosen to keep the FAT small); Windows/iOS tolerate it, but
+ * Android vold runs fsck_msdos -p -f then kernel vfat +
+ * FUSE, a stricter path than either. r109 uses the
+ * conventional 16 sectors/cluster (8 KiB, standard mkfs.vfat
+ * geometry for this size) and logs the first 200 CBWs (all
+ * ops, READ LBA) so a Pad attempt log distinguishes not
+ * enumerated / MBR not read / partition not read / read but
+ * not mounted (Dot 21:28: do not blind-change partition
+ * format again). Identity PID 0x0113 / CX10-GALLERY-R109 /
+ * bcdDevice 0x0109 (valid BCD). Candidate, not hardware-
+ * confirmed; fall back r108 (replug fixed) / r107 / r102.
+ * r108 candidate:
  * r107 hardware (user 2026-12-17 21:21 Taipei): iPhone and
  * Windows both normal, Xiaomi Pad 5 (21051182G, Android 13)
  * showed no disk. r107's virtual volume was a superfloppy --
@@ -124,7 +140,9 @@
 
 #define MAX_FILES 4096
 #define SECTOR 512u
-#define SPC 128u                 /* 64 KiB clusters */
+#define SPC 16u                  /* 8 KiB clusters (r109: conventional
+                                    FAT32 geometry for Android vold/
+                                    fsck_msdos; was 128 = 64 KiB max) */
 #define CLUSTER_BYTES (SECTOR * SPC)
 #define RESERVED 32u
 #define PART_START 2048u         /* MBR partition 1 LBA (1 MiB) */
@@ -588,7 +606,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
                 *residue = xfer - n;
                 return 0;
             } else if (cb[2] == 0x80) {
-                const char *serial = "CX10-GALLERY-R108";
+                const char *serial = "CX10-GALLERY-R109";
                 size_t sl = strlen(serial);
                 buf[3] = (uint8_t)sl;
                 memcpy(buf + 4, serial, sl);
@@ -601,7 +619,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             } else if (cb[2] == 0x83) {
                 buf[3] = 20;
                 buf[4] = 0x02; buf[5] = 0x01; buf[7] = 16;
-                memcpy(buf + 8, "CX10-GALLERY-R108", 16);
+                memcpy(buf + 8, "CX10-GALLERY-R109", 16);
                 uint32_t n = 24;
                 if (n > alloc) n = alloc;
                 if (n > xfer) n = xfer;
@@ -823,11 +841,14 @@ static bool serve_one(const uint8_t *cbw) {
     if (cb_len > 16) cb_len = 16;
     uint32_t residue = xfer;
     g_cbw_count++;
-    /* r108: log READ LBA for the first 60 READs so an Android
-     * log shows MBR (0) -> partition boot (2048) -> FAT/root
-     * progression, or where it stopped. */
+    /* r109: log the first 200 CBWs (every op, READ with LBA)
+     * so an Android attempt log shows INQUIRY -> capacity ->
+     * MBR (0) -> partition boot (2048) -> FAT/root progression,
+     * or exactly where the host stopped (Dot 21:28). After
+     * that, sample READs. */
     static unsigned read_count = 0;
-    bool log_cbw = cbw[15] != 0x28 || ++read_count <= 60 ||
+    if (cbw[15] == 0x28) read_count++;
+    bool log_cbw = g_cbw_count <= 200 || cbw[15] != 0x28 ||
                    (read_count % 1000) == 0;
     if (log_cbw) {
         if (cbw[15] == 0x28 || cbw[15] == 0x2A)
@@ -1024,7 +1045,7 @@ int main(int argc, char **argv) {
         int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
     }
-    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r108)\n", g_gallery, ffs_dir);
+    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r109)\n", g_gallery, ffs_dir);
     if (!scan_gallery() || !build_volume()) {
         fprintf(stderr, "cx10-gallery-msc: gallery scan/volume build failed\n");
         return 1;
@@ -1113,6 +1134,7 @@ int main(void) {
     CHECK(scan_gallery() && g_nfiles == 2, "whitelist: 2 files (txt/symlink hidden)");
     CHECK(build_volume(), "volume builds");
     CHECK(g_total_clusters >= 65525, "FAT32 cluster count floor");
+    CHECK(SPC == 16, "r109 conventional 8 KiB clusters");
 
     const char *dump = getenv("CX10_MSC_DUMP");
     if (dump) {

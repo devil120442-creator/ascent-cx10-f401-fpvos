@@ -1,4 +1,10 @@
-/* CX10 USB gallery MTP responder (r108 candidate: r107
+/* CX10 USB gallery MTP responder (r109 candidate: r108
+ * replug fixed (user 21:34), Pad 5 still no disk; MSC cluster
+ * geometry 64 KiB -> 8 KiB for Android vold/fsck_msdos (see
+ * MSC header), watcher no longer resets a suspended host
+ * (Dot 21:28), host-reset flag taken with atomic_exchange.
+ * Identity PID 0x0113 / CX10-GALLERY-R109 / bcdDevice 0x0109.
+ * r108 candidate: r107
  * confirmed by user 2026-12-17 21:21 on iPhone + Windows,
  * but Xiaomi Pad 5 (Android 13) showed no disk; the MSC
  * volume was a superfloppy (no partition table), which
@@ -530,7 +536,7 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r108");
+    buf_str(b, "fpvOS r109");
     buf_str(b, "CX10-GALLERY-R108"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
@@ -949,8 +955,9 @@ static bool serve(void) {
          * daemon, rolled back, and the menu fell back to OFF.
          * Stay alive until SIGTERM; a lost host only resets the
          * session. (HOST_TEST keeps EOF = exit for the test child.) */
-        if (g_host_reset) {
-            g_host_reset = false;
+        if (atomic_exchange(&g_host_reset, false)) {
+            /* r109 (Dot 21:28): take-and-clear atomically so a
+             * reset queued during the clear is not overwritten. */
             fprintf(stderr, "cx10-gallery-mtp: host reset, session cleared\n");
             g_session_open = false;
             g_cancel = false;
