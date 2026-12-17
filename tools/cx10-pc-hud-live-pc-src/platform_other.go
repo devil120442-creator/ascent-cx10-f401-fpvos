@@ -10,6 +10,18 @@ import (
 	"os/exec"
 )
 
+type audioSink interface {
+	Write([]byte)
+	Close()
+}
+
+type discardSink struct{}
+
+func (discardSink) Write([]byte) {}
+func (discardSink) Close()       {}
+
+func startAudio(a *app) audioSink { return discardSink{} }
+
 func hideConsole(cmd *exec.Cmd) {}
 
 func runWindow(a *app) error {

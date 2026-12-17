@@ -2,9 +2,7 @@ package main
 
 import (
 	"encoding/binary"
-	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -192,12 +190,12 @@ func TestRenderAndComposite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rgba := r.renderLive(1920, 1080, pkt, true, "status")
+	rgba := r.renderLive(frameW, frameH, pkt, true, "status")
 	sparse := sparsePixels(rgba)
 	if len(sparse) < 1000 {
 		t.Fatalf("overlay too empty: %d px", len(sparse))
 	}
-	frame := make([]byte, 1920*1080*4)
+	frame := make([]byte, frameW*frameH*4)
 	compositeBGRA(frame, sparse)
 	nonzero := 0
 	for _, v := range frame {
@@ -209,41 +207,115 @@ func TestRenderAndComposite(t *testing.T) {
 		t.Fatal("composite produced nothing")
 	}
 	// Waiting state still renders the status strip.
-	rgba = r.renderLive(1920, 1080, nil, false, "waiting")
+	rgba = r.renderLive(frameW, frameH, nil, false, "waiting")
 	if len(sparsePixels(rgba)) == 0 {
 		t.Fatal("waiting overlay empty")
 	}
 }
 
 func TestResolutionNativeAndCycle(t *testing.T) {
-	// Before any SPS: 720 fallback for status/aspect only.
-	a := &app{status: "live", alarms: newHudAlarms(),
-		quit: make(chan struct{})}
+	// NATIVE before any SPS: 720 fallback, not known.
+	a := &app{resMode: resNative, status: "live",
+		alarms: newHudAlarms(),
+		freeCh: make(chan []byte, 4), restart: make(chan struct{}, 1)}
 	if w, h := a.resolution(); w != 1280 || h != 720 {
-		t.Fatalf("unknown source = %dx%d, want 1280x720 fallback", w, h)
+		t.Fatalf("NATIVE unknown source = %dx%d, want 1280x720 fallback", w, h)
 	}
-	// SPS sets native size; v14 never restarts for size
-	// (SDL letterboxes, overlay re-aspects).
+	// SPS during pre-roll (decoders not started): size becomes
+	// native, no restart (buffered TS flushes into decoders
+	// started at this size).
 	a.onSourceSize(1536, 864)
 	if w, h := a.resolution(); w != 1536 || h != 864 {
-		t.Fatalf("864p = %dx%d, want 1536x864", w, h)
+		t.Fatalf("NATIVE 864p = %dx%d, want 1536x864", w, h)
 	}
-	if line := a.statusLine(); !contains(line, "NATIVE") ||
+	select {
+	case <-a.restart:
+		t.Fatal("restart on SPS during pre-roll")
+	default:
+	}
+	if line := a.statusLine(); !contains(line, "NATIVE 1536x864") ||
 		!contains(line, "src1536x864") {
 		t.Fatalf("status line missing NATIVE/source: %s", line)
 	}
+	if !a.heavyLocked() {
+		t.Fatal("native 864p must count as heavy for degrade")
+	}
+	// Decoders running at native 864p; source mode change to
+	// 1080p restarts once at the new native size.
+	a.decoding = true
+	a.sessionW, a.sessionH = 1536, 864
 	a.onSourceSize(1920, 1080)
 	if w, h := a.resolution(); w != 1920 || h != 1080 {
-		t.Fatalf("1080p = %dx%d", w, h)
+		t.Fatalf("NATIVE 1080p = %dx%d", w, h)
 	}
-	// Overlay render size follows the window rect.
-	a.setOverlaySize(1100, 618)
-	if a.overlayW != 1100 || a.overlayH != 618 {
-		t.Fatalf("overlay size = %dx%d", a.overlayW, a.overlayH)
+	select {
+	case <-a.restart:
+	default:
+		t.Fatal("no restart on native source change while decoding")
 	}
-	a.setOverlaySize(10, 10) // implausible: ignored
-	if a.overlayW != 1100 {
-		t.Fatal("tiny overlay size accepted")
+	a.sessionW, a.sessionH = 1920, 1080
+	// R: NATIVE -> manual 720 (size changes, decoding: restart).
+	a.overlay = []sparsePixel{{idx: 0, a: 255}}
+	a.cycleResolution()
+	if a.resMode != res720 {
+		t.Fatalf("after R mode=%v want 720", a.resMode)
+	}
+	if w, h := a.resolution(); w != 1280 || h != 720 {
+		t.Fatalf("manual 720 = %dx%d", w, h)
+	}
+	if a.overlay != nil {
+		t.Fatal("overlay not cleared on resolution change")
+	}
+	select {
+	case <-a.restart:
+	default:
+		t.Fatal("no restart signal on resolution change")
+	}
+	if !a.intended.Load() {
+		t.Fatal("intended-restart flag not set")
+	}
+	// Manual mode: source change never restarts (ffmpeg scales).
+	a.sessionW, a.sessionH = 1280, 720
+	a.onSourceSize(1536, 864)
+	select {
+	case <-a.restart:
+		t.Fatal("restart on source change in manual mode")
+	default:
+	}
+	// R: 720 -> manual 1080; R: 1080 -> NATIVE (864p source).
+	a.cycleResolution()
+	if w, h := a.resolution(); w != 1920 || h != 1080 {
+		t.Fatalf("manual 1080 = %dx%d", w, h)
+	}
+	<-a.restart
+	a.sessionW, a.sessionH = 1920, 1080
+	a.cycleResolution()
+	if a.resMode != resNative {
+		t.Fatalf("after RRR mode=%v want NATIVE", a.resMode)
+	}
+	if w, h := a.resolution(); w != 1536 || h != 864 {
+		t.Fatalf("NATIVE again = %dx%d, want 1536x864", w, h)
+	}
+	<-a.restart
+	// R before decoders start: mode flips, no restart signal.
+	b := &app{resMode: resNative, alarms: newHudAlarms(),
+		restart: make(chan struct{}, 1), freeCh: make(chan []byte, 4)}
+	b.onSourceSize(1536, 864)
+	b.cycleResolution() // -> manual 720, not decoding
+	select {
+	case <-b.restart:
+		t.Fatal("restart on R before decoders started")
+	default:
+	}
+	// Buffer recycling reuses an exact-size buffer only.
+	buf := make([]byte, 1536*864*4)
+	a.recycle(buf)
+	if got := a.frameBuffer(1536 * 864 * 4); &got[0] != &buf[0] {
+		t.Fatal("frame buffer not recycled")
+	}
+	a.recycle(buf)
+	if got := a.frameBuffer(1280 * 720 * 4); len(got) != 1280*720*4 {
+		t.Fatal("wrong-size buffer handed out")
 	}
 }
 
@@ -283,70 +355,137 @@ func TestWatchdogReason(t *testing.T) {
 	start := time.Unix(1000, 0)
 	// Accepted but nothing sent: nodata after 4 s, not before.
 	if r := watchdogReason(start.Add(3*time.Second), start,
-		time.Time{}, 0, false, false); r != "" {
+		time.Time{}, time.Time{}, 0); r != "" {
 		t.Fatalf("early nodata: %q", r)
 	}
 	if r := watchdogReason(start.Add(5*time.Second), start,
-		time.Time{}, 0, false, false); r != "nodata" {
+		time.Time{}, time.Time{}, 0); r != "nodata" {
 		t.Fatalf("want nodata, got %q", r)
 	}
-	// Bytes flowing, SDL window never appeared: noframe
-	// only after 10 s and >1 MiB (decoder/graph failure).
-	rx := start.Add(11 * time.Second)
-	if r := watchdogReason(start.Add(11*time.Second), start, rx,
-		2<<20, false, false); r != "noframe" {
+	// Bytes flowing, no frame after 6 s: noframe.
+	rx := start.Add(6500 * time.Millisecond)
+	if r := watchdogReason(start.Add(7*time.Second), start, rx,
+		time.Time{}, 0); r != "noframe" {
 		t.Fatalf("want noframe, got %q", r)
 	}
-	if r := watchdogReason(start.Add(11*time.Second), start, rx,
-		2<<20, true, false); r != "" {
-		t.Fatalf("window up flagged: %q", r)
+	// Frames then stall >5 s.
+	frm := start.Add(2 * time.Second)
+	if r := watchdogReason(start.Add(8*time.Second), start, rx, frm, 10); r != "stalled" {
+		t.Fatalf("want stalled, got %q", r)
 	}
-	// Lag is NEVER a watchdog reason in v14 (queue drops to
-	// live edge instead of reconnecting): bytes + window =
-	// healthy however far behind the decoder is.
-	if r := watchdogReason(start.Add(60*time.Second), start,
-		start.Add(60*time.Second), 100<<20, true, false); r != "" {
+	// Healthy.
+	if r := watchdogReason(start.Add(3*time.Second), start,
+		start.Add(3*time.Second), start.Add(3*time.Second), 100); r != "" {
 		t.Fatalf("healthy flagged: %q", r)
 	}
-	// Player exit always ends the session.
-	if r := watchdogReason(start.Add(time.Second), start, rx,
-		2<<20, true, true); r != "player-exit" {
-		t.Fatalf("want player-exit, got %q", r)
+}
+
+func TestEscalate(t *testing.T) {
+	// No bytes / clean end: decoder change cannot help.
+	if dec, mode, fps, act, _ := escalate("qsv", resNative, true, "nodata", 0, false, true, true); dec != "qsv" || mode != resNative || !fps || act != "" {
+		t.Fatalf("nodata escalated: %v %v %v %q", dec, mode, fps, act)
+	}
+	if _, _, _, act, _ := escalate("qsv", res1080, true, "", 1<<20, true, true, true); act != "" {
+		t.Fatalf("clean end escalated: %q", act)
+	}
+	// v13 HW ladder: noframe walks qsv -> d3d11va -> dxva2
+	// -> software, never dropping res/fps, never straight
+	// to software (v12 did, and SW 864p is ~41 fps).
+	dec, mode, fps, act, _ := escalate("qsv", resNative, true, "noframe", 1<<20, false, true, true)
+	if dec != "d3d11va" || mode != resNative || !fps || act == "" {
+		t.Fatalf("qsv->d3d11va: %v %v %v %q", dec, mode, fps, act)
+	}
+	dec, _, _, _, _ = escalate(dec, resNative, true, "noframe", 1<<20, false, true, true)
+	if dec != "dxva2" {
+		t.Fatalf("d3d11va->dxva2: %v", dec)
+	}
+	dec, _, _, _, _ = escalate(dec, resNative, true, "noframe", 1<<20, false, true, true)
+	if dec != "" {
+		t.Fatalf("dxva2->software: %q", dec)
+	}
+	if _, mode2, fps2, act2, _ := escalate(dec, resNative, true, "noframe", 1<<20, false, true, true); mode2 != resNative || !fps2 || act2 != "" {
+		t.Fatalf("software noframe must not drop res/fps: %v %v %q", mode2, fps2, act2)
+	}
+	// Stall: resync at the SAME native size/rate/path;
+	// repeat stall walks one ladder step, never 720/fps.
+	dec, mode, fps, act, msg := escalate("qsv", resNative, false, "decoder-stalled", 1<<20, true, true, true)
+	if dec != "qsv" || mode != resNative || fps || act == "" || msg != msgResyncNative {
+		t.Fatalf("first stall must resync native: %v %v %v %q %q", dec, mode, fps, act, msg)
+	}
+	dec, mode, fps, act, msg = escalate(dec, resNative, false, "decoder-stalled", 1<<20, true, true, false)
+	if dec != "d3d11va" || mode != resNative || fps || act == "" || msg != msgResyncNative {
+		t.Fatalf("repeat stall next HW path same native: %v %v %v %q %q", dec, mode, fps, act, msg)
+	}
+	dec, mode, fps, act, _ = escalate("", resNative, false, "stalled", 1<<20, true, true, false)
+	if dec != "" || mode != resNative || fps || act == "" {
+		t.Fatalf("sw stall resync same native: %v %v %v %q", dec, mode, fps, act)
 	}
 }
 
-// v14 queue: over the byte bound, enqueue drops the OLDEST
-// chunks to the low-water mark and never blocks/fails -- the
-// VLC late-drop that replaces stall->reconnect.
-func TestPlayerQueueDropsToLiveEdge(t *testing.T) {
-	a := &app{alarms: newHudAlarms(), quit: make(chan struct{})}
-	p := &playerSet{q: make(chan []byte, 1024), app: a}
-	chunk := make([]byte, 188*512) // ~96 KiB
-	for i := 0; i < 64; i++ {      // ~6 MiB offered, no reader
-		p.enqueue(chunk)
+func TestTeeStalled(t *testing.T) {
+	past := teeGrace + time.Second
+	// Empty queue never stalls (single huge chunk still passes).
+	if teeStalled(0, teeQueueLimit+1, past) {
+		t.Fatal("empty queue stalled")
 	}
-	if p.queued.Load() > playerQueueLimit {
-		t.Fatalf("queued %d over limit %d", p.queued.Load(), playerQueueLimit)
+	if teeStalled(teeQueueLimit-100, 100, past) {
+		t.Fatal("at-limit queue stalled")
 	}
-	if p.dropped.Load() == 0 || a.dropBytes.Load() != p.dropped.Load() {
-		t.Fatalf("drops not counted: player=%d app=%d",
-			p.dropped.Load(), a.dropBytes.Load())
+	if !teeStalled(teeQueueLimit-100, 101, past) {
+		t.Fatal("over-limit queue not stalled")
 	}
-	// Newest chunk is retained (live edge), queue non-empty.
-	if len(p.q) == 0 {
-		t.Fatal("queue empty after drops")
+	// v11 startup grace: the pre-roll flush + probing burst
+	// may exceed the bound without tripping a stall (that
+	// stall degraded native 864p to 720 on v10), but the
+	// hard cap always trips.
+	if teeStalled(teeQueueLimit, 65536, time.Second) {
+		t.Fatal("startup grace queue stalled")
+	}
+	if !teeStalled(teeHardLimit, 1, time.Second) {
+		t.Fatal("hard cap not stalled during grace")
+	}
+	// v15: 1.5 MiB bound (~0.5 s at 25 Mbps); over it,
+	// enqueue drops oldest to teeQueueLow instead of
+	// stalling/reconnecting (TestEnqueueDropsToLiveEdge).
+	if teeQueueLimit != 1536<<10 || teeQueueLow != 384<<10 {
+		t.Fatalf("tee bounds = %d/%d, want 1536/384 KiB", teeQueueLimit, teeQueueLow)
 	}
 }
 
-// v14: source size changes never restart the session (player
-// letterboxes any size; the old native-restart loop is gone).
-func TestSourceSizeNeverRestarts(t *testing.T) {
-	a := &app{alarms: newHudAlarms(), quit: make(chan struct{})}
+// v10 late-SPS loop: the source size is remembered across
+// sessions, so a session starting native at the remembered
+// size does not restart when the (late) SPS confirms the
+// same size; only a genuinely different size restarts, and
+// restartGen tells the session loop to drop the chunk that
+// carried the new SPS instead of feeding the old decoder.
+func TestRememberedSourceSizeNoRestartLoop(t *testing.T) {
+	a := &app{resMode: resNative, alarms: newHudAlarms(),
+		freeCh: make(chan []byte, 4), restart: make(chan struct{}, 1)}
+	a.onSourceSize(1536, 864) // first ever SPS, pre-roll
+	// Session 2 starts immediately at the remembered size
+	// (decoders running) -- late SPS confirms same size.
+	a.decoding = true
+	a.sessionW, a.sessionH = 1536, 864
+	gen := a.restartGen.Load()
 	a.onSourceSize(1536, 864)
-	a.onSourceSize(1536, 864)
+	select {
+	case <-a.restart:
+		t.Fatal("restart on same-size SPS confirmation (late-SPS loop)")
+	default:
+	}
+	if a.restartGen.Load() != gen {
+		t.Fatal("restartGen bumped on same-size SPS")
+	}
+	// Genuine mode change: restart once, gen bumps so the
+	// triggering chunk is dropped, not mis-sliced.
 	a.onSourceSize(1280, 720)
-	if w, h := a.resolution(); w != 1280 || h != 720 {
-		t.Fatalf("resolution = %dx%d", w, h)
+	select {
+	case <-a.restart:
+	default:
+		t.Fatal("no restart on genuine source size change")
+	}
+	if a.restartGen.Load() != gen+1 {
+		t.Fatal("restartGen not bumped on size change")
 	}
 }
 
@@ -354,33 +493,20 @@ func TestSourceSizeNeverRestarts(t *testing.T) {
 // nothing (goggles USB Live OFF / viewer slot taken) must end the
 // session with nodata instead of blocking in Body.Read forever --
 // the v2 "no picture" failure. Garbage bytes with no decodable
-// frame must end with noframe (player window never up).
-// fakePlayer is a playerSet with queue only (no process, no
-// window): watchdog paths decide session endings in tests.
-func fakePlayer(a *app) func() (*playerSet, error) {
-	return func() (*playerSet, error) {
-		p := &playerSet{done: make(chan struct{}),
-			q: make(chan []byte, 1024), app: a, kind: "vlc"}
-		go func() {
-			for {
-				select {
-				case <-p.done:
-					return
-				case c := <-p.q:
-					p.queued.Add(-int64(len(c)))
-				}
-			}
-		}()
-		return p, nil
-	}
-}
-
+// frame must end with noframe so the loop can escalate the decoder.
 func TestSessionWatchdog(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("no host ffmpeg")
+	}
 	newApp := func() *app {
-		a := &app{hudOn: true, alarms: newHudAlarms(),
-			quit: make(chan struct{})}
-		a.startPlayerFunc = fakePlayer(a)
-		return a
+		return &app{
+			hudOn:   true,
+			resMode: res720,
+			frameCh: make(chan *videoFrame, 2),
+			freeCh:  make(chan []byte, 4),
+			restart: make(chan struct{}, 1),
+			quit:    make(chan struct{}),
+		}
 	}
 	run := func(handler http.HandlerFunc) (error, time.Duration) {
 		srv := httptest.NewServer(handler)
@@ -389,7 +515,7 @@ func TestSessionWatchdog(t *testing.T) {
 		*flagURL = srv.URL + "/stream.ts"
 		defer func() { *flagURL = old }()
 		start := time.Now()
-		err := newApp().session()
+		err := newApp().session("ffmpeg", "")
 		return err, time.Since(start)
 	}
 
@@ -405,13 +531,11 @@ func TestSessionWatchdog(t *testing.T) {
 		t.Fatalf("nodata took %v", took)
 	}
 
-	nullPkt := make([]byte, 188*64)
+	nullPkt := make([]byte, 188)
 	for i := range nullPkt {
 		nullPkt[i] = 0xff
 	}
-	for i := 0; i < len(nullPkt); i += 188 {
-		nullPkt[i], nullPkt[i+1], nullPkt[i+2], nullPkt[i+3] = 0x47, 0x1f, 0xff, 0x10
-	}
+	nullPkt[0], nullPkt[1], nullPkt[2], nullPkt[3] = 0x47, 0x1f, 0xff, 0x10
 	err, took = run(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fl := w.(http.Flusher)
@@ -428,35 +552,71 @@ func TestSessionWatchdog(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
-	// Garbage TS, fake player window never appears: the
-	// no-window watchdog must end the session (noframe).
 	if err == nil || !strings.Contains(err.Error(), msgNoFrame) {
-		t.Fatalf("garbage session err = %v", err)
+		t.Fatalf("noframe session err = %v", err)
 	}
-	if took > 20*time.Second {
-		t.Fatalf("garbage took %v", took)
+	if took > 10*time.Second {
+		t.Fatalf("noframe took %v", took)
 	}
 }
 
-// v14 player args pin the proven PC-stream-v5 VLC set (300 ms
-// cache, HW decode any, drop late frames, no one-instance so
-// our child pid owns the window) and the relay URL.
-func TestPlayerArgs(t *testing.T) {
-	vlc := strings.Join(playerArgs("vlc", "http://127.0.0.1:9/stream.ts", 1280, 720), " ")
-	for _, want := range []string{"--network-caching=300", "--avcodec-hw=any",
-		"--drop-late-frames", "--no-one-instance",
-		"--width=1280", "http://127.0.0.1:9/stream.ts"} {
-		if !strings.Contains(vlc, want) {
-			t.Fatalf("vlc args missing %s: %s", want, vlc)
+// v5 regression: -fflags nobuffer on a pipe TS input makes
+// ffmpeg produce zero video frames and zero audio at every
+// resolution (864p included), while the Go HUD scanner still
+// draws -- the user's "HUD but no picture". File-input tests
+// do not catch it, so pin the args here.
+func TestFFmpegArgsNoNobuffer(t *testing.T) {
+	for _, args := range [][]string{
+		videoFFmpegArgs(1536, 864, 60, "qsv", true),
+		videoFFmpegArgs(1920, 1080, 60, "qsv", false),
+		videoFFmpegArgs(1280, 720, 60, "", false),
+		audioFFmpegArgs(),
+	} {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "nobuffer") {
+			t.Fatalf("nobuffer in ffmpeg args: %s", joined)
+		}
+		if !strings.Contains(joined, "-probesize 1000000") ||
+			!strings.Contains(joined, "pipe:0") {
+			t.Fatalf("probe bound / pipe input missing: %s", joined)
 		}
 	}
-	mpv := strings.Join(playerArgs("mpv", "http://x/stream.ts", 1280, 720), " ")
-	if !strings.Contains(mpv, "--hwdec=auto-safe") {
-		t.Fatalf("mpv args: %s", mpv)
+	// v15: own-program HW decode (v14 external VLC showed no
+	// picture). Every HW path pins -hwaccel_output_format and
+	// downloads explicitly (hwdownload,format=nv12) before
+	// fps/format=bgra -- v13's bare -hwaccel + fps,format=bgra
+	// could not convert qsv surfaces ("Impossible to convert
+	// between the formats"), 0 frames, ladder to SW.
+	for dec, outFmt := range map[string]string{
+		"qsv": "qsv", "d3d11va": "d3d11", "dxva2": "dxva2_vld"} {
+		got := strings.Join(videoFFmpegArgs(1536, 864, 60, dec, true), " ")
+		if strings.Contains(got, "scale=") ||
+			!strings.Contains(got, "-hwaccel "+dec+" -hwaccel_output_format "+outFmt) ||
+			!strings.Contains(got, "hwdownload,format=nv12,fps=60,format=bgra") {
+			t.Fatalf("native %s args wrong: %s", dec, got)
+		}
 	}
-	ff := strings.Join(playerArgs("ffplay", "http://x/stream.ts", 1280, 720), " ")
-	if !strings.Contains(ff, "-hwaccel auto") || !strings.Contains(ff, "-framedrop") {
-		t.Fatalf("ffplay args: %s", ff)
+	if got := strings.Join(videoFFmpegArgs(1536, 864, 60, "", true), " "); strings.Contains(got, "-hwaccel") ||
+		!strings.Contains(got, "-skip_loop_filter all") || !strings.Contains(got, "fps=60,format=bgra") {
+		t.Fatalf("software args wrong: %s", got)
+	}
+	if got := strings.Join(videoFFmpegArgs(1280, 720, 60, "qsv", false), " "); !strings.Contains(got, "-hwaccel qsv") ||
+		!strings.Contains(got, "hwdownload,format=nv12,fps=60,scale=1280:720:flags=fast_bilinear,format=bgra") {
+		t.Fatalf("manual 720 args wrong: %s", got)
+	}
+	// Implausible panel rate falls back to 60.
+	if got := strings.Join(videoFFmpegArgs(1536, 864, 0, "qsv", true), " "); !strings.Contains(got, "fps=60,") {
+		t.Fatalf("presentHz fallback wrong: %s", got)
+	}
+	for _, args := range [][]string{
+		videoFFmpegArgs(1536, 864, 60, "qsv", true),
+		videoFFmpegArgs(1280, 720, 60, "", false),
+	} {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "thread_queue_size") ||
+			!strings.Contains(joined, "-fps_mode passthrough") {
+			t.Fatalf("latency args wrong: %s", joined)
+		}
 	}
 }
 
@@ -477,10 +637,11 @@ func TestLetterboxRect(t *testing.T) {
 	}
 }
 
-// Native source integration: serve a synthetic HEVC TS at a
-// non-720/1080 size (640x360) and check SPS detection reports
-// exactly that size (player renders native; no scale in Go).
-// Skipped when the host ffmpeg lacks libx265.
+// Native decode integration: serve a synthetic HEVC TS at a
+// non-720/1080 size (640x360) and check the first decoded
+// frame is exactly that size -- i.e. the pre-roll found the
+// SPS and ffmpeg ran without a scale filter. Skipped when
+// the host ffmpeg lacks libx265.
 func TestSessionNativeDecode(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("no host ffmpeg")
@@ -518,69 +679,49 @@ func TestSessionNativeDecode(t *testing.T) {
 	old := *flagURL
 	*flagURL = srv.URL + "/stream.ts"
 	defer func() { *flagURL = old }()
-	a := &app{hudOn: true, alarms: newHudAlarms(),
-		quit: make(chan struct{})}
-	a.startPlayerFunc = fakePlayer(a)
+	a := &app{
+		hudOn:   true,
+		resMode: resNative,
+		frameCh: make(chan *videoFrame, 2),
+		freeCh:  make(chan []byte, 4),
+		restart: make(chan struct{}, 1),
+		quit:    make(chan struct{}),
+	}
 	done := make(chan error, 1)
-	go func() { done <- a.session() }()
-	// v14: no video pixels come back to Go; the session must
-	// detect the native source size from SPS and relay to the
-	// player without ending on lag.
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if w, h := a.resolution(); w == 640 && h == 360 {
-			break
+	go func() { done <- a.session("ffmpeg", "") }()
+	select {
+	case f := <-a.frameCh:
+		if f.w != 640 || f.h != 360 {
+			t.Fatalf("native frame = %dx%d, want 640x360", f.w, f.h)
 		}
-		select {
-		case <-done:
-			if w, h := a.resolution(); w != 640 || h != 360 {
-				t.Fatalf("session ended, source = %dx%d", w, h)
-			}
-			return
-		case <-time.After(100 * time.Millisecond):
-		}
+	case err := <-done:
+		t.Fatalf("session ended before first frame: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("no native frame within 15 s")
 	}
-	if w, h := a.resolution(); w != 640 || h != 360 {
-		t.Fatalf("source = %dx%d, want 640x360", w, h)
-	}
-	a.close()
+	a.restartSession()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("session did not end after quit")
+		t.Fatal("session did not end after cancel")
 	}
 }
 
-// Relay integration: the player's HTTP GET gets TS bytes fed
-// through enqueue (the VLC input path), headers first.
-func TestRelayServesTS(t *testing.T) {
-	a := &app{alarms: newHudAlarms(), quit: make(chan struct{})}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func TestEnqueueDropsToLiveEdgeNeverFails(t *testing.T) {
+	// v15: lag must never end the session (v13 stall ->
+	// reconnect loop). Fill past the bound; enqueue keeps
+	// returning true and drops oldest down to low water.
+	d := &decoderSet{vq: make(chan []byte, 1024), aq: make(chan []byte, 512)}
+	chunk := make([]byte, 188*512)
+	for i := 0; i < 40; i++ {
+		if !d.enqueue(chunk) {
+			t.Fatalf("enqueue %d returned false", i)
+		}
 	}
-	p := &playerSet{done: make(chan struct{}),
-		q: make(chan []byte, 1024), listener: ln, app: a, kind: "vlc"}
-	p.relay = newRelayWriter(p.done)
-	go p.serveRelay()
-	go pipeWriter(p.relay, p.q, p.done, func(n int) { p.queued.Add(-int64(n)) })
-	defer p.stop()
-	chunk := make([]byte, 188*10)
-	chunk[0] = 0x47
-	p.enqueue(chunk)
-	resp, err := http.Get("http://" + ln.Addr().String() + "/stream.ts")
-	if err != nil {
-		t.Fatal(err)
+	if d.dropped.Load() == 0 {
+		t.Fatal("expected drops to live edge")
 	}
-	defer resp.Body.Close()
-	if resp.Header.Get("Content-Type") != "video/MP2T" {
-		t.Fatalf("content-type %q", resp.Header.Get("Content-Type"))
-	}
-	buf := make([]byte, len(chunk))
-	if _, err := io.ReadFull(resp.Body, buf); err != nil {
-		t.Fatal(err)
-	}
-	if buf[0] != 0x47 {
-		t.Fatalf("relay byte0 %#x", buf[0])
+	if d.vQueued.Load() > teeQueueLimit {
+		t.Fatalf("queue over bound: %d > %d", d.vQueued.Load(), teeQueueLimit)
 	}
 }
