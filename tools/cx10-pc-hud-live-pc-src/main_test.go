@@ -581,31 +581,39 @@ func TestFFmpegArgsNoNobuffer(t *testing.T) {
 			t.Fatalf("probe bound / pipe input missing: %s", joined)
 		}
 	}
-	// v15: own-program HW decode (v14 external VLC showed no
-	// picture). Every HW path pins -hwaccel_output_format and
-	// downloads explicitly (hwdownload,format=nv12) before
-	// fps/format=bgra -- v13's bare -hwaccel + fps,format=bgra
-	// could not convert qsv surfaces ("Impossible to convert
-	// between the formats"), 0 frames, ladder to SW.
+	// v16: frame dropping/scaling BEFORE hwdownload, output
+	// at display size. v15 downloaded all 120 fps NV12 then
+	// converted 864p60 BGRA; the N3450 ran below realtime and
+	// dropped ~1.1 MiB of TS every ~5.5 s (user log). QSV
+	// does framerate+scale on GPU (vpp_qsv); other HW paths
+	// fps-drop first, then download/scale/convert.
 	for dec, outFmt := range map[string]string{
 		"qsv": "qsv", "d3d11va": "d3d11", "dxva2": "dxva2_vld"} {
-		got := strings.Join(videoFFmpegArgs(1536, 864, 60, dec, true), " ")
-		if strings.Contains(got, "scale=") ||
-			!strings.Contains(got, "-hwaccel "+dec+" -hwaccel_output_format "+outFmt) ||
-			!strings.Contains(got, "hwdownload,format=nv12,fps=60,format=bgra") {
-			t.Fatalf("native %s args wrong: %s", dec, got)
+		got := strings.Join(videoFFmpegArgs(1280, 720, 60, dec, true), " ")
+		if !strings.Contains(got, "-hwaccel "+dec+" -hwaccel_output_format "+outFmt) {
+			t.Fatalf("native %s hwaccel args wrong: %s", dec, got)
+		}
+		switch dec {
+		case "qsv":
+			if !strings.Contains(got, "vpp_qsv=framerate=60:w=1280:h=720:format=nv12,hwdownload,format=nv12,format=bgra") {
+				t.Fatalf("qsv graph wrong: %s", got)
+			}
+		default:
+			if !strings.Contains(got, "fps=60,hwdownload,format=nv12,scale=1280:720:flags=fast_bilinear,format=bgra") {
+				t.Fatalf("%s graph wrong: %s", dec, got)
+			}
+		}
+		if strings.Contains(got, "hwdownload,format=nv12,fps=") {
+			t.Fatalf("%s downloads before fps drop (v15 lag): %s", dec, got)
 		}
 	}
-	if got := strings.Join(videoFFmpegArgs(1536, 864, 60, "", true), " "); strings.Contains(got, "-hwaccel") ||
-		!strings.Contains(got, "-skip_loop_filter all") || !strings.Contains(got, "fps=60,format=bgra") {
+	if got := strings.Join(videoFFmpegArgs(1280, 720, 60, "", true), " "); strings.Contains(got, "-hwaccel") ||
+		!strings.Contains(got, "-skip_loop_filter all") ||
+		!strings.Contains(got, "fps=60,scale=1280:720:flags=fast_bilinear,format=bgra") {
 		t.Fatalf("software args wrong: %s", got)
 	}
-	if got := strings.Join(videoFFmpegArgs(1280, 720, 60, "qsv", false), " "); !strings.Contains(got, "-hwaccel qsv") ||
-		!strings.Contains(got, "hwdownload,format=nv12,fps=60,scale=1280:720:flags=fast_bilinear,format=bgra") {
-		t.Fatalf("manual 720 args wrong: %s", got)
-	}
 	// Implausible panel rate falls back to 60.
-	if got := strings.Join(videoFFmpegArgs(1536, 864, 0, "qsv", true), " "); !strings.Contains(got, "fps=60,") {
+	if got := strings.Join(videoFFmpegArgs(1280, 720, 0, "qsv", true), " "); !strings.Contains(got, "framerate=60") {
 		t.Fatalf("presentHz fallback wrong: %s", got)
 	}
 	for _, args := range [][]string{
@@ -617,6 +625,35 @@ func TestFFmpegArgsNoNobuffer(t *testing.T) {
 			!strings.Contains(joined, "-fps_mode passthrough") {
 			t.Fatalf("latency args wrong: %s", joined)
 		}
+	}
+}
+
+func TestDisplaySizeFitsScreen(t *testing.T) {
+	// User PC: 864p source, 1280x720 screen -> display
+	// 1280x720 (decode stays native 1536x864).
+	a := &app{resMode: resNative, screenW: 1280, screenH: 720,
+		alarms: newHudAlarms(), freeCh: make(chan []byte, 4),
+		restart: make(chan struct{}, 1)}
+	a.onSourceSize(1536, 864)
+	if w, h := a.displaySize(); w != 1280 || h != 720 {
+		t.Fatalf("864p on 720p screen display = %dx%d", w, h)
+	}
+	if w, h := a.resolution(); w != 1536 || h != 864 {
+		t.Fatalf("decode size changed: %dx%d", w, h)
+	}
+	if line := a.statusLine(); !contains(line, "NATIVE 1536x864 disp1280x720") {
+		t.Fatalf("status missing disp: %s", line)
+	}
+	// 1080p screen: 864p stays native, never upscaled.
+	a.screenW, a.screenH = 1920, 1080
+	if w, h := a.displaySize(); w != 1536 || h != 864 {
+		t.Fatalf("864p on 1080p screen display = %dx%d", w, h)
+	}
+	// Unknown screen: cap at 1080p.
+	a.screenW, a.screenH = 0, 0
+	a.onSourceSize(1920, 1080)
+	if w, h := a.displaySize(); w != 1920 || h != 1080 {
+		t.Fatalf("unknown screen display = %dx%d", w, h)
 	}
 }
 

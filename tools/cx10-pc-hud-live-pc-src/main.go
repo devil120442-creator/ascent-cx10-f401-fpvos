@@ -224,6 +224,27 @@ package main
 // nodata / noframe (dead HW graph -> next ladder path) /
 // frames-stopped watchdog does. Native resolution, alarms
 // default OFF, crisp GDI status line: unchanged from v13.
+// v16 fixes v15 "so laggy it is unusable" (user log
+// 20261218-014308): QSV decode itself worked (first frame
+// 1536x864), but hwdownload ran BEFORE the fps cap, so all
+// 120 fps were downloaded as NV12 (~239 MB/s), converted to
+// BGRA at 864p60 (~318 MB/s pipe), HUD-composited and
+// GDI-downscaled to the 1109x624 window. The N3450 ran at
+// ~93% of realtime: the tee queue filled and enqueue dropped
+// ~1.1 MiB every ~5.5 s (42.7 MiB in 55 s), each drop a
+// visible freeze/jump. Decode stays native resolution AND
+// native rate; v16 cuts only display-side work: (1) frame
+// dropping and scaling move BEFORE hwdownload -- QSV does
+// framerate conversion + scale to the screen size on the GPU
+// (vpp_qsv), d3d11va/dxva2/software drop with the fps filter
+// first; (2) frames are downloaded/converted/piped at the
+// DISPLAY size (source fitted into the primary screen, never
+// upscaled: 864p on the user's 1280x720 screen downloads
+// 720p60 NV12 ~83 MB/s, BGRA pipe ~221 MB/s, paint blits
+// ~1:1 instead of GDI-scaling 864p every frame); (3) the HUD
+// overlay renders/composites at display size. The status
+// line shows NATIVE source size plus disp<display size> so
+// the display fit is not mistaken for a decode downgrade.
 
 import (
 	"archive/zip"
@@ -385,6 +406,44 @@ func (a *app) resolution() (int, int) {
 	return w, h
 }
 
+// displaySizeLocked is the size frames are downloaded,
+// converted, piped and painted at (v16): the decode size
+// fitted into the primary screen, never upscaled, even
+// dimensions. Decode itself stays at the native source
+// size/rate; this only bounds display-side pixel work to
+// what the panel can show (864p on a 1280x720 screen ->
+// 1280x720; on a 1920x1080 screen -> native 1536x864).
+func (a *app) displaySizeLocked() (int, int) {
+	w, h, _ := a.decodeSizeLocked()
+	sw, sh := a.screenW, a.screenH
+	if sw <= 0 || sh <= 0 {
+		sw, sh = frameW, frameH
+	}
+	if w > sw {
+		h = h * sw / w
+		w = sw
+	}
+	if h > sh {
+		w = w * sh / h
+		h = sh
+	}
+	w &^= 1
+	h &^= 1
+	if w < 64 {
+		w = 64
+	}
+	if h < 64 {
+		h = 64
+	}
+	return w, h
+}
+
+func (a *app) displaySize() (int, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.displaySizeLocked()
+}
+
 // cycleResolution steps NATIVE -> 720 -> 1080 -> NATIVE and
 // restarts the session only when the effective decode size
 // changes while decoders are running (ffmpeg must rescale;
@@ -395,10 +454,12 @@ func (a *app) resolution() (int, int) {
 func (a *app) cycleResolution() {
 	a.mu.Lock()
 	bw, bh, _ := a.decodeSizeLocked()
+	bdw, bdh := a.displaySizeLocked()
 	a.resMode = (a.resMode + 1) % 3
 	aw, ah, _ := a.decodeSizeLocked()
+	adw, adh := a.displaySizeLocked()
 	mode := a.resMode
-	changed := bw != aw || bh != ah
+	changed := bw != aw || bh != ah || bdw != adw || bdh != adh
 	restart := changed && a.decoding
 	if changed {
 		a.overlay = nil
@@ -585,7 +646,7 @@ func (a *app) refreshOverlay() {
 		settings = a.alarms.settingsLines(a.alarmSel)
 	}
 	a.mu.Unlock()
-	w, h := a.resolution()
+	w, h := a.displaySize()
 
 	// v13: status line is NOT baked into the overlay; paint
 	// draws it with GDI at window resolution so it stays
@@ -621,6 +682,9 @@ func (a *app) statusLine() string {
 	res := fmt.Sprintf("%dx%d", dw, dh)
 	if a.resMode == resNative {
 		res = "NATIVE " + res
+	}
+	if pw, ph := a.displaySizeLocked(); pw != dw || ph != dh {
+		res += fmt.Sprintf(" disp%dx%d", pw, ph)
 	}
 	if a.srcW > 0 {
 		res += fmt.Sprintf(" src%dx%d", a.srcW, a.srcH)
@@ -1039,12 +1103,20 @@ func ffmpegInputArgs() []string {
 		"-max_delay", "0"}
 }
 
-// videoFFmpegArgs: native=true decodes at the source size
-// with NO scale filter (v9); w/h then only tell Go the raw
-// BGRA frame size. Manual 720/1080 scale in ffmpeg
-// (fast_bilinear: bilinear quality is invisible on a
-// spectator view but costs real CPU on the N3450). fps
-// first so scale/format only run on kept frames.
+// videoFFmpegArgs: w/h are the DISPLAY size (v16: source
+// fitted into the screen); decode itself is always at the
+// native source resolution and rate. Frame dropping and
+// scaling happen BEFORE hwdownload so only panel-rate,
+// panel-size frames cross to the CPU: QSV does framerate
+// conversion + scale on the GPU (vpp_qsv, the Frigate
+// preset graph), d3d11va/dxva2/software drop with the fps
+// filter first (fps passes hardware frames through; v13's
+// failure was format=bgra conversion of qsv surfaces, not
+// the fps filter). v15 downloaded all 120 fps as NV12
+// (~239 MB/s at 864p) and converted 864p60 to BGRA
+// (~318 MB/s pipe) for a 1109x624 window -- the N3450 ran
+// below realtime and the tee queue dropped ~1.1 MiB every
+// ~5.5 s (user log 20261218-014308).
 // hwOutputFormat pins the hardware surface format per decode
 // path so hwdownload has a defined source (v15; v13 omitted
 // it and the qsv graph could not convert to bgra at all).
@@ -1071,28 +1143,22 @@ func videoFFmpegArgs(w, h, presentHz int, decMode string, native bool) []string 
 		// N3450) and let ffmpeg use every core.
 		args = append(args, "-threads", "0", "-skip_loop_filter", "all")
 	}
-	// v15 HW graph: hwdownload,format=nv12 FIRST (explicit
-	// download to a software format every path supports),
-	// then fps caps conversion to the panel rate, then bgra.
-	// v13's "fps=60,format=bgra" after bare -hwaccel qsv left
-	// format negotiation to convert qsv surfaces straight to
-	// bgra, which ffmpeg cannot do: 0 frames, ladder walked
-	// to software, stall/reconnect loop (v13 log). Download
-	// is NV12 (864p120 ~239 MB/s) not BGRA (~637 MB/s), and
-	// bgra conversion only runs on panel-rate frames.
 	if presentHz < 24 || presentHz > 240 {
 		presentHz = 60
 	}
-	vf := ""
-	if decMode != "" {
-		vf = "hwdownload,format=nv12,"
+	var vf string
+	switch decMode {
+	case "qsv":
+		vf = fmt.Sprintf("vpp_qsv=framerate=%d:w=%d:h=%d:format=nv12,hwdownload,format=nv12,format=bgra",
+			presentHz, w, h)
+	case "d3d11va", "dxva2":
+		vf = fmt.Sprintf("fps=%d,hwdownload,format=nv12,scale=%d:%d:flags=fast_bilinear,format=bgra",
+			presentHz, w, h)
+	default:
+		vf = fmt.Sprintf("fps=%d,scale=%d:%d:flags=fast_bilinear,format=bgra",
+			presentHz, w, h)
 	}
-	vf += fmt.Sprintf("fps=%d,", presentHz)
-	if !native {
-		vf += fmt.Sprintf("scale=%d:%d:flags=fast_bilinear,", w, h)
-	}
-	vf += "format=bgra"
-	return append(args, "-i", "pipe:0",
+	return append(args, "-filter_threads", "4", "-i", "pipe:0",
 		"-map", "0:v:0", "-an", "-vf", vf,
 		"-fps_mode", "passthrough",
 		"-flush_packets", "1",
@@ -1127,7 +1193,8 @@ type decoderSet struct {
 
 func (a *app) startDecoders(ffmpeg string, decMode string, w, h int, native bool) (*decoderSet, error) {
 	d := &decoderSet{done: make(chan struct{}), startedAt: time.Now()}
-	vcmd := exec.Command(ffmpeg, videoFFmpegArgs(w, h, a.presentHz, decMode, native)...)
+	dw, dh := a.displaySize()
+	vcmd := exec.Command(ffmpeg, videoFFmpegArgs(dw, dh, a.presentHz, decMode, native)...)
 	acmd := exec.Command(ffmpeg, audioFFmpegArgs()...)
 	hideConsole(vcmd)
 	hideConsole(acmd)
@@ -1165,7 +1232,7 @@ func (a *app) startDecoders(ffmpeg string, decMode string, w, h int, native bool
 		return nil, err
 	}
 	d.acmd = acmd
-	go a.videoReader(vout, d.done, w, h)
+	go a.videoReader(vout, d.done, dw, dh)
 	d.sink = startAudio(a)
 	go a.audioReader(aout, d.sink, d.done)
 	// Tee queues: bounded by bytes (teeQueueLimit), not chunk
@@ -1186,7 +1253,7 @@ func (a *app) startDecoders(ffmpeg string, decMode string, w, h int, native bool
 	a.sessionW, a.sessionH = w, h
 	a.decoding = true
 	a.mu.Unlock()
-	logf("decoders started: decode %dx%d native=%v path=%s presentCap=%dHz", w, h, native, decodeModeName(decMode), a.presentHz)
+	logf("decoders started: decode %dx%d native=%v display %dx%d path=%s presentCap=%dHz", w, h, native, dw, dh, decodeModeName(decMode), a.presentHz)
 	return d, nil
 }
 

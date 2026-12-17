@@ -172,6 +172,7 @@ type winState struct {
 	paints         int
 	blitLogged     bool
 	blitFailLogged bool
+	statusFont     uintptr // cached; creating it every paint cost UI time (Dot v13)
 }
 
 var win *winState
@@ -208,7 +209,7 @@ func runWindow(a *app) error {
 	// Client area fits the screen: a 1920x1080 frame on the
 	// 1366x768 laptop panel must not open a window larger than the
 	// display (paint letterboxes/downscales either way).
-	rw, rh := a.resolution()
+	rw, rh := a.displaySize()
 	sw, _, _ := pGetSystemMetrics.Call(smCxScreen)
 	sh, _, _ := pGetSystemMetrics.Call(smCyScreen)
 	cw, ch := rw, rh
@@ -410,7 +411,7 @@ func paint(hdc, hwnd uintptr) {
 		}
 		return
 	}
-	fw, fh := win.app.resolution()
+	fw, fh := win.app.displaySize()
 	var pix []byte
 	fresh := win.frame != nil && time.Since(win.frameAt) <= 2*time.Second
 	if fresh {
@@ -581,23 +582,22 @@ func drawStatusStrip(hdc uintptr, cw, ch int) {
 	blackBrush, _, _ := pGetStockObject.Call(4) // BLACK_BRUSH
 	bar := rect{0, int32(ch - stripH), int32(cw), int32(ch)}
 	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&bar)), blackBrush)
-	face, _ := syscall.UTF16PtrFromString("Microsoft JhengHei UI")
-	font, _, _ := pCreateFontW.Call(
-		uintptr(^uintptr(16)), // -17 px height
-		0, 0, 0,
-		600, // FW_SEMIBOLD
-		0, 0, 0,
-		1, // DEFAULT_CHARSET
-		0, 0,
-		5, // CLEARTYPE_QUALITY
-		0, 0,
-		uintptr(unsafe.Pointer(face)))
-	if font != 0 {
-		old, _, _ := pSelectObject2.Call(hdc, font)
-		defer func() {
-			pSelectObject2.Call(hdc, old)
-			pDeleteObject.Call(font)
-		}()
+	if win.statusFont == 0 {
+		face, _ := syscall.UTF16PtrFromString("Microsoft JhengHei UI")
+		win.statusFont, _, _ = pCreateFontW.Call(
+			uintptr(^uintptr(16)), // -17 px height
+			0, 0, 0,
+			600, // FW_SEMIBOLD
+			0, 0, 0,
+			1, // DEFAULT_CHARSET
+			0, 0,
+			5, // CLEARTYPE_QUALITY
+			0, 0,
+			uintptr(unsafe.Pointer(face)))
+	}
+	if win.statusFont != 0 {
+		old, _, _ := pSelectObject2.Call(hdc, win.statusFont)
+		defer pSelectObject2.Call(hdc, old)
 	}
 	pSetBkMode.Call(hdc, 1) // TRANSPARENT
 	pSetTextColor.Call(hdc, 0x00FFFFFF)
