@@ -1,6 +1,6 @@
-/* CX10 USB gallery MTP responder (r99 candidate; r98 finally
- * enumerated in Explorer and listed files, but copying a file
- * out failed, see UPDATE r99).
+/* CX10 USB gallery MTP responder (r100 candidate; Dot 19:47 review of r99:
+ * first write was 8192+12, small files also stuck at 0%, and
+ * early EOF could still answer OK with fewer bytes than declared).
  *
  * Exposes ONLY the gallery (recordings) folder, read-only, as an MTP
  * device over FunctionFS (the lou-base kernel has
@@ -448,8 +448,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r99");
-    buf_str(b, "CX10-GALLERY-R99"); /* DeviceInfo serial only (not the USB descriptor serial) */
+    buf_str(b, "fpvOS r100");
+    buf_str(b, "CX10-GALLERY-R100"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
@@ -552,8 +552,13 @@ static int64_t send_file_data(uint16_t code, uint32_t txn, const Object *o,
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
     uint64_t size = (uint64_t)st.st_size;
-    if (offset > size) offset = size;
-    uint64_t avail = size - offset;
+    /* Dot 19:47: a recording still growing must not make the data
+     * phase longer than the size Explorer was enumerated (o->size);
+     * clamp to the enumerated size so expected == metadata. If the
+     * file shrank, current size wins. */
+    uint64_t limit = size < o->size ? size : o->size;
+    if (offset > limit) offset = limit;
+    uint64_t avail = limit - offset;
     if (max_bytes < avail) avail = max_bytes;
     if (lseek(fd, (off_t)offset, SEEK_SET) < 0) { close(fd); return -1; }
     uint64_t total = 12 + avail;
@@ -563,47 +568,64 @@ static int64_t send_file_data(uint16_t code, uint32_t txn, const Object *o,
     hdr[4] = 2; hdr[5] = 0;
     hdr[6] = code; hdr[7] = code >> 8;
     hdr[8] = txn; hdr[9] = txn >> 8; hdr[10] = txn >> 16; hdr[11] = txn >> 24;
-    uint8_t *chunk = malloc(12 + BULK_CHUNK);
+    uint8_t *chunk = malloc(BULK_CHUNK);
     if (!chunk) { close(fd); return -1; }
     uint64_t left = avail, sent = 0;
+    unsigned writes = 0; size_t max_write = 0;
     g_cancel = false;
-    fprintf(stderr, "cx10-gallery-mtp: send %s offset=%llu bytes=%llu\n",
-            o->name, (unsigned long long)offset,
+    fprintf(stderr, "cx10-gallery-mtp: send op=%04x txn=%u %s offset=%llu "
+            "enumerated=%llu current=%llu expected=%llu\n",
+            code, txn, o->name, (unsigned long long)offset,
+            (unsigned long long)o->size, (unsigned long long)size,
             (unsigned long long)avail);
     bool first = true;
     while (left || first) {
         poll_ep0(0);
         if (g_cancel || g_stop) break;
-        size_t want = left > BULK_CHUNK ? BULK_CHUNK : (size_t)left;
+        /* Dot 19:47: if 8 KiB is a total-write cap, the first write
+         * must include the 12-byte header in the budget: first data
+         * chunk is at most BULK_CHUNK-12, total write <= 8192. */
+        size_t cap = first ? (size_t)(BULK_CHUNK - 12) : (size_t)BULK_CHUNK;
+        size_t want = left > cap ? cap : (size_t)left;
         ssize_t r = want ? read(fd, chunk + (first ? 12 : 0), want) : 0;
         if (r < 0) {
-            fprintf(stderr, "cx10-gallery-mtp: file read failed %s (%s)\n",
-                    o->name, strerror(errno));
+            fprintf(stderr, "cx10-gallery-mtp: file read failed %s (%s) "
+                    "sent=%llu/%llu\n", o->name, strerror(errno),
+                    (unsigned long long)sent, (unsigned long long)avail);
             free(chunk); close(fd); return -1;
         }
-        if (want && r == 0) break; /* file shrank under us */
+        if (want && r == 0) break; /* early EOF: handled below, never OK */
         size_t out_len = (size_t)r;
         if (first) { memcpy(chunk, hdr, 12); out_len += 12; first = false; }
-        /* Header rides with the first data chunk in ONE write (r94
-         * lesson for datasets): a lone 12-byte short packet can be
-         * taken by a strict host as the end of the data phase. */
         if (!write_all(g_out, chunk, out_len)) {
             fprintf(stderr, "cx10-gallery-mtp: bulk write failed %s "
-                    "sent=%llu/%llu (%s)\n", o->name,
+                    "sent=%llu/%llu writes=%u max_write=%zu (%s)\n", o->name,
                     (unsigned long long)sent, (unsigned long long)avail,
-                    strerror(errno));
+                    writes, max_write, strerror(errno));
             free(chunk); close(fd); return -1;
         }
+        writes++; if (out_len > max_write) max_write = out_len;
         sent += (uint64_t)r;
         left -= (uint64_t)r;
         if (r == 0) break;
     }
-    fprintf(stderr, "cx10-gallery-mtp: sent %s %llu bytes cancel=%d\n",
-            o->name, (unsigned long long)sent, g_cancel ? 1 : 0);
+    fprintf(stderr, "cx10-gallery-mtp: sent op=%04x txn=%u %s "
+            "sent=%llu/%llu writes=%u max_write=%zu cancel=%d\n",
+            code, txn, o->name, (unsigned long long)sent,
+            (unsigned long long)avail, writes, max_write,
+            g_cancel ? 1 : 0);
     free(chunk);
     close(fd);
-    /* Unknown-length data phase (file > 4 GiB) ends with a ZLP when it
-     * lands on a packet boundary; known-length phases must not. */
+    if (!g_cancel && sent != avail) {
+        /* Dot 19:47: never answer OK after sending fewer bytes than
+         * the declared container length; the host is still waiting
+         * for the rest, so a response would be eaten as file data.
+         * Abort the session instead (caller returns false). */
+        fprintf(stderr, "cx10-gallery-mtp: short send %s sent=%llu/%llu, "
+                "no OK, aborting session\n", o->name,
+                (unsigned long long)sent, (unsigned long long)avail);
+        return -1;
+    }
     if (len_field == 0xFFFFFFFFu && (total % 512) == 0) {
         ssize_t z = write(g_out, "", 0);
         (void)z;
@@ -686,6 +708,8 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
             int64_t sent = send_file_data(code, txn, o, 0, UINT64_MAX);
             free(b.p);
             if (sent < 0) return false;
+            fprintf(stderr, "cx10-gallery-mtp: response op=%04x txn=%u rc=%04x sent=%lld\n",
+                    code, txn, g_cancel ? RC_TXN_CANCELLED : RC_OK, (long long)sent);
             return send_response(g_cancel ? RC_TXN_CANCELLED : RC_OK, txn, NULL, 0);
         }
         case 0x101B:   /* GetPartialObject: handle, offset, maxBytes */
@@ -699,6 +723,8 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
             free(b.p);
             if (sent < 0) return false;
             resp_par[0] = (uint32_t)sent;
+            fprintf(stderr, "cx10-gallery-mtp: response op=%04x txn=%u rc=%04x sent=%lld\n",
+                    code, txn, g_cancel ? RC_TXN_CANCELLED : RC_OK, (long long)sent);
             return send_response(g_cancel ? RC_TXN_CANCELLED : RC_OK, txn, resp_par, 1);
         }
         case 0x100A: /* GetThumb: none advertised */

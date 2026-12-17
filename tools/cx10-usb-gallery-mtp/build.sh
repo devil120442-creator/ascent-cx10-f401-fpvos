@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the CX10 USB gallery MTP daemon (r99 candidate).
+# Build the CX10 USB gallery MTP daemon (r100 candidate).
 # Host protocol test first, then the aarch64 static binary that
 # goes into the rootfs as /usr/sbin/cx10-gallery-mtp.
 set -e

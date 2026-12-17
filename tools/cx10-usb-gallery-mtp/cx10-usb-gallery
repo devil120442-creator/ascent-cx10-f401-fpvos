@@ -1,14 +1,16 @@
 #!/bin/sh
-# CX10 USB gallery (r99 candidate): switch the USB gadget from
+# CX10 USB gallery (r100 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
 #
+# r100: Dot 19:47 review of r99 (first write 8192+12, small-file
+# 0%, early-EOF OK) fixed in daemon; fresh identity below.
 # r99: r98 hardware (test-v7 log 2026-12-17 19:40 Taipei) finally
 # enumerated PID_0108 WPD and Explorer listed the gallery files,
 # but copying a file out failed. The daemon fix is in
 # cx10-gallery-mtp.c (8 KiB bulk writes, header with first chunk,
 # advertised GetPartialObject/64, copy logging). Script: fresh
-# identity PID 0x0109 / CX10-GALLERY-R99 / bcdDevice 0x0109 so
+# identity PID 0x010A / CX10-GALLERY-R100 / bcdDevice 0x010A so
 # Windows does not reuse the r98 instance, and never overwrite an
 # existing identity backup on ON (Dot 19:28: a second ON could
 # save the unrestored gallery identity as the "original").
@@ -328,9 +330,9 @@ start() {
         { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
           echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
     fi
-    echo 0x0109 > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R99 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
-    echo 0x0109 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x010A > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R100 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x010A > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -356,11 +358,11 @@ start() {
     [ ! -e "$g/configs/c.1/ncm.usb0" ] || { say "verify FAIL: ncm still linked"; ok=0; }
     pid=$(cat "$g/idProduct" 2>/dev/null)
     say "verify: idProduct=$pid class=$(cat "$g/bDeviceClass" 2>/dev/null) product=$(cat "$g/strings/0x409/product" 2>/dev/null) serial=$(cat "$g/strings/0x409/serialnumber" 2>/dev/null) bcdDevice=$(cat "$g/bcdDevice" 2>/dev/null)"
-    case "$pid" in *0109*) ;; *) say "verify FAIL: idProduct not 0x0109"; ok=0 ;; esac
+    case "$pid" in *010A*) ;; *) say "verify FAIL: idProduct not 0x010A"; ok=0 ;; esac
     # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
     # write would silently reuse a cached Windows identity.
-    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R99" ] || { say "verify FAIL: serial not CX10-GALLERY-R99"; ok=0; }
-    case "$(cat "$g/bcdDevice" 2>/dev/null)" in *0109*) ;; *) say "verify FAIL: bcdDevice not 0x0109"; ok=0 ;; esac
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R100" ] || { say "verify FAIL: serial not CX10-GALLERY-R100"; ok=0; }
+    case "$(cat "$g/bcdDevice" 2>/dev/null)" in *010A*) ;; *) say "verify FAIL: bcdDevice not 0x010A"; ok=0 ;; esac
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     udc_state
     if [ "$ok" != 1 ]; then
