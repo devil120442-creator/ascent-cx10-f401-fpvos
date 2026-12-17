@@ -11,7 +11,13 @@ r92 已刷（PC log 2026-12-17 18:07 台北，刷機成功、開機正常），
 SYSTEM > USB 相簿切 ON 後自動切回 OFF（18:09 使用者回報），
 Windows 仍無相簿裝置。自動回 OFF 表示切換腳本 `start()` 回非零
 並已 rollback 回 USB 網路，不是 Windows 枚舉慢。PC 上只有刷機
-log，沒有自動測試 log，所以失敗步驟尚未由 log 證實。
+log，失敗步驟未由 log 證實。之後自動測試 log
+`cx10-usb-gallery-test-20261217-181303.log`（18:13 台北）顯示：
+監看期間切 ON 後 10 秒偵測到 `VID_1D6B&PID_0105`，Windows
+name=MTP 裝置、status=OK、class=WPD——r92 這次枚舉與 WPD
+綁定成功。測試前 SSH 的相簿 log 為空（可能期間重開機清掉
+/run）。檔案總管是否顯示、複製／拒刪、切 OFF 網路恢復仍未
+確認；枚舉成功不等於功能全過（Dot）。
 
 DOT-STATUS 18:06 另指出：GetObjectInfo 欄位錯位（檔名長度在
 byte 56、應在 52；ParentObject 應在 38、AssociationType 在 42、
@@ -69,8 +75,9 @@ FAIL_STEP 直接指出失敗步驟。唯讀，不寫入眼鏡。
 
 ### 測試步驟
 
-1. 先在 r92 雙擊 `cx10-usb-gallery-test-v2.exe`（相簿 OFF 開始，
-   監看期間切 ON 一次），抓 r92 的 FAIL_STEP 與 log 傳回。
+1. 先看 r92 現在檔案總管「本機」是否已有 Ascent Goggles
+   Gallery（log 已證 WPD 枚舉）：複製 MP4 播放、試刪應被拒、
+   切 OFF 確認網路回來。若又自動回 OFF，跑 test-v2 抓 FAIL_STEP。
 2. 刷 r93，確認開機／按鍵／連線正常（USB 相簿預設 OFF）。
 3. 再跑自動測試 v2：OFF 開始，監看 90 秒內切 ON，預期偵測到
    PID_0105，檔案總管出現「Ascent Goggles Gallery」，只有
@@ -87,8 +94,15 @@ OK), but switching SYSTEM > USB gallery ON fell back to OFF by
 itself (user report 18:09) and no gallery device appeared in
 Windows. Falling back to OFF means the switch script's start()
 returned nonzero and rolled back to the USB network; it is not
-slow Windows enumeration. Only the flash log was on the PC, no
-auto-test log, so the failing step is not yet log-proven.
+slow Windows enumeration; the failing step was not log-proven.
+A later auto-test log
+`cx10-usb-gallery-test-20261217-181303.log` (18:13 Taipei) then
+showed PID_0105 appearing 10 s into the watch with status=OK,
+class=WPD: that r92 attempt enumerated and bound the Windows
+MTP driver. The pre-watch gallery log over SSH was empty
+(possibly cleared by a reboot in between). Explorer visibility,
+copy/delete-refusal and OFF network restore are still
+unconfirmed; enumeration is not full function (Dot).
 
 DOT-STATUS (18:06) also flagged: GetObjectInfo fields are shifted
 (filename length at byte 56, should be 52; ParentObject at 38,
@@ -155,8 +169,10 @@ Read-only on the goggles.
 
 ### Test steps
 
-1. On r92 first, run `cx10-usb-gallery-test-v2.exe` (start OFF,
-   toggle ON during the watch) to capture r92's FAIL_STEP/log.
+1. First check Explorer > This PC on r92 for Ascent Goggles
+   Gallery (WPD enumeration is log-proven): copy an MP4, delete
+   must be refused, switch OFF and confirm the network returns.
+   If it falls back to OFF again, run test-v2 for FAIL_STEP.
 2. Flash r93; confirm boot/keys/link (gallery defaults OFF).
 3. Run auto test v2 again: start OFF, switch ON within the 90 s
    watch; expect PID_0105 and "Ascent Goggles Gallery" in
