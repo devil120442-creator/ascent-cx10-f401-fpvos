@@ -53,19 +53,13 @@ TS，不修 Safari fMP4，也不讓裸 `/stream.h265` iPhone app 生出音軌）
   SHA-256
   `72d7220b1cbdd1f8deae0221becac69fe6191427562e32bb0e74a6d6c2c3dd1c`。
   Android 檔直接交付，不放 DUMP（使用者 2026-12-17 指示）。
-- 眼鏡端 r113 目前是**原始碼候選，尚未建置成韌體**：
+- 眼鏡端 r113 **已建置成韌體**（與技巧分數錄製同版，zip `cx10-r113-usb-live-hud.zip` 放 DUMP）：
   `tools/cx10-usb-stream-web/live_hud.hpp`（新）、
   `live_stream.hpp/.cpp`、`ts_mux.hpp`、`ts_mux_host_test.cpp`、
   `patches/r113-usb-live-hud.patch`（`ascent_main.cpp` UI loop
   整合）。基底為 r112（PCR 每幀 + 音訊 PTS bound 不動），
   相簿 daemon/身分 PID `0x0115` 不動。
-- **阻塞原因**：本機 runtime build tree
-  `~/workspace/.fpvos-build` 先前被執行風險檢查標記，依限制
-  不能在其中執行/建置/複製產物；沒有已建立的乾淨建置路徑可
-  產出與 r112 等價的 runtime。因此本次不宣稱有 r113 `.fwu`/
-  安裝器，也不把 Android v13 說成已能顯示 HUD。需要使用者/
-  主代理明確核准使用該 build tree，或提供乾淨 source/build
-  路徑，才能建 r113、打包 zip 放 DUMP 並實機測。
+- 使用者 2026-12-17 核准建置；r113 安裝器 SHA-256 `9fa35f762e32303d8d0b9c471e0c94fd45664a7d703573ef27bbb999fe8f2eeb`，未實機確認。
 
 ## 驗證（host）
 
@@ -80,7 +74,7 @@ TS，不修 Safari fMP4，也不讓裸 `/stream.h265` iPhone app 生出音軌）
   assets 含 `betaflight.kui.gz`。
 - 未實機確認：Pad 5 v13 影音回歸、HUD 繪製/對齊/更新率、
   BF 跟隨/切換、錄影同時、長時間、拔插、佇列/session 是否
-  因 overlay 或 TS PTS 餵幀退步；r113 韌體本身未建置。
+  因 overlay 或 TS PTS 餵幀退步；r113 韌體未實機。
 
 ## 測試步驟
 
@@ -146,16 +140,10 @@ What changed and why:
 Files and status: Android v13 APK (versionCode 13, SHA-256
 `72d7220b1cbdd1f8deae0221becac69fe6191427562e32bb0e74a6d6c2c3dd1c`),
 delivered directly, not in DUMP. The goggles side is an r113
-**source candidate only, not yet built into firmware**
+**built into firmware** (same r113 as trick recording, zip in DUMP)
 (`live_hud.hpp`, `live_stream.*`, `ts_mux.hpp`,
 `patches/r113-usb-live-hud.patch`, on the r112 base, gallery
-PID `0x0115` unchanged). Blocker: the local runtime build tree
-`~/workspace/.fpvos-build` was flagged by an execution-risk
-check and must not be executed/built/copied from under the
-current restriction, and no clean equivalent build route is
-established. Building r113 needs explicit approval to use that
-tree or a clean source/build route; no r113 `.fwu`/installer is
-claimed here.
+PID `0x0115` unchanged). Built after user approval on 2026-12-17; installer SHA-256 `9fa35f762e32303d8d0b9c471e0c94fd45664a7d703573ef27bbb999fe8f2eeb`, not hardware-confirmed.
 
 Host verification: C++ TS muxer test passes (HUD PES/PMT,
 PCR/RAI unchanged), ffprobe sees hevc + aac + bin_data
@@ -164,7 +152,7 @@ PCR/RAI unchanged), ffprobe sees hevc + aac + bin_data
 partial-packet discard); APK signature and badging verified.
 Not hardware-confirmed: Pad 5 v13 regression, HUD drawing/
 alignment/update rate, BF follow/toggle, recording, long play,
-replug, and the r113 firmware itself.
+replug, and r113 on hardware.
 
 Test: install v13 on the Pad 5 with current firmware first
 (video/audio as v12, HUD waiting, no reconnect; fall back to
