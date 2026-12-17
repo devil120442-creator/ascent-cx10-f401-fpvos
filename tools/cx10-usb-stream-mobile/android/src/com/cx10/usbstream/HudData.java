@@ -68,6 +68,22 @@ public final class HudData {
         public final List<ArenaRow> rows = new ArrayList<>();
     }
 
+    /** Trick Score state (packet v2 trailing section, r115). */
+    public static final class Trick {
+        public boolean on, flying, summary, newBest, haveLast, statsPage;
+        public int score, best, tricks;
+        public int comboN, comboMult = 1, comboPoints;
+        public int comboMs = 2500, comboLeftMs;
+        public int lastPoints, lastKind = -1, lastTurns = 1, lastDir = 1;
+        public int lastAgeMs = -1;
+        public String lastName = "";
+        public int bankedPoints, bankedN, bankedMult = 1, scoreBefore;
+        public int bankedAgeMs = -1;
+        public int summaryAgeMs = -1, summaryForMs = 10000;
+        public int endedScore, endedTricks, endedBestCombo;
+        public String bestTrick = "";
+    }
+
     /** One decoded live HUD packet. */
     public static final class Packet {
         public long sequence;
@@ -77,6 +93,7 @@ public final class HudData {
         public boolean osdFresh;
         public boolean bfEnabled; // Betaflight OSD on in the goggles
         public String clock = "";
+        public Trick trick; // null on v1 packets (pre-r115)
         public int[] grid;        // 53x20 glyph codes, or null
 
         public boolean enabled = true, details = true, showStatus = true;
@@ -180,17 +197,22 @@ public final class HudData {
         if (!"CX10HUD1".equals(magic)) {
             throw new IllegalArgumentException("bad HUD magic");
         }
-        if (data[8] != 1) {
+        int version = data[8] & 0xff;
+        if (version != 1 && version != 2) {
             throw new IllegalArgumentException("unsupported HUD version");
         }
         int flags = data[9] & 0xff;
         long hudLen = le(data, 24, 4);
         long gridLen = le(data, 28, 4);
         int clockLen = (int) le(data, 32, 2);
+        // v2: bytes 34-35 = trick section length, section after
+        // the clock text; flags bit3 = trick present.
+        int trickLen = version >= 2 ? (int) le(data, 34, 2) : 0;
         if (hudLen <= 0 || hudLen > 8192
                 || (gridLen != 0 && gridLen != 53 * 20 * 2)
-                || clockLen > 64
-                || 36 + hudLen + gridLen + clockLen != data.length) {
+                || clockLen > 64 || trickLen > 1024
+                || 36 + hudLen + gridLen + clockLen + trickLen
+                        != data.length) {
             throw new IllegalArgumentException("bad HUD lengths");
         }
         Packet p = new Packet();
@@ -217,8 +239,54 @@ public final class HudData {
             } catch (UnsupportedEncodingException e) {
                 p.clock = "";
             }
+            at += clockLen;
+        }
+        if (trickLen > 0 && (flags & 8) != 0) {
+            p.trick = parseTrick(data, at, trickLen);
         }
         return p;
+    }
+
+    private static Trick parseTrick(byte[] data, int off, int len) {
+        Reader r = new Reader(data, off, len);
+        Trick t = new Trick();
+        t.on = r.flag();
+        t.flying = r.flag();
+        t.summary = r.flag();
+        t.newBest = r.flag();
+        t.haveLast = r.flag();
+        t.statsPage = r.flag();
+        t.comboMult = Math.max(1, (int) r.u(1));
+        t.bankedMult = Math.max(1, (int) r.u(1));
+        t.score = (int) r.u(4);
+        t.best = (int) r.u(4);
+        t.tricks = (int) r.u(4);
+        t.comboN = (int) r.u(4);
+        t.comboPoints = (int) r.u(4);
+        t.comboMs = (int) r.u(4);
+        if (t.comboMs <= 0) t.comboMs = 2500;
+        t.comboLeftMs = Math.max(0, (int) r.u(4));
+        t.lastPoints = (int) r.u(4);
+        t.lastKind = (int) r.u(4);
+        t.lastTurns = Math.max(1, (int) r.u(4));
+        t.lastDir = (int) r.u(4);
+        t.lastAgeMs = (int) r.u(4);
+        t.bankedPoints = (int) r.u(4);
+        t.bankedN = (int) r.u(4);
+        t.scoreBefore = (int) r.u(4);
+        t.bankedAgeMs = (int) r.u(4);
+        t.summaryAgeMs = (int) r.u(4);
+        t.summaryForMs = (int) r.u(4);
+        if (t.summaryForMs <= 0) t.summaryForMs = 10000;
+        t.endedScore = (int) r.u(4);
+        t.endedTricks = (int) r.u(4);
+        t.endedBestCombo = (int) r.u(4);
+        t.lastName = r.text();
+        t.bestTrick = r.text();
+        if (!r.done()) {
+            throw new IllegalArgumentException("trailing trick fields");
+        }
+        return t;
     }
 
     private static void decodeHud(Packet p, byte[] data, int off, int len) {

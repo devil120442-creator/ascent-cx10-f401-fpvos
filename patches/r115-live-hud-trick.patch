@@ -1,0 +1,61 @@
+# CX10 r115: Trick Score state in the USB live HUD packet (CX10HUD1 v2).
+# Apply on top of the r113/r114 runtime tree (live HUD block from
+# r113-trick-recording.patch / r113-usb-live-hud.patch), together with:
+#   tools/cx10-usb-stream-web/live_hud.hpp -> dvr/live_hud.hpp
+# Header stays 36 bytes; bytes 34-35 (was reserved) carry the trick
+# section length, flags bit3 marks it present, section follows the
+# clock text. Android v13 rejects v2 packets whole (its length check
+# has no trick term): HUD needs Android v14+, v13 stays on r114-.
+# See docs/updates/UPDATE-2026-12-17-lou-base-r115-live-hud-trick.md
+--- a/app/ascent_main.cpp
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -1477,14 +1477,37 @@
+                     fprintf(stderr,"telemetry snapshot: %s\n",e.what());
+                 }
+             }
+-            // r113: HUD state for the tablet viewer (Android v13),
+-            // ~10 Hz while a /stream.ts viewer is connected.
++            // r113/r115: HUD state for the tablet viewer (Android
++            // v14+ for the trick section), ~10 Hz while a
++            // /stream.ts viewer is connected. hud_v1 carries no
++            // Trick Score state, so it rides as the v2 trick
++            // section; event times become ages in the builder,
++            // like the recording sidecar trick.* fields.
+             if(live_sink.hud_viewer_connected()) {
+                 static uint64_t last_hud_us=0;
+                 static uint32_t hud_seq=0;
+                 if(ui_now-last_hud_us>=100000) {
+                     last_hud_us=ui_now;
+                     try {
++                        const auto& tv=model.backend.tricks;
++                        dvr::LiveHudTrick trick;
++                        trick.on=tv.on;trick.flying=tv.flying;
++                        trick.summary=tv.summary;trick.new_best=tv.new_best;
++                        trick.have_last=tv.have_last;trick.stats_page=tv.stats_page;
++                        trick.combo_mult=tv.combo_mult;trick.banked_mult=tv.banked_mult;
++                        trick.score=tv.score;trick.best=tv.best;trick.tricks=tv.tricks;
++                        trick.combo_n=tv.combo_n;trick.combo_points=tv.combo_points;
++                        trick.last_points=tv.last_points;trick.last_kind=tv.last_kind;
++                        trick.last_turns=tv.last_turns;trick.last_dir=tv.last_dir;
++                        trick.banked_points=tv.banked_points;trick.banked_n=tv.banked_n;
++                        trick.score_before=tv.score_before;
++                        trick.ended_score=tv.ended_score;trick.ended_tricks=tv.ended_tricks;
++                        trick.ended_best_combo=tv.ended_best_combo;
++                        trick.now_ms=tv.now_ms;trick.combo_until_ms=tv.combo_until_ms;
++                        trick.combo_ms=tv.combo_ms;trick.last_ms=tv.last_ms;
++                        trick.banked_ms=tv.banked_ms;trick.summary_ms=tv.summary_ms;
++                        trick.summary_for_ms=tv.summary_for_ms;
++                        trick.last_name=tv.last_name;trick.best_trick=tv.best_trick;
+                         auto packet=dvr::build_live_hud_packet(
+                             ++hud_seq,ui_now,
+                             kestrel_ui::hud_ipc::encode(
+@@ -1492,7 +1515,7 @@
+                             &model.backend.bf_grid,
+                             model.clock_text(std::time(nullptr),ui_now),
+                             model.backend.serial.fresh(ui_now),
+-                            model.bf_osd);
++                            model.bf_osd,&trick);
+                         if(!packet.empty())
+                             live_sink.feed_hud(std::move(packet),ui_now);
+                     } catch(const std::exception& e) {

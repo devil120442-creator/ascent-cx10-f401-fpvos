@@ -240,6 +240,45 @@ public class HudPacketTest {
         demux2.feed(rest, 0, rest.length);
         check("partial hud discarded", hudCount[0] == 0);
 
+        // v2 packet: trick section appended after the clock.
+        check("v1 trick null", p.trick == null);
+        {
+            W t = new W();
+            t.flag(true).flag(true).flag(false).flag(true)
+                    .flag(true).u(0, 1).u(3, 1).u(2, 1);
+            int[] fields = {1234, 2000, 7, 3, 450, 4000, 2500,
+                    300, 4, 2, 1, 120, 900, 5, 334, 800, -1,
+                    10000, 0, 0, 3};
+            for (int f : fields) t.u(f & 0xffffffffL, 4);
+            t.text("BACKFLIP x2").text("TRIPLE");
+            byte[] trick = t.bytes();
+            byte[] v2 = Arrays.copyOf(pkt, pkt.length + trick.length);
+            System.arraycopy(trick, 0, v2, pkt.length, trick.length);
+            v2[8] = 2;                 // version
+            v2[9] |= 8;                // trick present
+            v2[34] = (byte) trick.length;
+            v2[35] = (byte) (trick.length >> 8);
+            HudData.Packet q = HudData.parse(v2, 0);
+            check("v2 trick", q.trick != null && q.trick.on
+                    && q.trick.flying && q.trick.newBest
+                    && q.trick.score == 1234 && q.trick.best == 2000
+                    && q.trick.comboMult == 3
+                    && q.trick.comboLeftMs == 2500
+                    && q.trick.lastPoints == 300
+                    && "BACKFLIP x2".equals(q.trick.lastName)
+                    && "TRIPLE".equals(q.trick.bestTrick)
+                    && q.trick.summaryAgeMs == -1);
+            boolean rejected2 = false;
+            try {
+                byte[] bad = v2.clone();
+                bad[34] = (byte) (trick.length - 1);
+                HudData.parse(bad, 0);
+            } catch (IllegalArgumentException e) {
+                rejected2 = true;
+            }
+            check("v2 bad trick_len rejected", rejected2);
+        }
+
         System.out.println(failures == 0 ? "ALL PASS" : failures + " FAIL");
         if (failures != 0) System.exit(1);
     }

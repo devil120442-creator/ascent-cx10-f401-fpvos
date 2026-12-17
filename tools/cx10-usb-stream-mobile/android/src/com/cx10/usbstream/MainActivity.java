@@ -36,6 +36,8 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.graphics.drawable.GradientDrawable;
+import android.util.TypedValue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -51,7 +53,10 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * CX10 USB live stream viewer for Android, v13 (tablet HUD:
+ * CX10 USB live stream viewer for Android, v14 (canopy-font
+ * perspective HUD matching the goggles, Trick Score drawing
+ * from packet v2/r115, hidden debug panel + auto-hiding
+ * pill controls). v13 (tablet HUD:
  * the goggles send display-ready HUD state as a private-data PES
  * in /stream.ts, PID 0x102, r113 source candidate; this app
  * parses hud_v1 + Betaflight grid + clock and draws canopy/arena
@@ -222,6 +227,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private long lastRenderMs;
     private volatile String lastError = "-";
     private TextView statusView;
+    private TextView pillView;
+    private LinearLayout controlBar;
+    private Button debugButton;
+    private boolean debugVisible;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable hideControls = new Runnable() {
+        @Override public void run() {
+            if (controlBar != null) controlBar.setVisibility(View.GONE);
+        }
+    };
     private Button connectButton;
 
     private volatile boolean running;
@@ -347,58 +362,100 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
+        // v14 UI: a small status pill by default; controls and
+        // the debug panel stay hidden until asked for (tap the
+        // pill for controls, long-press it or use the debug
+        // button in the control bar for the stats panel), so the
+        // picture/HUD are not covered while flying.
         statusView = new TextView(this);
-        statusView.setTextColor(0xffffffff);
-        statusView.setTextSize(14);
-        statusView.setBackgroundColor(0x88000000);
-        statusView.setPadding(24, 16, 24, 16);
+        statusView.setTextColor(0xffe8f4ff);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        statusView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        statusView.setBackground(pillBackground(0xcc06182b, 0x6600e6ff));
+        statusView.setPadding(dp(14), dp(10), dp(14), dp(10));
+        statusView.setVisibility(View.GONE);
         FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        sp.setMargins(dp(14), dp(52), dp(14), dp(14));
         root.addView(statusView, sp);
 
-        connectButton = new Button(this);
-        connectButton.setText("重新連線 Reconnect");
-        connectButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                wantConnect = true;
-                permissionDenied = false;
-                useTs = true; // retry the audio path first
-                tsRetryAfterMs = 0;
-                audioReconnects = 0;
-                restartWorker();
+        pillView = new TextView(this);
+        pillView.setText("● CX10 直播");
+        pillView.setTextColor(0xffffffff);
+        pillView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        pillView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        pillView.setBackground(pillBackground(0xb306182b, 0x8000e6ff));
+        pillView.setPadding(dp(16), dp(8), dp(16), dp(8));
+        pillView.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleControls(); }
+        });
+        pillView.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                setDebugVisible(!debugVisible);
+                return true;
             }
         });
-        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
-        root.addView(connectButton, bp);
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        pp.setMargins(dp(14), dp(12), 0, 0);
+        root.addView(pillView, pp);
 
-        LinearLayout hudButtons = new LinearLayout(this);
-        hudButtons.setOrientation(LinearLayout.HORIZONTAL);
-        hudButton = new Button(this);
-        hudButton.setOnClickListener(new View.OnClickListener() {
+        controlBar = new LinearLayout(this);
+        controlBar.setOrientation(LinearLayout.HORIZONTAL);
+        controlBar.setGravity(Gravity.CENTER_VERTICAL);
+        controlBar.setBackground(pillBackground(0xb306182b, 0x6600e6ff));
+        controlBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        controlBar.setVisibility(View.GONE);
+
+        hudButton = pillButton(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 hudEnabled = !hudEnabled;
                 updateHudButtons();
                 updateHudOverlay();
+                pokeControls();
             }
         });
-        hudButtons.addView(hudButton);
-        bfButton = new Button(this);
-        bfButton.setOnClickListener(new View.OnClickListener() {
+        controlBar.addView(hudButton);
+        bfButton = pillButton(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 bfMode = (bfMode + 1) % 3;
                 updateHudButtons();
                 updateHudOverlay();
+                pokeControls();
             }
         });
-        hudButtons.addView(bfButton);
+        controlBar.addView(bfButton);
+        debugButton = pillButton(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                setDebugVisible(!debugVisible);
+                pokeControls();
+            }
+        });
+        controlBar.addView(debugButton);
+        connectButton = pillButton(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                wantConnect = true;
+                permissionDenied = false;
+                useTs = true;
+                tsRetryAfterMs = 0;
+                audioReconnects = 0;
+                restartWorker();
+                pokeControls();
+            }
+        });
+        connectButton.setText("重新連線");
+        controlBar.addView(connectButton);
+
         FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.START);
-        root.addView(hudButtons, hp);
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        hp.setMargins(0, 0, 0, dp(18));
+        root.addView(controlBar, hp);
         updateHudButtons();
 
         setContentView(root);
@@ -447,6 +504,60 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     // ---- HUD (v13) ---------------------------------------------------------
 
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable pillBackground(int fill, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(dp(999));
+        d.setColor(fill);
+        d.setStroke(Math.max(1, dp(1)), stroke);
+        return d;
+    }
+
+    private Button pillButton(View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setTextColor(0xffffffff);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        b.setAllCaps(false);
+        b.setBackground(pillBackground(0x3300e6ff, 0x6600e6ff));
+        b.setPadding(dp(16), dp(6), dp(16), dp(6));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(listener);
+        return b;
+    }
+
+    private void toggleControls() {
+        if (controlBar.getVisibility() == View.VISIBLE) {
+            controlBar.setVisibility(View.GONE);
+            uiHandler.removeCallbacks(hideControls);
+        } else {
+            controlBar.setVisibility(View.VISIBLE);
+            pokeControls();
+        }
+    }
+
+    private void pokeControls() {
+        uiHandler.removeCallbacks(hideControls);
+        uiHandler.postDelayed(hideControls, 6000);
+    }
+
+    private void setDebugVisible(boolean visible) {
+        debugVisible = visible;
+        statusView.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (visible) statusView.setText(stateLine);
+        updateHudButtons();
+    }
+
     private void updateHudButtons() {
         if (hudButton != null) {
             hudButton.setText(hudEnabled ? "HUD ON" : "HUD OFF");
@@ -454,6 +565,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (bfButton != null) {
             bfButton.setText(bfMode == 0 ? "BF 跟隨眼鏡"
                     : bfMode == 1 ? "BF OFF" : "BF ON");
+        }
+        if (debugButton != null) {
+            debugButton.setText(debugVisible ? "除錯 ON" : "除錯");
         }
     }
 
@@ -1885,7 +1999,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void setStatus(final String text) {
         stateLine = text;
         runOnUiThread(new Runnable() {
-            @Override public void run() { statusView.setText(text); }
+            @Override public void run() {
+                if (debugVisible) statusView.setText(text);
+                String first = text;
+                int nl = first.indexOf('\n');
+                if (nl >= 0) first = first.substring(0, nl);
+                if (first.length() > 42) {
+                    first = first.substring(0, 42) + "…";
+                }
+                pillView.setText("● " + first);
+            }
         });
     }
 }
