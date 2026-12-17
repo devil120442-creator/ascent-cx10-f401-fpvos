@@ -68,10 +68,19 @@ func findPlayer(want string) (string, string) {
 // r83: /stream.ts is MPEG-TS with PTS on both tracks (H.265 + AAC
 // audio), so no fps guessing or measure pass is needed -- the raw
 // /stream.h265 timing problem (player inventing ~25 fps, unbounded
-// queue) does not exist here. Keep only low-latency/no-cache flags.
+// queue) does not exist here.
+// v5 (2026-12-17): r112 hardware report -- PC latency improved but
+// VLC still silent, while the Android viewer on the same TS has
+// sound. The goggles stamp each 128 ms AAC frame at its start
+// (arrival-128 ms), so audio PTS is always ~128 ms behind the PCR
+// clock when the packet is sent. With v4's zero caching VLC treats
+// every audio frame as late and drops it; 300 ms of caching covers
+// one audio frame plus jitter at a small latency cost. VLC also
+// gets a log file so a still-silent run shows whether the audio
+// track was found and why frames were dropped.
 // ffplay -hwaccel needs a value (v3 omitted it and could fail to
 // start; Dot flagged this), "auto" is the portable choice.
-func playerArgs(kind string) []string {
+func playerArgs(kind, vlcLogPath string) []string {
 	if kind == "ffplay" {
 		return []string{"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
 			"-framedrop", "-hwaccel", "auto",
@@ -82,13 +91,18 @@ func playerArgs(kind string) []string {
 		return []string{"--profile=low-latency", "--no-cache",
 			"--hwdec=auto-safe", "--title=CX10 USB Live", streamURL}
 	}
-	// VLC: zero caching, no clock sync/jitter smoothing, hardware decode,
-	// few decoder threads (frame threading adds whole frames of delay).
-	return []string{"--network-caching=0", "--live-caching=0", "--file-caching=0",
+	// VLC: 300 ms caching (v5, see above), no clock sync/jitter
+	// smoothing, hardware decode, few decoder threads (frame
+	// threading adds whole frames of delay).
+	args := []string{"--network-caching=300", "--live-caching=300", "--file-caching=300",
 		"--clock-jitter=0", "--clock-synchro=0",
 		"--drop-late-frames", "--skip-frames",
 		"--avcodec-hw=any", "--avcodec-threads=2",
-		"--no-video-title-show", streamURL}
+		"--no-video-title-show"}
+	if vlcLogPath != "" {
+		args = append(args, "--file-logging", "--logfile="+vlcLogPath, "--verbose=2")
+	}
+	return append(args, streamURL)
 }
 
 func checkServer() bool {
@@ -182,7 +196,16 @@ func main() {
 	}
 
 	logf("MPEG-TS with PTS + AAC audio (needs r83; older firmware has no /stream.ts)")
-	args := playerArgs(kind)
+	vlcLog := ""
+	if kind == "vlc" {
+		dir := "."
+		if exe, err := os.Executable(); err == nil {
+			dir = filepath.Dir(exe)
+		}
+		vlcLog = filepath.Join(dir, "cx10-vlc-"+time.Now().Format("20060102-150405")+".log")
+		logf("vlc log: %s", vlcLog)
+	}
+	args := playerArgs(kind, vlcLog)
 	logf("%s: %s %s", msgLaunching, path, strings.Join(args, " "))
 	cmd := exec.Command(path, args...)
 	if err := cmd.Start(); err != nil {

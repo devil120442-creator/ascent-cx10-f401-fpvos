@@ -3,7 +3,7 @@
 package main
 
 const (
-	msgTitle      = " CX10 USB 直播一鍵開啟 v4 有聲版（r83）"
+	msgTitle      = " CX10 USB 直播一鍵開啟 v5 有聲版（r83，VLC 快取 300ms 修無聲）"
 	msgIntro      = " 前置：r83（有聲需 r83）、眼鏡 USB 資料線接 PC、SYSTEM > USB 直播 ON（預設 OFF）、天空端已連線且眼鏡有畫面。工具自動檢查 192.168.3.1:8080 並用 ffplay/VLC 開正確網址，不用手打、不寫入眼鏡"
 	msgChecking   = "檢查眼鏡直播 server"
 	msgWaiting    = "尚未連上，等待中（確認 USB 線、USB 直播 ON）"

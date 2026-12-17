@@ -16,7 +16,7 @@ func TestStreamURLPort8080(t *testing.T) {
 
 func TestPlayerArgsContainURL(t *testing.T) {
 	for _, kind := range []string{"ffplay", "mpv", "vlc"} {
-		args := playerArgs(kind)
+		args := playerArgs(kind, "")
 		if args[len(args)-1] != streamURL {
 			t.Fatalf("%s args=%v", kind, args)
 		}
@@ -33,33 +33,38 @@ func TestPlayerArgsTSNoFpsGuess(t *testing.T) {
 	// r83 TS carries PTS: no fps hints, no raw-hevc forcing, and
 	// ffplay -hwaccel must carry a value (v3 bug Dot flagged).
 	for _, kind := range []string{"ffplay", "mpv", "vlc"} {
-		args := strings.Join(playerArgs(kind), " ")
+		args := strings.Join(playerArgs(kind, ""), " ")
 		for _, bad := range []string{"framerate", "hevc-fps", "-f hevc", "demuxer-lavf-format"} {
 			if strings.Contains(args, bad) {
 				t.Fatalf("%s args still guess fps: %s", kind, args)
 			}
 		}
 	}
-	ff := strings.Join(playerArgs("ffplay"), " ")
+	ff := strings.Join(playerArgs("ffplay", ""), " ")
 	if !strings.Contains(ff, "-hwaccel auto") {
 		t.Fatalf("ffplay -hwaccel needs a value: %s", ff)
 	}
 }
 
-func TestPlayerArgsLowLatencyV4(t *testing.T) {
-	vlc := strings.Join(playerArgs("vlc"), " ")
-	for _, want := range []string{"--network-caching=0", "--clock-synchro=0", "--avcodec-hw=any"} {
+func TestPlayerArgsLowLatencyV5(t *testing.T) {
+	// v5: 300 ms caching so VLC does not drop the 128 ms AAC frames
+	// whose PTS trails the PCR clock (r112 PC silent, Android fine).
+	vlc := strings.Join(playerArgs("vlc", "C:\\tmp\\vlc.log"), " ")
+	for _, want := range []string{"--network-caching=300", "--live-caching=300", "--clock-synchro=0", "--avcodec-hw=any", "--file-logging", "--logfile=C:\\tmp\\vlc.log"} {
 		if !strings.Contains(vlc, want) {
 			t.Fatalf("vlc args missing %s: %s", want, vlc)
 		}
 	}
-	ff := strings.Join(playerArgs("ffplay"), " ")
+	if strings.Contains(vlc, "caching=0") {
+		t.Fatalf("vlc zero caching drops late audio: %s", vlc)
+	}
+	ff := strings.Join(playerArgs("ffplay", ""), " ")
 	for _, want := range []string{"nobuffer", "-framedrop"} {
 		if !strings.Contains(ff, want) {
 			t.Fatalf("ffplay args missing %s: %s", want, ff)
 		}
 	}
-	mpv := strings.Join(playerArgs("mpv"), " ")
+	mpv := strings.Join(playerArgs("mpv", ""), " ")
 	if !strings.Contains(mpv, "--profile=low-latency") {
 		t.Fatalf("mpv args: %s", mpv)
 	}
