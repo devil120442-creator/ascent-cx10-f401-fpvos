@@ -402,11 +402,6 @@ func paint(hdc, hwnd uintptr) {
 		}
 		return
 	}
-	// Black background first: letterbox bars and any blit failure
-	// stay black, never white.
-	blackBrush, _, _ := pGetStockObject.Call(4) // BLACK_BRUSH
-	pFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), blackBrush)
-
 	fw, fh := win.app.resolution()
 	var pix []byte
 	fresh := win.frame != nil && time.Since(win.frameAt) <= 2*time.Second
@@ -414,19 +409,36 @@ func paint(hdc, hwnd uintptr) {
 		fw, fh, pix = win.frame.w, win.frame.h, win.frame.pix
 	}
 	dx, dy, dw, dh := letterboxRect(cw, ch, fw, fh)
+	// Fill only the letterbox bars black, never the area the
+	// frame is about to cover: v4-v9 blacked the whole client
+	// area before every StretchBlt, and on the N3450 the slow
+	// GDI downscale left that black visible between frames --
+	// the v9 "picture flickers". Bars-only keeps the
+	// never-white guarantee where no frame pixels land.
+	blackBrush, _, _ := pGetStockObject.Call(4) // BLACK_BRUSH
+	fillBar := func(x0, y0, x1, y1 int) {
+		if x1 <= x0 || y1 <= y0 {
+			return
+		}
+		bar := rect{int32(x0), int32(y0), int32(x1), int32(y1)}
+		pFillRect.Call(hdc, uintptr(unsafe.Pointer(&bar)), blackBrush)
+	}
+	fillBar(0, 0, cw, dy)
+	fillBar(0, dy+dh, cw, ch)
+	fillBar(0, dy, dx, dy+dh)
+	fillBar(dx+dw, dy, cw, dy+dh)
 	if pix == nil {
 		pix = make([]byte, fw*fh*4)
 		// Dark grey placeholder until the first frame.
 		for i := 0; i < len(pix); i += 4 {
 			pix[i], pix[i+1], pix[i+2], pix[i+3] = 32, 32, 32, 255
 		}
+		// Under the lock, same sparse-race fix as videoReader.
 		win.app.mu.Lock()
-		overlay := win.app.overlay
-		match := win.app.overlayW == fw && win.app.overlayH == fh
-		win.app.mu.Unlock()
-		if match {
-			compositeBGRA(pix, overlay)
+		if win.app.overlayW == fw && win.app.overlayH == fh {
+			compositeBGRA(pix, win.app.overlay)
 		}
+		win.app.mu.Unlock()
 	}
 	pSetStretchBltMode.Call(hdc, 3) // COLORONCOLOR
 	blitOK := false

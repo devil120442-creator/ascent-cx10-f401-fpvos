@@ -435,6 +435,49 @@ func TestTeeStalled(t *testing.T) {
 	if !teeStalled(teeQueueLimit-100, 101) {
 		t.Fatal("over-limit queue not stalled")
 	}
+	// v10: 2 MiB cap (~0.7 s at 25 Mbps). The v7-v9 8 MiB
+	// queue buffered ~2.7 s of stream behind a decoder that
+	// ran below realtime -- the "huge delay".
+	if teeQueueLimit != 2<<20 {
+		t.Fatalf("teeQueueLimit = %d, want 2 MiB", teeQueueLimit)
+	}
+}
+
+// v10 late-SPS loop: the source size is remembered across
+// sessions, so a session starting native at the remembered
+// size does not restart when the (late) SPS confirms the
+// same size; only a genuinely different size restarts, and
+// restartGen tells the session loop to drop the chunk that
+// carried the new SPS instead of feeding the old decoder.
+func TestRememberedSourceSizeNoRestartLoop(t *testing.T) {
+	a := &app{resMode: resNative, alarms: newHudAlarms(),
+		freeCh: make(chan []byte, 4), restart: make(chan struct{}, 1)}
+	a.onSourceSize(1536, 864) // first ever SPS, pre-roll
+	// Session 2 starts immediately at the remembered size
+	// (decoders running) -- late SPS confirms same size.
+	a.decoding = true
+	a.sessionW, a.sessionH = 1536, 864
+	gen := a.restartGen.Load()
+	a.onSourceSize(1536, 864)
+	select {
+	case <-a.restart:
+		t.Fatal("restart on same-size SPS confirmation (late-SPS loop)")
+	default:
+	}
+	if a.restartGen.Load() != gen {
+		t.Fatal("restartGen bumped on same-size SPS")
+	}
+	// Genuine mode change: restart once, gen bumps so the
+	// triggering chunk is dropped, not mis-sliced.
+	a.onSourceSize(1280, 720)
+	select {
+	case <-a.restart:
+	default:
+		t.Fatal("no restart on genuine source size change")
+	}
+	if a.restartGen.Load() != gen+1 {
+		t.Fatal("restartGen not bumped on size change")
+	}
 }
 
 // Session watchdog integration: a server that accepts but sends
@@ -524,7 +567,7 @@ func TestFFmpegArgsNoNobuffer(t *testing.T) {
 		if strings.Contains(joined, "nobuffer") {
 			t.Fatalf("nobuffer in ffmpeg args: %s", joined)
 		}
-		if !strings.Contains(joined, "-probesize 1000000") ||
+		if !strings.Contains(joined, "-probesize 500000") ||
 			!strings.Contains(joined, "pipe:0") {
 			t.Fatalf("probe bound / pipe input missing: %s", joined)
 		}

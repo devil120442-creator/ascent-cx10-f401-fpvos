@@ -99,6 +99,34 @@ package main
 // reserved_zero_2bits even for single-layer streams, and
 // the scanner rescanned a 4 KiB tail on every TS packet
 // (now incremental, 3-byte start codes supported).
+// v10 fixes "picture flickers, huge delay, no sound" on v9
+// (N3450, native 864p). The three symptoms share one loop:
+// v9 cleared the source size every session, so whenever the
+// SPS arrived later than the 2 s / 2 MiB pre-roll the session
+// started scaled 720p, the late SPS then restarted it at
+// native, the next session cleared the size again and the
+// cycle repeated -- every cycle is a visible reconnect
+// flicker, kills the audio decoder/waveOut before sound
+// establishes, and re-buffers seconds of TS (pre-roll + the
+// 8 MiB tee queue, ~2.7 s at 25 Mbps) so the picture never
+// catches the live edge. Dot's v9 review flagged exactly
+// this late-SPS loop. v10 remembers the last confirmed
+// source size across sessions and starts native immediately
+// (pre-roll only when no size was ever seen; a genuinely
+// different SPS still restarts once, and the chunk that
+// carried it is no longer fed to the old-size decoder,
+// which mis-sliced raw BGRA frames). Paint fills only the
+// letterbox bars instead of blacking the whole client area
+// before every StretchBlt (the black flash between frames
+// on the slow GDI downscale). The tee queue drops 8 MiB ->
+// 2 MiB and probing halves with -max_delay 0 /
+// -flush_packets 1, so worst-case buffered delay is ~0.7 s
+// instead of ~3 s and a decoder that cannot keep up
+// degrades sooner instead of lagging further behind. Audio
+// gets -vn, a deeper tee queue, first-PCM logging and an
+// AUD counter in the status line so "no sound" is
+// diagnosable from the window/log. Overlay compositing now
+// holds the app lock (Dot v7/v9 sparse-buffer race).
 
 import (
 	"archive/zip"
@@ -183,17 +211,23 @@ type app struct {
 	alarmUI    bool // A-key settings panel open
 	flashPh    bool
 
-	frames   atomic.Int64
-	fps      atomic.Int64
-	rxBytes  atomic.Int64 // bytes this session (0 = goggles not sending)
-	lastRx   atomic.Int64 // unixnano of last byte this session
-	lastFrm  atomic.Int64 // unixnano of last decoded frame
-	frameCh  chan *videoFrame
-	freeCh   chan []byte // recycled frame buffers (8.3 MB at 1080p)
-	restart  chan struct{}
-	intended atomic.Bool // session ended by R key, not a failure
-	quit     chan struct{}
-	once     sync.Once
+	frames atomic.Int64
+	fps    atomic.Int64
+	audioB atomic.Int64 // PCM bytes this session (0 = no sound path)
+	// restartGen increments when onSourceSize decides the
+	// running session must restart at a new native size; the
+	// session loop checks it after scanner.feed so the chunk
+	// carrying the new SPS is never fed to the old decoder.
+	restartGen atomic.Int64
+	rxBytes    atomic.Int64 // bytes this session (0 = goggles not sending)
+	lastRx     atomic.Int64 // unixnano of last byte this session
+	lastFrm    atomic.Int64 // unixnano of last decoded frame
+	frameCh    chan *videoFrame
+	freeCh     chan []byte // recycled frame buffers (8.3 MB at 1080p)
+	restart    chan struct{}
+	intended   atomic.Bool // session ended by R key, not a failure
+	quit       chan struct{}
+	once       sync.Once
 }
 
 func (a *app) close() { a.once.Do(func() { close(a.quit) }) }
@@ -295,6 +329,9 @@ func (a *app) onSourceSize(w, h int) {
 	a.dirty = true
 	restart := a.resMode == resNative && a.decoding &&
 		(a.sessionW != w || a.sessionH != h)
+	if restart {
+		a.restartGen.Add(1)
+	}
 	if restart {
 		a.overlay = nil
 		a.pkt = nil
@@ -493,9 +530,10 @@ func (a *app) statusLine() string {
 	if a.decodeHW {
 		dec = "HW"
 	}
-	line := fmt.Sprintf("%s | %s | %s %d fps RX %.1fMB %s | %s%s | %s",
+	line := fmt.Sprintf("%s | %s | %s %d fps RX %.1fMB AUD %.1fMB %s | %s%s | %s",
 		a.status, hud, res, a.fps.Load(),
-		float64(a.rxBytes.Load())/1048576, dec, bf, mute, msgKeys)
+		float64(a.rxBytes.Load())/1048576,
+		float64(a.audioB.Load())/1048576, dec, bf, mute, msgKeys)
 	if a.lastErr != "" {
 		line += " | " + a.lastErr
 	}
@@ -560,7 +598,7 @@ func main() {
 		screenW:  screenW,
 		screenH:  screenH,
 		status:   msgConnecting,
-		frameCh:  make(chan *videoFrame, 2),
+		frameCh:  make(chan *videoFrame, 1),
 		freeCh:   make(chan []byte, 4),
 		restart:  make(chan struct{}, 1),
 		quit:     make(chan struct{}),
@@ -737,13 +775,16 @@ func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, g
 	return hw, mode, fps60, ""
 }
 
-// teeQueueLimit bounds the video tee queue by bytes. At
-// ~25 Mbps, 8 MiB absorbs ~2.5 s of burst / GC / paint hiccup
-// instead of tearing the session down (v6 filled its
-// 128-chunk queue and reconnected); sustained overload still
-// trips it and the loop auto-degrades, so latency stays
-// bounded instead of growing without limit.
-const teeQueueLimit = 8 << 20
+// teeQueueLimit bounds the video tee queue by bytes. v7 set
+// 8 MiB to absorb bursts instead of reconnecting, but at
+// ~25 Mbps that is ~2.7 s of buffered stream: when the
+// decoder runs even slightly below realtime the queue fills
+// and the viewer sits seconds behind the live edge (v9
+// "huge delay") before the stall finally degrades. 2 MiB
+// (~0.7 s) still absorbs GC / paint hiccups, caps the
+// buffered delay, and trips the auto-degrade sooner so a
+// too-heavy size is shed instead of lagging further.
+const teeQueueLimit = 2 << 20
 
 func teeStalled(queued int64, chunkLen int) bool {
 	return queued > 0 && queued+int64(chunkLen) > teeQueueLimit
@@ -789,9 +830,17 @@ func watchdogMessage(reason string) string {
 // Bound probing explicitly instead so startup stays ~1 s.
 // Pure for tests.
 func ffmpegInputArgs() []string {
+	// Probe bounds halved in v10 (1M -> 500k) plus
+	// -max_delay 0: probing is startup latency on every
+	// (re)connect, and the audio decoder must find the AAC
+	// stream quickly or the restart cycle eats all sound.
+	// Host drip test (synthetic 1536x864@120 HEVC+AAC TS
+	// over a pipe): same output bytes as the 1M bounds,
+	// first video frame 0.27 s -> 0.12 s. Still no nobuffer.
 	return []string{"-hide_banner", "-loglevel", "warning",
 		"-fflags", "discardcorrupt", "-flags", "low_delay",
-		"-probesize", "1000000", "-analyzeduration", "1000000"}
+		"-probesize", "500000", "-analyzeduration", "500000",
+		"-max_delay", "0"}
 }
 
 // videoFFmpegArgs: native=true decodes at the source size
@@ -811,14 +860,16 @@ func videoFFmpegArgs(w, h, fps int, hwaccel, native bool) []string {
 			fps, w, h)
 	}
 	return append(args, "-i", "pipe:0",
-		"-map", "0:v:0", "-vf", vf,
+		"-map", "0:v:0", "-an", "-vf", vf,
+		"-flush_packets", "1",
 		"-f", "rawvideo", "pipe:1")
 }
 
 func audioFFmpegArgs() []string {
 	return append(ffmpegInputArgs(), "-i", "pipe:0",
-		"-map", "0:a:0?",
+		"-map", "0:a:0?", "-vn",
 		"-af", "aresample=async=1:first_pts=0",
+		"-flush_packets", "1",
 		"-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1")
 }
 
@@ -834,6 +885,7 @@ type decoderSet struct {
 	vq, aq     chan []byte
 	vQueued    atomic.Int64
 	vPeak      atomic.Int64
+	aqDrops    atomic.Int64
 }
 
 func (a *app) startDecoders(ffmpeg string, hwaccel bool, w, h int, native bool) (*decoderSet, error) {
@@ -878,13 +930,19 @@ func (a *app) startDecoders(ffmpeg string, hwaccel bool, w, h int, native bool) 
 	d.acmd = acmd
 	go a.videoReader(vout, d.done, w, h)
 	d.sink = startAudio(a)
-	go audioReader(aout, d.sink, d.done)
+	go a.audioReader(aout, d.sink, d.done)
 	// Tee queues: bounded by bytes (teeQueueLimit), not chunk
 	// count, so bursts are absorbed instead of reconnecting;
 	// sustained overload trips the bound and the session loop
 	// auto-degrades instead of buffering unbounded latency.
 	d.vq = make(chan []byte, 1024)
-	d.aq = make(chan []byte, 128)
+	// Audio queue deeper than v9's 128 chunks: dropping a TS
+	// chunk for audio only corrupts the AAC PES sequence and
+	// ffmpeg discards audio until it resyncs, which reads as
+	// "no sound" while video plays. 512 chunks absorbs the
+	// audio decoder's probe/startup lag; drops are counted
+	// and logged at session end.
+	d.aq = make(chan []byte, 512)
 	go pipeWriter(vin, d.vq, d.done, func(n int) { d.vQueued.Add(-int64(n)) })
 	go pipeWriter(ain, d.aq, d.done, nil)
 	a.mu.Lock()
@@ -896,8 +954,8 @@ func (a *app) startDecoders(ffmpeg string, hwaccel bool, w, h int, native bool) 
 }
 
 func (d *decoderSet) stop() {
-	logf("video tee queue peak %.1f MiB (limit %d MiB)",
-		float64(d.vPeak.Load())/1048576, teeQueueLimit>>20)
+	logf("video tee queue peak %.1f MiB (limit %d MiB), audio tee drops %d",
+		float64(d.vPeak.Load())/1048576, teeQueueLimit>>20, d.aqDrops.Load())
 	close(d.done)
 	if d.sink != nil {
 		d.sink.Close()
@@ -934,6 +992,7 @@ func (d *decoderSet) enqueue(chunk []byte) bool {
 	default:
 		// Audio decoder lagging: drop for audio only,
 		// it resyncs on the next PES.
+		d.aqDrops.Add(1)
 	}
 	return true
 }
@@ -951,6 +1010,8 @@ const (
 func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.setStatus(msgConnecting)
 	a.rxBytes.Store(0)
+	a.audioB.Store(0)
+	gen0 := a.restartGen.Load()
 	start := time.Now()
 	a.lastRx.Store(0)
 	a.lastFrm.Store(0)
@@ -958,10 +1019,14 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.mu.Lock()
 	a.decoding = false
 	a.sessionW, a.sessionH = 0, 0
-	// Source size is per-session truth: a stale size from a
-	// previous connection (mode changed while disconnected)
-	// must not size this session's native decode.
-	a.srcW, a.srcH = 0, 0
+	// Keep the last confirmed source size across sessions
+	// (v10): v9 cleared it here, so a late SPS restarted
+	// every session (fallback 720p -> SPS -> restart ->
+	// cleared again) -- the flicker / no-sound / huge-delay
+	// loop Dot flagged. A stale size only matters if the
+	// air unit changed mode while disconnected; the first
+	// SPS of this session then differs and restarts once at
+	// the correct size.
 	a.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
@@ -1067,9 +1132,13 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 		}
 		return nil
 	}
-	// Manual modes know their size up front: no pre-roll.
+	// Manual modes and NATIVE with a remembered source size
+	// know their size up front: no pre-roll, decoders (and
+	// sound) start with the first bytes. Pre-roll only when
+	// no SPS was ever seen.
 	a.mu.Lock()
-	manual := a.resMode != resNative
+	_, _, known := a.decodeSizeLocked()
+	manual := a.resMode != resNative || known
 	a.mu.Unlock()
 	if manual {
 		if err := startNow(); err != nil {
@@ -1105,6 +1174,13 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 					}
 				}
 				scanner.feed(chunk)
+				if a.restartGen.Load() != gen0 {
+					// New native size: this chunk belongs
+					// to the next session. Feeding it to
+					// the old-size decoder mis-slices raw
+					// BGRA frames (garbled flicker).
+					return fmt.Errorf("source size changed, restarting at native size")
+				}
 				if dec == nil {
 					preRoll = append(preRoll, chunk...)
 					// Start as soon as THIS session's SPS is
@@ -1184,13 +1260,16 @@ func (a *app) videoReader(r io.Reader, done chan struct{}, w, h int) {
 			a.recycle(pix)
 			return
 		}
+		// Composite under the lock: the sparse backing
+		// arrays rotate in refreshOverlay, and compositing
+		// outside the lock raced the producer wrapping onto
+		// the same slot (Dot v7/v9). Sparse compositing is
+		// short; the lock is never held across I/O here.
 		a.mu.Lock()
-		overlay := a.overlay
-		match := a.overlayW == w && a.overlayH == h
-		a.mu.Unlock()
-		if overlay != nil && match {
-			compositeBGRA(pix, overlay)
+		if a.overlay != nil && a.overlayW == w && a.overlayH == h {
+			compositeBGRA(pix, a.overlay)
 		}
+		a.mu.Unlock()
 		if a.frames.Add(1) == 1 {
 			logf("first decoded frame %dx%d", w, h)
 		}
@@ -1219,11 +1298,14 @@ func (a *app) videoReader(r io.Reader, done chan struct{}, w, h int) {
 	}
 }
 
-func audioReader(r io.Reader, sink audioSink, done chan struct{}) {
+func (a *app) audioReader(r io.Reader, sink audioSink, done chan struct{}) {
 	buf := make([]byte, 19200) // 100 ms of 48 kHz stereo s16le
 	for {
 		n, err := io.ReadFull(r, buf)
 		if n > 0 {
+			if a.audioB.Add(int64(n)) == int64(n) {
+				logf("first audio PCM from decoder")
+			}
 			sink.Write(buf[:n])
 		}
 		if err != nil {
