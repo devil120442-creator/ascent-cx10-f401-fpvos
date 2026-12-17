@@ -1,5 +1,5 @@
 #!/bin/sh
-# CX10 USB gallery (r92 candidate): switch the USB gadget from
+# CX10 USB gallery (r93 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
 #
@@ -15,6 +15,17 @@
 # switch re-enumerates (the known CX10 replug weakness). Any
 # failure rolls back to NCM+ACM and returns nonzero; restore
 # likewise verifies usb0/DHCP/links before claiming success.
+#
+# r92 hardware result (2026-12-17 18:09 Taipei): switching ON
+# fell back to OFF by itself, i.e. start() returned nonzero and
+# rolled back. Prime suspect: the daemon exited when the bulk
+# endpoints reported HUP/ERR around bind/soft-connect (it starts
+# before bind), so verify saw it dead. r93 daemon survives host
+# loss (session reset only, exits on SIGTERM); this script also
+# cleans stale state from a previous attempt before starting,
+# records the failing step in /run/cx10-usb-gallery.fail for the
+# PC test tool, and logs os_desc/soft_connect write results
+# instead of ignoring them (Dot, 18:06).
 #
 # Why MTP-only instead of adding MTP beside NCM+ACM: Windows binds
 # its MTP driver by the MS OS extended-compatibility descriptor;
@@ -37,6 +48,7 @@ marker=/run/cx10-usb-gallery.on
 ready=/run/cx10-usb-gallery.ready
 pidfile=/run/cx10-usb-gallery.pid
 log=/run/cx10-usb-gallery.log
+failfile=/run/cx10-usb-gallery.fail
 daemon=/usr/sbin/cx10-gallery-mtp
 
 say() { echo "cx10-usb-gallery: $*" >> "$log"; echo "cx10-usb-gallery: $*"; }
@@ -66,20 +78,27 @@ bind() { echo 8000000.usb > "$g/UDC"; }
 # for a second, then reconnect. No-op where soft_connect absent.
 soft_reconnect() {
     [ -w "$udc/soft_connect" ] || { say "no soft_connect, skip"; return 0; }
-    echo disconnect > "$udc/soft_connect" 2>>"$log" || true
+    if echo disconnect > "$udc/soft_connect" 2>>"$log"; then
+        say "soft_connect disconnect ok"
+    else
+        say "soft_connect disconnect FAILED"
+    fi
     sleep 1
-    echo connect > "$udc/soft_connect" 2>>"$log" || true
-    say "soft_connect cycled"
+    if echo connect > "$udc/soft_connect" 2>>"$log"; then
+        say "soft_connect connect ok"
+    else
+        say "soft_connect connect FAILED"
+    fi
 }
 
 ensure_os_desc() {
     # S40 sets these at boot for WINNCM; re-assert so the MTP
     # CompatibleID the daemon advertises is actually served.
-    [ -d "$g/os_desc" ] || return 0
-    echo 1 > "$g/os_desc/use" 2>/dev/null || true
-    echo 0xcd > "$g/os_desc/b_vendor_code" 2>/dev/null || true
-    echo MSFT100 > "$g/os_desc/qw_sign" 2>/dev/null || true
-    [ -e "$g/os_desc/c.1" ] || ln -s "$g/configs/c.1" "$g/os_desc/c.1" 2>/dev/null || true
+    [ -d "$g/os_desc" ] || { say "os_desc dir missing"; return 0; }
+    echo 1 > "$g/os_desc/use" 2>>"$log" || say "os_desc use write FAILED"
+    echo 0xcd > "$g/os_desc/b_vendor_code" 2>>"$log" || say "os_desc vendor_code write FAILED"
+    echo MSFT100 > "$g/os_desc/qw_sign" 2>>"$log" || say "os_desc qw_sign write FAILED"
+    [ -e "$g/os_desc/c.1" ] || ln -s "$g/configs/c.1" "$g/os_desc/c.1" 2>>"$log" || say "os_desc c.1 link FAILED"
     say "os_desc use=$(cat "$g/os_desc/use" 2>/dev/null) qw_sign=$(cat "$g/os_desc/qw_sign" 2>/dev/null) vendor=$(cat "$g/os_desc/b_vendor_code" 2>/dev/null)"
 }
 
@@ -133,12 +152,38 @@ restore_network() {
     say "USB network restored (NCM+ACM, verified)"
 }
 
+fail_at() {
+    echo "$1" > "$failfile"
+    say "start failed at $1, rolling back"
+    restore_network || say "rollback also failed; reboot restores USB network"
+    return 1
+}
+
+# Remove leftovers of a previous attempt (dead daemon, stale
+# FunctionFS mount/function/link) so a retry starts clean instead
+# of failing on EEXIST or a half-dead ep0 (r93).
+clean_stale() {
+    rm -f "$g/configs/c.1/ffs.mtp"
+    if [ -s "$pidfile" ]; then
+        kill "$(cat "$pidfile")" 2>/dev/null || true
+        sleep 1
+        kill -9 "$(cat "$pidfile")" 2>/dev/null || true
+        rm -f "$pidfile"
+    fi
+    if mountpoint -q "$ffs_dir" 2>/dev/null; then
+        umount "$ffs_dir" 2>>"$log" || say "stale functionfs umount FAILED"
+    fi
+    rmdir "$g/functions/ffs.mtp" 2>/dev/null || true
+    rm -f "$ready"
+}
+
 start() {
     if [ -e "$marker" ]; then say "already on"; return 0; fi
+    rm -f "$failfile"
     [ -x "$daemon" ] || { say "daemon $daemon missing"; return 1; }
     [ -d "$g" ] || { say "gadget $g missing"; return 1; }
-    mountpoint -q /mnt/sd || { say "no SD card mounted"; return 1; }
-    dir=$(gallery_dir) || { say "no gallery folder on card"; return 1; }
+    grep -q ' /mnt/sd ' /proc/mounts || { echo "no-sd" > "$failfile"; say "no SD card mounted"; return 1; }
+    dir=$(gallery_dir) || { echo "no-gallery-dir" > "$failfile"; say "no gallery folder on card"; return 1; }
     say "starting MTP gallery: $dir (read-only)"
     udc_state
     # Marker first: the replug watchdog skips rebinding while it exists.
@@ -147,33 +192,28 @@ start() {
     # Every step checked; any failure rolls back (r92, Dot).
     if ! step "unbind" unbind; then :; fi
     rm -f "$g/configs/c.1/ncm.usb0" "$g/configs/c.1/acm.usb0"
-    if ! step "mkdir ffs.mtp" mkdir -p "$g/functions/ffs.mtp" "$ffs_dir"; then
-        say "start failed at mkdir ffs.mtp, rolling back"
-        restore_network || say "rollback also failed; reboot restores USB network"
-        return 1
+    clean_stale
+    modprobe usb_f_fs 2>>"$log" || say "modprobe usb_f_fs failed (builtin?)"
+    mkdir -p "$ffs_dir" || { fail_at "mkdir-ffs-dir"; return 1; }
+    if ! step "mkdir ffs.mtp" mkdir "$g/functions/ffs.mtp"; then
+        fail_at "mkdir-ffs.mtp"; return 1
     fi
-    if ! mountpoint -q "$ffs_dir"; then
-        if ! step "mount functionfs" mount -t functionfs mtp "$ffs_dir"; then
-            say "start failed at functionfs mount, rolling back"
-            restore_network || say "rollback also failed; reboot restores USB network"
-            return 1
-        fi
+    if ! step "mount functionfs" mount -t functionfs mtp "$ffs_dir"; then
+        fail_at "mount-functionfs"; return 1
     fi
+    say "ffs dir: $(ls "$ffs_dir" 2>/dev/null | tr '\n' ' ')"
     "$daemon" --gallery "$dir" --ffs "$ffs_dir" --ready "$ready" >>"$log" 2>&1 &
     echo $! > "$pidfile"
     say "daemon pid $(cat "$pidfile")"
     i=0
     while [ ! -e "$ready" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
     if [ ! -e "$ready" ] || ! kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        say "FAIL: daemon not ready (ready=$([ -e "$ready" ] && echo yes || echo no), see daemon log above), rolling back"
-        restore_network || say "rollback also failed; reboot restores USB network"
-        return 1
+        say "FAIL: daemon not ready (ready=$([ -e "$ready" ] && echo yes || echo no), see daemon log above)"
+        fail_at "daemon-ready"; return 1
     fi
     say "ok: daemon ready"
     if ! step "link ffs.mtp into config" ln -s "$g/functions/ffs.mtp" "$g/configs/c.1/ffs.mtp"; then
-        say "start failed at link, rolling back"
-        restore_network || say "rollback also failed; reboot restores USB network"
-        return 1
+        fail_at "link-ffs.mtp"; return 1
     fi
     echo 0x0105 > "$g/idProduct" || say "FAIL: idProduct write"
     echo 0x00 > "$g/bDeviceClass" || true
@@ -182,12 +222,18 @@ start() {
     echo "Ascent Goggles Gallery" > "$g/strings/0x409/product" || true
     ensure_os_desc
     if ! step "bind MTP gadget" bind; then
-        say "start failed at bind, rolling back"
-        restore_network || say "rollback also failed; reboot restores USB network"
-        return 1
+        fail_at "bind"; return 1
     fi
     soft_reconnect
-    sleep 2
+    # Give a plugged-in host time to configure; log the state so
+    # "bound but host never configured" is distinguishable from
+    # "configured but Windows did not show it" (Dot).
+    i=0
+    while [ "$i" -lt 5 ]; do
+        [ "$(cat "$udc/state" 2>/dev/null)" = "configured" ] && break
+        sleep 1; i=$((i + 1))
+    done
+    udc_state
     # Verify by reading the gadget state back.
     ok=1
     [ "$(cat "$g/UDC" 2>/dev/null)" = "8000000.usb" ] || { say "verify FAIL: UDC not bound"; ok=0; }
@@ -199,9 +245,7 @@ start() {
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     udc_state
     if [ "$ok" != 1 ]; then
-        say "start verification failed, rolling back"
-        restore_network || say "rollback also failed; reboot restores USB network"
-        return 1
+        fail_at "verify"; return 1
     fi
     say "MTP gallery up (verified bound; USB network is down until OFF)"
     return 0

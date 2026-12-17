@@ -1,4 +1,4 @@
-// cx10-usb-gallery-test: one-click auto test for the r91/r92 USB
+// cx10-usb-gallery-test v2: one-click auto test for the r93 USB
 // gallery (MTP) switch. r91 was flashed and switched ON but no
 // device appeared in Windows Explorer (2026-12-17). This tool
 // splits the failure without manual Device Manager digging:
@@ -7,7 +7,11 @@
 //   2. SSH (gallery OFF) fetch of /run/cx10-usb-gallery.log plus
 //      gadget state, with sentinel + re-read on truncation.
 //   3. 90 s PnP watch while the user toggles USB gallery ON,
-//      detecting whether PID_0105 ever enumerates.
+//      detecting whether PID_0105 ever enumerates. r92 fell back
+//      to OFF by itself (start failed and rolled back), so after
+//      the watch it SSHes again: if the switch rolled back, the
+//      network is back and /run/cx10-usb-gallery.fail names the
+//      failing step.
 // Read-only on the goggles; one log beside the exe to send back.
 package main
 
@@ -100,6 +104,7 @@ func verdict(devs []pnpDevice, sawMTP bool) string {
 
 const sshCmd = `echo MODEL=$(cat /sys/firmware/devicetree/base/model 2>/dev/null); ` +
 	`echo MARKER=$([ -e /run/cx10-usb-gallery.on ] && echo on || echo off); ` +
+	`echo FAIL_STEP=$(cat /run/cx10-usb-gallery.fail 2>/dev/null); ` +
 	`echo UDC=$(cat /sys/kernel/config/usb_gadget/fpvos/UDC 2>/dev/null); ` +
 	`echo IDPRODUCT=$(cat /sys/kernel/config/usb_gadget/fpvos/idProduct 2>/dev/null); ` +
 	`echo CLASS=$(cat /sys/kernel/config/usb_gadget/fpvos/bDeviceClass 2>/dev/null); ` +
@@ -157,7 +162,7 @@ func main() {
 
 	exe, _ := os.Executable()
 	logPath := filepath.Join(filepath.Dir(exe),
-		"cx10-usb-gallery-test-"+time.Now().Format("20060102-150405")+".log")
+		"cx10-usb-gallery-test-v2-"+time.Now().Format("20060102-150405")+".log")
 	lf, err := os.Create(logPath)
 	if err != nil {
 		lf = os.Stdout
@@ -217,6 +222,13 @@ func main() {
 		for _, d := range devs {
 			say("  %s  name=%q status=%s class=%s", d.InstanceID, d.Name, d.Status, d.Class)
 		}
+	}
+	say("")
+	say("%s", msgPhaseSSH2)
+	if sshOut, err := fetchSSH(*host); err != nil {
+		say(msgSSHFail, err)
+	} else {
+		say("%s", strings.TrimRight(sshOut, "\n"))
 	}
 	say("")
 	say("== %s", msgVerdict)

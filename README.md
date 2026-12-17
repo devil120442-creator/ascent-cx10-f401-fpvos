@@ -209,4 +209,5 @@ PC 工具中英雙版：主要工具（install-lou-base、radio-switch）原始�
 - 2026-12-17 斷電仍錄影與連不上是否相關：[查核+監看 v2](docs/updates/UPDATE-2026-12-17-recording-after-poweroff-nolink.md)（錄影不停是設計、程式碼上不擋連線；等實機 log）
 - 2026-12-17 監看 v3 依 Dot 建議修判讀：[v3](docs/updates/UPDATE-2026-12-17-nolink-watch-v3.md)（跨 SSH 斷線仍判重開並印 boot ID、同檔才算錄影變大、只算監看後新 log 事件、事件時間軸對照拔電時刻；v2 不要再用，未實機確認）
 - 2026-12-17 lou-base r91 候選 USB 相簿：[r91](docs/updates/UPDATE-2026-12-17-lou-base-r91-usb-gallery.md)（SYSTEM > USB 相簿預設 OFF；ON 後 gadget 切 MTP-only，PC 檔案總管僅讀相簿錄影資料夾，不能寫入或刪除，看不到 SD 卡其他內容，USB 網路暫停，OFF／重開機恢復；daemon 原始碼 tools/cx10-usb-gallery-mtp，host 協定測試通過，未實機確認，異常退 r90/r89/r67）
+- 2026-12-17 lou-base r93 候選 USB 相簿自動回 OFF 修復：[r93](docs/updates/UPDATE-2026-12-17-lou-base-r93-usb-gallery-autoff.md)（r92 切 ON 自動回 OFF=start 失敗 rollback；daemon 主機消失不再退出、GetObjectInfo 欄位修正、stale 清理、失敗步驟記錄，附自動測試 v2 抓 FAIL_STEP，未實機確認，異常退 r92/r90/r67）
 - 2026-12-17 lou-base r92 候選 USB 相簿枚舉修復：[r92](docs/updates/UPDATE-2026-12-17-lou-base-r92-usb-gallery-fix.md)（r91 已刷已開但 Windows 無相簿裝置；逐步檢查+狀態讀回驗證+soft_connect 強制重枚舉，daemon 端點對齊 Android MTP，附 PC 自動測試工具查 PnP/SSH log/90 秒枚舉監看，未實機確認，異常退 r91/r90/r67）

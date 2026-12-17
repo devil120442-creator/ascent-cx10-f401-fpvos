@@ -1,5 +1,5 @@
-/* CX10 USB gallery MTP responder (r92 candidate; r91 did not
- * enumerate on Windows, see UPDATE-2026-12-17-lou-base-r92).
+/* CX10 USB gallery MTP responder (r93 candidate; r91/r92 did
+ * not stay ON on Windows, see UPDATE-2026-12-17-lou-base-r93).
  *
  * Exposes ONLY the gallery (recordings) folder, read-only, as an MTP
  * device over FunctionFS (the lou-base kernel has
@@ -334,7 +334,7 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r91");
+    buf_str(b, "fpvOS r93");
     buf_str(b, "CX10-GALLERY");
 }
 static void storage_info(Buf *b) {
@@ -360,18 +360,17 @@ static void object_info(Buf *b, const Object *o) {
     buf_u16(b, o->format);
     buf_u16(b, 0x0001);         /* ProtectionStatus: read-only */
     buf_u32(b, o->size > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)o->size);
-    buf_u16(b, o->is_folder ? 0x0001 : 0); /* AssociationType: generic folder */
-    buf_u32(b, 0);              /* AssociationDesc */
-    buf_u32(b, 0);              /* ThumbFormat */
+    buf_u16(b, 0);              /* ThumbFormat (16-bit, PTP ObjectInfo) */
     buf_u32(b, 0);              /* ThumbCompressedSize */
     buf_u32(b, 0);              /* ThumbPixWidth */
     buf_u32(b, 0);              /* ThumbPixHeight */
     buf_u32(b, 0);              /* ImagePixWidth */
     buf_u32(b, 0);              /* ImagePixHeight */
     buf_u32(b, 0);              /* ImageBitDepth */
-    buf_u32(b, o->is_folder ? 0 : FOLDER_HANDLE); /* ParentObject */
-    buf_u16(b, 0);              /* AssociationType (again, per spec) */
-    buf_u32(b, 0);              /* SequenceNumber */
+    buf_u32(b, o->is_folder ? 0 : FOLDER_HANDLE); /* ParentObject @38 */
+    buf_u16(b, o->is_folder ? 0x0001 : 0); /* AssociationType @42 */
+    buf_u32(b, 0);              /* AssociationDesc @44 */
+    buf_u32(b, 0);              /* SequenceNumber @48; filename @52 */
     buf_str(b, o->name);
     buf_str(b, date);
     buf_str(b, date);
@@ -619,6 +618,14 @@ static bool handle_op(uint16_t code, uint32_t txn, const uint32_t *par, int npar
 
 static bool serve(void) {
     while (!g_stop) {
+        /* r93: the daemon starts before the gadget is bound and the
+         * script soft-disconnects/reconnects after bind to force
+         * re-enumeration. Both make the bulk endpoints report
+         * HUP/ERR or reads fail before any host session exists.
+         * r91/r92 exited on that, so the script's verify saw a dead
+         * daemon, rolled back, and the menu fell back to OFF.
+         * Stay alive until SIGTERM; a lost host only resets the
+         * session. (HOST_TEST keeps EOF = exit for the test child.) */
         struct pollfd pfds[2] = {
             { .fd = g_in, .events = POLLIN },
             { .fd = g_ep0, .events = POLLIN },
@@ -628,26 +635,69 @@ static bool serve(void) {
         if (r < 0) { if (errno == EINTR) continue; return false; }
         if (nfds == 2 && (pfds[1].revents & POLLIN)) poll_ep0(0);
         if (!(pfds[0].revents & POLLIN)) {
-            if (pfds[0].revents & (POLLHUP | POLLERR)) return true; /* host gone */
+            if (pfds[0].revents & (POLLHUP | POLLERR)) {
+#ifdef HOST_TEST
+                return true;
+#else
+                if (g_session_open)
+                    fprintf(stderr, "cx10-gallery-mtp: host gone, session reset\n");
+                g_session_open = false;
+                poll_ep0(200);
+                continue;
+#endif
+            }
             continue;
         }
         uint8_t hdr[12];
-        if (!read_all(g_in, hdr, 12)) return true;
+        if (!read_all(g_in, hdr, 12)) {
+#ifdef HOST_TEST
+            return true;
+#else
+            fprintf(stderr, "cx10-gallery-mtp: bulk read failed (%s), session reset\n",
+                    strerror(errno));
+            g_session_open = false;
+            poll_ep0(200);
+            continue;
+#endif
+        }
         uint32_t total = rd32(hdr);
         uint16_t type = rd16(hdr + 4);
         uint16_t code = rd16(hdr + 6);
         uint32_t txn = rd32(hdr + 8);
         if (type != 1 || total < 12 || total > 32) {
-            fprintf(stderr, "cx10-gallery-mtp: bad container type=%u len=%u\n", type, total);
+            fprintf(stderr, "cx10-gallery-mtp: bad container type=%u len=%u, session reset\n", type, total);
+#ifdef HOST_TEST
             return true;
+#else
+            g_session_open = false;
+            poll_ep0(200);
+            continue;
+#endif
         }
         uint32_t par[5] = {0};
         int npar = (int)((total - 12) / 4);
         if (npar > 5) npar = 5;
         uint8_t pbuf[20];
-        if (total > 12 && !read_all(g_in, pbuf, total - 12)) return true;
+        if (total > 12 && !read_all(g_in, pbuf, total - 12)) {
+#ifdef HOST_TEST
+            return true;
+#else
+            g_session_open = false;
+            poll_ep0(200);
+            continue;
+#endif
+        }
         for (int i = 0; i < npar; i++) par[i] = rd32(pbuf + i * 4);
-        if (!handle_op(code, txn, par, npar)) return true;
+        if (!handle_op(code, txn, par, npar)) {
+#ifdef HOST_TEST
+            return true;
+#else
+            fprintf(stderr, "cx10-gallery-mtp: transport failed on op %04x, session reset\n", code);
+            g_session_open = false;
+            poll_ep0(200);
+            continue;
+#endif
+        }
     }
     return true;
 }
@@ -715,6 +765,7 @@ static bool write_descriptors(int ep0) {
     os_desc[7] = 4; os_desc[8] = 0;            /* wIndex: ext compat */
     os_desc[9] = 1;                            /* bCount */
     os_desc[11] = 0;                           /* bFirstInterfaceNumber */
+    os_desc[12] = 1;                           /* Reserved1 (spec: 1) */
     memcpy(os_desc + 13, "MTP", 3);            /* CompatibleID */
     /* SubCompatibleID + Reserved stay zero. */
 
@@ -774,12 +825,15 @@ int main(int argc, char **argv) {
     if (!write_descriptors(g_ep0)) { perror("write descriptors"); return 1; }
     fprintf(stderr, "cx10-gallery-mtp: descriptors written\n");
     snprintf(path, sizeof path, "%s/ep1", ffs_dir);
-    g_out = open(path, O_WRONLY | O_CLOEXEC);
+    g_out = open(path, O_RDWR | O_CLOEXEC);
+    if (g_out < 0) perror("open ep1 (bulk IN)");
     snprintf(path, sizeof path, "%s/ep2", ffs_dir);
-    g_in = open(path, O_RDONLY | O_CLOEXEC);
+    g_in = open(path, O_RDWR | O_CLOEXEC);
+    if (g_in < 0) perror("open ep2 (bulk OUT)");
     snprintf(path, sizeof path, "%s/ep3", ffs_dir);
-    int ep_int = open(path, O_WRONLY | O_CLOEXEC);
-    if (g_in < 0 || g_out < 0 || ep_int < 0) { perror("open endpoints"); return 1; }
+    int ep_int = open(path, O_RDWR | O_CLOEXEC);
+    if (ep_int < 0) perror("open ep3 (interrupt IN)");
+    if (g_in < 0 || g_out < 0 || ep_int < 0) return 1;
     fprintf(stderr, "cx10-gallery-mtp: endpoints open in=%d out=%d int=%d\n",
             g_in, g_out, ep_int);
     scan_gallery();
@@ -931,6 +985,24 @@ int main(void) {
     type = test_recv(&code, &pl, &plen);
     CHECK(code == RC_ACCESS_DENIED, "send object info refused, stream in sync");
     free(pl);
+
+    /* GetObjectInfo layout (Dot): ParentObject @38, AssociationType
+     * @42, filename string length @52. */
+    test_send(0x1008, 11, &mp4_handle, 1);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen > 52 && rd32(pl + 38) == FOLDER_HANDLE &&
+          rd16(pl + 42) == 0 && pl[52] == strlen("fpvOS_0001.mp4") + 1,
+          "object info offsets parent/assoc/filename");
+    free(pl);
+    type = test_recv(&code, &pl, &plen); free(pl);
+    uint32_t folder[] = {FOLDER_HANDLE};
+    test_send(0x1008, 12, folder, 1);
+    type = test_recv(&code, &pl, &plen);
+    CHECK(type == 2 && plen > 52 && rd32(pl + 38) == 0 &&
+          rd16(pl + 42) == 1 && pl[52] == strlen("Gallery") + 1,
+          "folder object info association=1");
+    free(pl);
+    type = test_recv(&code, &pl, &plen); free(pl);
 
     uint32_t bogus[] = {9999};
     test_send(0x1008, 9, bogus, 1); /* GetObjectInfo bad handle */
