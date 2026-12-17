@@ -10,14 +10,28 @@ package main
 // v2 defaults to 1080p60; R drops back to 720p60 for weak PCs
 // (the N3450 laptop panel is 1366x768, where a 1080 frame is only
 // downscaled by GDI and buys no picture quality).
+// v3 fixes "no picture": the HTTP request had no timeout or
+// cancel, so a connection the goggles accepted but never fed
+// (USB Live rolled back OFF, or the single viewer slot taken)
+// blocked Body.Read forever -- static grey window, no reconnect,
+// and the hardware-decode fallback never ran because it only
+// triggered when a session ended. Now every session has dial /
+// header timeouts, a cancel, and a first-frame/idle watchdog;
+// bytes-but-no-frames escalates HW decode -> software -> 720p,
+// ffmpeg stderr goes to the log, and the status line shows RX
+// bytes + decode mode + the last error so the failure stage is
+// visible in the window instead of a blank picture.
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"context"
 	_ "embed"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -59,9 +73,11 @@ type app struct {
 	overlay  []sparsePixel
 	overlayW int
 	overlayH int
-	res1080  bool      // true: 1920x1080, false: 1280x720
-	body     io.Closer // current session HTTP body, closed to restart
+	res1080  bool               // true: 1920x1080, false: 1280x720
+	cancel   context.CancelFunc // cancels current session (R key / quit)
 	status   string
+	lastErr  string
+	decodeHW bool
 	hudOn    bool
 	bfMode   int // 0 follow goggles, 1 off, 2 on
 	muted    bool
@@ -73,6 +89,9 @@ type app struct {
 
 	frames   atomic.Int64
 	fps      atomic.Int64
+	rxBytes  atomic.Int64 // bytes this session (0 = goggles not sending)
+	lastRx   atomic.Int64 // unixnano of last byte this session
+	lastFrm  atomic.Int64 // unixnano of last decoded frame
 	frameCh  chan *videoFrame
 	freeCh   chan []byte // recycled frame buffers (8.3 MB at 1080p)
 	restart  chan struct{}
@@ -100,8 +119,10 @@ func (a *app) toggleResolution() {
 	a.mu.Lock()
 	a.res1080 = !a.res1080
 	a.overlay = nil
+	a.pkt = nil
+	a.pending = nil
 	a.dirty = true
-	body := a.body
+	cancel := a.cancel
 	w, h := frameW2, frameH2
 	if a.res1080 {
 		w, h = frameW, frameH
@@ -113,8 +134,8 @@ func (a *app) toggleResolution() {
 	case a.restart <- struct{}{}:
 	default:
 	}
-	if body != nil {
-		body.Close()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -231,7 +252,17 @@ func (a *app) statusLine() string {
 	if a.res1080 {
 		res = "1920x1080"
 	}
-	return fmt.Sprintf("%s | %s | %s %d fps | %s%s | %s", a.status, hud, res, a.fps.Load(), bf, mute, msgKeys)
+	dec := "SW"
+	if a.decodeHW {
+		dec = "HW"
+	}
+	line := fmt.Sprintf("%s | %s | %s %d fps RX %.1fMB %s | %s%s | %s",
+		a.status, hud, res, a.fps.Load(),
+		float64(a.rxBytes.Load())/1048576, dec, bf, mute, msgKeys)
+	if a.lastErr != "" {
+		line += " | " + a.lastErr
+	}
+	return line
 }
 
 var logMu sync.Mutex
@@ -263,6 +294,12 @@ func main() {
 	if err != nil {
 		logf("ffmpeg: %v", err)
 		os.Exit(1)
+	}
+	logf("ffmpeg: %s", ffmpeg)
+	if out, err := exec.Command(ffmpeg, "-version").Output(); err == nil {
+		logf("%s", bytes.SplitN(out, []byte("\n"), 2)[0])
+	} else {
+		logf("ffmpeg -version failed: %v (stale/corrupt ffmpeg?)", err)
 	}
 	if *flagRes != 1080 && *flagRes != 720 {
 		logf("-res must be 1080 or 720, got %d", *flagRes)
@@ -329,20 +366,46 @@ func (a *app) sessionLoop(ffmpeg string) {
 		default:
 		}
 		framesBefore := a.frames.Load()
+		a.mu.Lock()
+		a.decodeHW = hwaccel
+		a.mu.Unlock()
 		err := a.session(ffmpeg, hwaccel)
 		select {
 		case <-a.quit:
 			return
 		default:
 		}
-		if hwaccel && !a.intended.Load() && a.frames.Load() == framesBefore {
-			// Hardware decode may be unavailable on this PC;
-			// retry in software instead of looping on failure.
-			hwaccel = false
-			logf("no frames with hwaccel; retrying software decode")
+		gotFrames := a.frames.Load() > framesBefore
+		if !a.intended.Load() {
+			// Bytes flowing but no decoded frame = decoder stage
+			// is stuck (hwaccel surface / scale chain on this PC):
+			// escalate HW -> software -> 720p instead of looping
+			// on a blank window. No bytes at all = goggles not
+			// sending (USB Live OFF / viewer slot taken); changing
+			// the decoder cannot help, just reconnect and say so.
+			var action string
+			a.mu.Lock()
+			hwaccel, a.res1080, action = escalate(hwaccel, a.res1080,
+				a.rxBytes.Load(), gotFrames)
+			if action != "" {
+				a.overlay = nil
+				a.dirty = true
+			}
+			a.mu.Unlock()
+			if action != "" {
+				logf("no frames despite %d RX bytes; %s",
+					a.rxBytes.Load(), action)
+			}
+		}
+		if err != nil {
+			a.mu.Lock()
+			a.lastErr = err.Error()
+			a.dirty = true
+			a.mu.Unlock()
 		}
 		a.setStatus(msgReconnecting)
-		logf("session ended: %v; reconnecting", err)
+		logf("session ended: %v (RX %d bytes, frames +%d); reconnecting",
+			err, a.rxBytes.Load(), a.frames.Load()-framesBefore)
 		delay := 2 * time.Second
 		if a.intended.Swap(false) {
 			delay = 200 * time.Millisecond // R key: reconnect at once
@@ -356,36 +419,136 @@ func (a *app) sessionLoop(ffmpeg string) {
 	}
 }
 
+// escalate decides the next decode attempt after a session that
+// received bytes but produced no frame. Pure for tests.
+func escalate(hw, res1080 bool, rxBytes int64, gotFrames bool) (bool, bool, string) {
+	if gotFrames || rxBytes < 256*1024 {
+		return hw, res1080, ""
+	}
+	if hw {
+		return false, res1080, "retrying software decode"
+	}
+	if res1080 {
+		return false, false, "dropping to 1280x720"
+	}
+	return hw, res1080, ""
+}
+
+// watchdogReason classifies a stuck session. Pure for tests.
+// nodata: goggles accepted but sent nothing (USB Live OFF or the
+// single viewer slot is taken). noframe: bytes flow, decoder
+// produces nothing. stalled: frames stopped mid-stream.
+func watchdogReason(now, start, lastRx, lastFrame time.Time, frames int64) string {
+	if lastRx.IsZero() || now.Sub(lastRx) > 4*time.Second {
+		if now.Sub(start) > 4*time.Second {
+			return "nodata"
+		}
+		return ""
+	}
+	if frames == 0 && now.Sub(start) > 6*time.Second {
+		return "noframe"
+	}
+	if frames > 0 && !lastFrame.IsZero() && now.Sub(lastFrame) > 5*time.Second {
+		return "stalled"
+	}
+	return ""
+}
+
+func watchdogMessage(reason string) string {
+	switch reason {
+	case "nodata":
+		return msgNoData
+	case "noframe":
+		return msgNoFrame
+	case "stalled":
+		return msgStalled
+	}
+	return reason
+}
+
 // session runs one connection: HTTP TS in, ffmpeg video+audio out.
 func (a *app) session(ffmpeg string, hwaccel bool) error {
 	a.setStatus(msgConnecting)
-	client := &http.Client{}
-	req, err := http.NewRequest("GET", *flagURL, nil)
+	a.rxBytes.Store(0)
+	start := time.Now()
+	a.lastRx.Store(0)
+	a.lastFrm.Store(0)
+	framesBefore := a.frames.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	a.mu.Lock()
+	a.cancel = cancel
+	a.mu.Unlock()
+	defer func() {
+		cancel()
+		a.mu.Lock()
+		a.cancel = nil
+		a.mu.Unlock()
+	}()
+	// Watchdog: a session that yields no bytes / no frames must
+	// end so the loop can reconnect or escalate the decoder,
+	// instead of blocking in Body.Read on a blank window.
+	var reason atomic.Value // string
+	go func() {
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-t.C:
+				var lastRx, lastFrm time.Time
+				if v := a.lastRx.Load(); v != 0 {
+					lastRx = time.Unix(0, v)
+				}
+				if v := a.lastFrm.Load(); v != 0 {
+					lastFrm = time.Unix(0, v)
+				}
+				if r := watchdogReason(now, start, lastRx, lastFrm,
+					a.frames.Load()-framesBefore); r != "" {
+					reason.Store(r)
+					logf("watchdog: %s (RX %d bytes, frames +%d)",
+						r, a.rxBytes.Load(), a.frames.Load()-framesBefore)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	fail := func(err error) error {
+		if r, ok := reason.Load().(string); ok && r != "" {
+			return fmt.Errorf("%s", watchdogMessage(r))
+		}
+		return err
+	}
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 2 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 3 * time.Second,
+		DisableKeepAlives:     true,
+	}
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequestWithContext(ctx, "GET", *flagURL, nil)
 	if err != nil {
 		return err
 	}
+	logf("connecting %s (decode %s)", *flagURL,
+		map[bool]string{true: "HW", false: "SW"}[hwaccel])
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return fail(fmt.Errorf("HTTP %d", resp.StatusCode))
 	}
 	a.mu.Lock()
-	a.body = resp.Body
+	a.lastErr = ""
+	a.dirty = true
 	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		if a.body == resp.Body {
-			a.body = nil
-		}
-		a.mu.Unlock()
-	}()
 	a.setStatus(msgLive)
 	w, h := a.resolution()
 
-	videoArgs := []string{"-hide_banner", "-loglevel", "error",
+	videoArgs := []string{"-hide_banner", "-loglevel", "warning",
 		"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay"}
 	if hwaccel {
 		videoArgs = append(videoArgs, "-hwaccel", "auto")
@@ -394,7 +557,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 		"-map", "0:v:0",
 		"-vf", fmt.Sprintf("fps=60,scale=%d:%d:flags=bilinear,format=bgra", w, h),
 		"-f", "rawvideo", "pipe:1")
-	audioArgs := []string{"-hide_banner", "-loglevel", "error",
+	audioArgs := []string{"-hide_banner", "-loglevel", "warning",
 		"-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
 		"-i", "pipe:0",
 		"-map", "0:a:0?",
@@ -420,6 +583,14 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 	aout, err := acmd.StdoutPipe()
 	if err != nil {
 		return err
+	}
+	// ffmpeg stderr was discarded before v3, so a decoder that
+	// failed at startup left no trace. Log it (capped per session).
+	if verr, err := vcmd.StderrPipe(); err == nil {
+		go logFFmpegStderr("ffmpeg-video", verr)
+	}
+	if aerr, err := acmd.StderrPipe(); err == nil {
+		go logFFmpegStderr("ffmpeg-audio", aerr)
 	}
 	if err := vcmd.Start(); err != nil {
 		return err
@@ -455,6 +626,10 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 		}
 		n, rerr := resp.Body.Read(tmp)
 		if n > 0 {
+			if a.rxBytes.Add(int64(n)) == int64(n) {
+				logf("first bytes from goggles")
+			}
+			a.lastRx.Store(time.Now().UnixNano())
 			buf = append(buf, tmp[:n]...)
 			whole := len(buf) / 188 * 188
 			if whole > 0 {
@@ -472,7 +647,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 				select {
 				case vq <- chunk:
 				default:
-					return fmt.Errorf("video decoder stalled")
+					return fail(fmt.Errorf("video decoder stalled"))
 				}
 				select {
 				case aq <- chunk:
@@ -484,7 +659,21 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 		}
 		if rerr != nil {
 			scanner.flush()
-			return rerr
+			return fail(rerr)
+		}
+	}
+}
+
+func logFFmpegStderr(tag string, r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 65536), 65536)
+	n := 0
+	for sc.Scan() {
+		n++
+		if n <= 50 {
+			logf("%s: %s", tag, sc.Text())
+		} else if n == 51 {
+			logf("%s: (further lines suppressed)", tag)
 		}
 	}
 }
@@ -517,7 +706,10 @@ func (a *app) videoReader(r io.Reader, done chan struct{}, w, h int) {
 		if overlay != nil && match {
 			compositeBGRA(pix, overlay)
 		}
-		a.frames.Add(1)
+		if a.frames.Add(1) == 1 {
+			logf("first decoded frame %dx%d", w, h)
+		}
+		a.lastFrm.Store(time.Now().UnixNano())
 		frame := &videoFrame{pix: pix, w: w, h: h}
 		select {
 		case a.frameCh <- frame:

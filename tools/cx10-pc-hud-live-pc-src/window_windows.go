@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -118,6 +119,8 @@ type winState struct {
 	app        *app
 	hwnd       uintptr
 	frame      *videoFrame
+	frameAt    time.Time
+	lastPaint  time.Time
 	fullscreen bool
 	savedStyle uintptr
 	savedRect  rect
@@ -203,13 +206,16 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 					win.app.recycle(win.frame.pix)
 				}
 				win.frame = f
+				win.frameAt = time.Now()
 				got = true
 			default:
 				goto pulled
 			}
 		}
 	pulled:
-		if got {
+		stale := win.frame == nil || time.Since(win.frameAt) > 2*time.Second
+		if got || (stale && time.Since(win.lastPaint) > 500*time.Millisecond) {
+			win.lastPaint = time.Now()
 			pInvalidateRect.Call(hwnd, 0, 0)
 		}
 		return 0
@@ -265,7 +271,7 @@ func paint(hdc, hwnd uintptr) {
 	}
 	fw, fh := win.app.resolution()
 	var pix []byte
-	if win.frame != nil {
+	if win.frame != nil && time.Since(win.frameAt) <= 2*time.Second {
 		fw, fh, pix = win.frame.w, win.frame.h, win.frame.pix
 	}
 	// Letterbox 16:9.

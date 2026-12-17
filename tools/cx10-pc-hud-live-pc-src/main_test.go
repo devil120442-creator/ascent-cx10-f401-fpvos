@@ -3,7 +3,12 @@ package main
 import (
 	"encoding/binary"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"strings"
 	"testing"
+	"time"
 )
 
 // encodeHudCurrent builds a minimal current-layout hud_v1 payload.
@@ -277,5 +282,128 @@ func TestParseHudPacketV2TrickSection(t *testing.T) {
 	// Truncated trick section is still rejected.
 	if _, err := parseHudPacket(p[:len(p)-1], 0); err == nil {
 		t.Fatal("truncated v2 packet accepted")
+	}
+}
+
+func TestWatchdogReason(t *testing.T) {
+	start := time.Unix(1000, 0)
+	// Accepted but nothing sent: nodata after 4 s, not before.
+	if r := watchdogReason(start.Add(3*time.Second), start,
+		time.Time{}, time.Time{}, 0); r != "" {
+		t.Fatalf("early nodata: %q", r)
+	}
+	if r := watchdogReason(start.Add(5*time.Second), start,
+		time.Time{}, time.Time{}, 0); r != "nodata" {
+		t.Fatalf("want nodata, got %q", r)
+	}
+	// Bytes flowing, no frame after 6 s: noframe.
+	rx := start.Add(6500 * time.Millisecond)
+	if r := watchdogReason(start.Add(7*time.Second), start, rx,
+		time.Time{}, 0); r != "noframe" {
+		t.Fatalf("want noframe, got %q", r)
+	}
+	// Frames then stall >5 s.
+	frm := start.Add(2 * time.Second)
+	if r := watchdogReason(start.Add(8*time.Second), start, rx, frm, 10); r != "stalled" {
+		t.Fatalf("want stalled, got %q", r)
+	}
+	// Healthy.
+	if r := watchdogReason(start.Add(3*time.Second), start,
+		start.Add(3*time.Second), start.Add(3*time.Second), 100); r != "" {
+		t.Fatalf("healthy flagged: %q", r)
+	}
+}
+
+func TestEscalate(t *testing.T) {
+	// No bytes: decoder change cannot help.
+	if hw, res, act := escalate(true, true, 0, false); !hw || !res || act != "" {
+		t.Fatalf("nodata escalated: %v %v %q", hw, res, act)
+	}
+	// Bytes, no frames: HW -> SW -> 720 -> stop.
+	hw, res, act := escalate(true, true, 1<<20, false)
+	if hw || !res || act == "" {
+		t.Fatalf("hw->sw: %v %v %q", hw, res, act)
+	}
+	hw, res, act = escalate(hw, res, 1<<20, false)
+	if hw || res || act == "" {
+		t.Fatalf("1080->720: %v %v %q", hw, res, act)
+	}
+	if _, _, act = escalate(false, false, 1<<20, false); act != "" {
+		t.Fatalf("escalated past 720 SW: %q", act)
+	}
+	// Frames arrived: keep mode.
+	if hw, _, act := escalate(true, true, 1<<20, true); !hw || act != "" {
+		t.Fatalf("healthy escalated: %v %q", hw, act)
+	}
+}
+
+// Session watchdog integration: a server that accepts but sends
+// nothing (goggles USB Live OFF / viewer slot taken) must end the
+// session with nodata instead of blocking in Body.Read forever --
+// the v2 "no picture" failure. Garbage bytes with no decodable
+// frame must end with noframe so the loop can escalate the decoder.
+func TestSessionWatchdog(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("no host ffmpeg")
+	}
+	newApp := func() *app {
+		return &app{
+			hudOn:   true,
+			res1080: false,
+			frameCh: make(chan *videoFrame, 2),
+			freeCh:  make(chan []byte, 4),
+			restart: make(chan struct{}, 1),
+			quit:    make(chan struct{}),
+		}
+	}
+	run := func(handler http.HandlerFunc) (error, time.Duration) {
+		srv := httptest.NewServer(handler)
+		defer srv.Close()
+		old := *flagURL
+		*flagURL = srv.URL + "/stream.ts"
+		defer func() { *flagURL = old }()
+		start := time.Now()
+		err := newApp().session("ffmpeg", false)
+		return err, time.Since(start)
+	}
+
+	err, took := run(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	if err == nil || !strings.Contains(err.Error(), msgNoData) {
+		t.Fatalf("nodata session err = %v", err)
+	}
+	if took > 8*time.Second {
+		t.Fatalf("nodata took %v", took)
+	}
+
+	nullPkt := make([]byte, 188)
+	for i := range nullPkt {
+		nullPkt[i] = 0xff
+	}
+	nullPkt[0], nullPkt[1], nullPkt[2], nullPkt[3] = 0x47, 0x1f, 0xff, 0x10
+	err, took = run(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+			if _, e := w.Write(nullPkt); e != nil {
+				return
+			}
+			fl.Flush()
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), msgNoFrame) {
+		t.Fatalf("noframe session err = %v", err)
+	}
+	if took > 10*time.Second {
+		t.Fatalf("noframe took %v", took)
 	}
 }

@@ -14,4 +14,7 @@ const (
 	msgBFOn         = "BF ON"
 	msgMuted        = "靜音"
 	msgKeys         = "H HUD / B BF / R 解析度 / M 靜音 / F 全螢幕 / Q 離開"
+	msgNoData       = "無資料：確認眼鏡 USB 直播 ON、關閉其他播放器"
+	msgNoFrame      = "有資料無畫面：自動切換解碼方式"
+	msgStalled      = "畫面停滯：重新連線"
 )
