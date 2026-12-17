@@ -1,4 +1,4 @@
-// cx10-usb-gallery-test v4: one-click auto test for the r94 USB
+// cx10-usb-gallery-test v5: one-click auto test for the r96 USB
 // gallery (MTP) switch. r91 was flashed and switched ON but no
 // device appeared in Windows Explorer (2026-12-17). This tool
 // splits the failure without manual Device Manager digging:
@@ -112,8 +112,11 @@ func verdict(devs []pnpDevice, sawMTP bool) string {
 // queryPnPDetail dumps problem code / driver / service for every
 // 1d6b device: status=OK class=WPD with no Explorer entry (r93/r94)
 // needs the problem code and driver binding, not just presence.
+// v5 (Dot): PresentOnly, and called again while gallery is ON --
+// the v4 detail ran before the ON watch, so its 0105/0106 rows
+// were history, not the live driver state.
 func queryPnPDetail() string {
-	script := `Get-PnpDevice | Where-Object { $_.InstanceId -match 'VID_1D6B' } | ForEach-Object { $d=$_; "== $($d.InstanceId) name=$($d.FriendlyName) status=$($d.Status) class=$($d.Class) present=$($d.Present)"; Get-PnpDeviceProperty -InstanceId $d.InstanceId -ErrorAction SilentlyContinue | Where-Object { $_.KeyName -match 'ProblemCode|ProblemStatus|Driver|Service|Manufacturer|BusReportedDeviceDesc|DeviceDesc|LocationInfo|ContainerId' } | ForEach-Object { "   $($_.KeyName) = $($_.Data)" } }`
+	script := `Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_1D6B' } | ForEach-Object { $d=$_; "== $($d.InstanceId) name=$($d.FriendlyName) status=$($d.Status) class=$($d.Class) present=$($d.Present)"; Get-PnpDeviceProperty -InstanceId $d.InstanceId -ErrorAction SilentlyContinue | Where-Object { $_.KeyName -match 'ProblemCode|ProblemStatus|Driver|Service|Manufacturer|BusReportedDeviceDesc|DeviceDesc|LocationInfo|ContainerId' } | ForEach-Object { "   $($_.KeyName) = $($_.Data)" } }`
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -183,7 +186,7 @@ func main() {
 
 	exe, _ := os.Executable()
 	logPath := filepath.Join(filepath.Dir(exe),
-		"cx10-usb-gallery-test-v4-"+time.Now().Format("20060102-150405")+".log")
+		"cx10-usb-gallery-test-v5-"+time.Now().Format("20060102-150405")+".log")
 	lf, err := os.Create(logPath)
 	if err != nil {
 		lf = os.Stdout
@@ -234,6 +237,10 @@ func main() {
 			say(msgWatchFound, time.Since(start).Round(time.Second))
 			for _, d := range devs {
 				say("  %s  name=%q status=%s class=%s", d.InstanceID, d.Name, d.Status, d.Class)
+			}
+			say("%s", msgPhasePnPOn)
+			if detail := queryPnPDetail(); detail != "" {
+				say("%s", detail)
 			}
 		}
 	}

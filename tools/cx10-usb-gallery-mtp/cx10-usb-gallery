@@ -1,9 +1,10 @@
 #!/bin/sh
-# CX10 USB gallery (r95 candidate): switch the USB gadget from
+# CX10 USB gallery (r96 candidate): switch the USB gadget from
 # NCM+ACM (USB network / SSH / live stream) to MTP-only, exposing
 # ONLY the gallery (recordings) folder read-only, and back.
 #
-# r91 was flashed and switched ON but no device appeared in
+# r96: daemon GetDeviceStatus/ext-prop fixes only; script unchanged
+# from r95 apart from this header. r91 was flashed and switched ON but no device appeared in
 # Windows Explorer. Its start() ran every step in one { } group
 # and only the final bind decided success (Dot flagged this
 # before the hardware test), so a failed FunctionFS mount /

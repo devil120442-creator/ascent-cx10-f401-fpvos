@@ -248,6 +248,41 @@ static bool read_all(int fd, void *buf, size_t n) {
 static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t rd16(const uint8_t *p) { return p[0] | p[1] << 8; }
 
+/* PTP GetDeviceStatus reply: u16 wLength + u16 code, no params
+ * (Android f_mtp.c). r91-r95 put the code first and zero-padded
+ * to wLength; Windows sent 0x67 then never sent GetDeviceInfo
+ * (Dot, 2026-12-17 18:53). */
+static size_t device_status_reply(uint8_t out[4]) {
+    out[0] = 4; out[1] = 0;
+    out[2] = RC_OK & 0xFF; out[3] = RC_OK >> 8;
+    return 4;
+}
+/* MS OS extended-properties descriptor (wIndex 5) advertising
+ * DeviceInterfaceGUID. FunctionFS takes the property name/value
+ * as ASCII and the kernel converts to UTF-16 for the wire
+ * (Android adbd usb_linux_client.c); r95 sent UTF-16LE with
+ * doubled lengths, so the GUID Windows saw was garbled. */
+static void build_ms_os_ext_prop(Buf *prop) {
+    static const char guid_name[] = "DeviceInterfaceGUID";
+    static const char guid_val[] = "{6AC27878-A6FA-4155-BA85-F98F491D4F33}";
+    buf_u8(prop, 0);                  /* interface */
+    buf_u32(prop, 0);                 /* dwLength, patched below */
+    buf_u16(prop, 1);                 /* bcdVersion */
+    buf_u16(prop, 5);                 /* wIndex: ext properties */
+    buf_u16(prop, 1);                 /* wCount */
+    size_t prop_start = prop->len;
+    buf_u32(prop, 0);                 /* dwSize, patched below */
+    buf_u32(prop, 1);                 /* dwPropertyDataType: REG_SZ */
+    buf_u16(prop, (uint16_t)sizeof guid_name); /* ASCII incl. NUL */
+    buf_put(prop, guid_name, sizeof guid_name);
+    buf_u32(prop, (uint32_t)sizeof guid_val);  /* ASCII incl. NUL */
+    buf_put(prop, guid_val, sizeof guid_val);
+    uint32_t prop_size = (uint32_t)(prop->len - prop_start);
+    memcpy(prop->p + prop_start, &prop_size, 4);
+    uint32_t prop_total = (uint32_t)prop->len;
+    memcpy(prop->p + 1, &prop_total, 4);
+}
+
 #ifndef HOST_TEST
 static void handle_setup(const struct usb_ctrlrequest *s);
 static void poll_ep0(int timeout_ms) {
@@ -352,8 +387,8 @@ static void device_info(Buf *b) {
     buf_u16_array(b, play, 4);
     buf_str(b, "Caddx");
     buf_str(b, "Ascent Goggles CX10");
-    buf_str(b, "fpvOS r95");
-    buf_str(b, "CX10-GALLERY-R95"); /* fresh serial: r91-r94 shared one, Windows may cache the failed WPD instance */
+    buf_str(b, "fpvOS r96");
+    buf_str(b, "CX10-GALLERY-R96"); /* DeviceInfo serial only (not the USB descriptor serial) */
 }
 static void storage_info(Buf *b) {
     struct statvfs vfs;
@@ -798,11 +833,12 @@ static void handle_setup(const struct usb_ctrlrequest *s) {
         }
         if (s->bRequest == 0x67) { /* GetDeviceStatus */
             uint16_t want = le16toh(s->wLength);
-            uint8_t buf[64] = {0};
-            buf[0] = RC_OK & 0xFF; buf[1] = RC_OK >> 8;
-            if (want > sizeof buf) want = sizeof buf;
-            if (want < 2) want = 2;
-            ssize_t r = write(g_ep0, buf, want); (void)r;
+            uint8_t buf[4];
+            size_t n = device_status_reply(buf);
+            if (want < n) n = want;
+            ssize_t r = write(g_ep0, buf, n);
+            fprintf(stderr, "cx10-gallery-mtp: GetDeviceStatus reply "
+                    "%zu bytes write=%zd errno=%d\n", n, r, r < 0 ? errno : 0);
             return;
         }
     }
@@ -850,32 +886,9 @@ static bool write_descriptors(int ep0) {
      * Explorer showed no device. The WPD shell namespace keys off
      * the portable-device interface GUID; uMTP-Responder (known
      * to show in Explorer) advertises it, we only sent the
-     * extended-compatibility descriptor. Add it (r95). */
-    static const char guid_name[] = "DeviceInterfaceGUID";
-    static const char guid_val[] = "{6AC27878-A6FA-4155-BA85-F98F491D4F33}";
+     * extended-compatibility descriptor. Added r95, ASCII-fixed r96. */
     Buf prop = {0};
-    buf_u8(&prop, 0);                 /* interface */
-    buf_u32(&prop, 0);                /* dwLength, patched below */
-    buf_u16(&prop, 1);                /* bcdVersion */
-    buf_u16(&prop, 5);                /* wIndex: ext properties */
-    buf_u16(&prop, 1);                /* wCount */
-    size_t prop_start = prop.len;
-    buf_u32(&prop, 0);                /* dwSize, patched below */
-    buf_u32(&prop, 1);                /* dwPropertyDataType: REG_SZ */
-    buf_u16(&prop, (uint16_t)((strlen(guid_name) + 1) * 2));
-    for (const char *c = guid_name; ; c++) {
-        buf_u16(&prop, (uint8_t)*c);
-        if (!*c) break;
-    }
-    buf_u32(&prop, (uint32_t)((strlen(guid_val) + 1) * 2));
-    for (const char *c = guid_val; ; c++) {
-        buf_u16(&prop, (uint8_t)*c);
-        if (!*c) break;
-    }
-    uint32_t prop_size = (uint32_t)(prop.len - prop_start);
-    memcpy(prop.p + prop_start, &prop_size, 4);
-    uint32_t prop_total = (uint32_t)prop.len;
-    memcpy(prop.p + 1, &prop_total, 4);
+    build_ms_os_ext_prop(&prop);
 
     Buf b = {0};
     buf_u32(&b, FUNCTIONFS_DESCRIPTORS_MAGIC_V2);
@@ -1022,6 +1035,18 @@ int main(void) {
     f = fopen(path, "w"); fputs("jpg", f); fclose(f);
     snprintf(path, sizeof path, "%s/link.mp4", dir);
     symlink("/etc/passwd", path);
+
+    { uint8_t st[4]; size_t sn = device_status_reply(st);
+      CHECK(sn == 4 && st[0] == 4 && st[1] == 0 && st[2] == 0x01 && st[3] == 0x20,
+            "GetDeviceStatus reply 04 00 01 20"); }
+    { Buf pr = {0}; build_ms_os_ext_prop(&pr);
+      CHECK(pr.len == 11 + 73 && rd32(pr.p + 1) == pr.len &&
+            rd32(pr.p + 11) == 73 && rd16(pr.p + 11 + 8) == 20 &&
+            memcmp(pr.p + 11 + 10, "DeviceInterfaceGUID", 20) == 0 &&
+            rd32(pr.p + 11 + 30) == 39 &&
+            memcmp(pr.p + 11 + 34, "{6AC27878-A6FA-4155-BA85-F98F491D4F33}", 39) == 0,
+            "MS OS ext-prop ASCII name/value lengths");
+      free(pr.p); }
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); return 1; }
