@@ -1,4 +1,4 @@
-/* CX10 USB gallery mass-storage responder (r109 candidate:
+/* CX10 USB gallery mass-storage responder (r110 candidate:
  * r108 hardware (user 2026-12-17 21:34 Taipei): replug fixed,
  * Xiaomi Pad 5 still shows no disk. MBR was not (the only)
  * cause. Next Android-specific variable: cluster geometry.
@@ -11,8 +11,8 @@
  * ops, READ LBA) so a Pad attempt log distinguishes not
  * enumerated / MBR not read / partition not read / read but
  * not mounted (Dot 21:28: do not blind-change partition
- * format again). Identity PID 0x0113 / CX10-GALLERY-R109 /
- * bcdDevice 0x0109 (valid BCD). Candidate, not hardware-
+ * format again). Identity PID 0x0114 / CX10-GALLERY-R110 /
+ * bcdDevice 0x0110 (valid BCD). Candidate, not hardware-
  * confirmed; fall back r108 (replug fixed) / r107 / r102.
  * r108 candidate:
  * r107 hardware (user 2026-12-17 21:21 Taipei): iPhone and
@@ -238,19 +238,29 @@ static int cmp_name(const void *a, const void *b) {
     return strcmp(((const FileEnt *)a)->name, ((const FileEnt *)b)->name);
 }
 static void make_alias(FileEnt *f, int idx) {
+    /* r110: the 8.3 alias MUST be unique. The old scheme took
+     * 6 chars of "fpvOS_..." plus "~<idx>" truncated to the
+     * remaining 2 chars, so 223 recordings collapsed to 9
+     * aliases (FPVOS_~1 x111). Windows/iOS browse by LFN and
+     * tolerate it; Android vold runs fsck_msdos first, which
+     * treats duplicate short names as directory corruption,
+     * tries to repair, gets DATA PROTECT, and vold marks the
+     * volume unmountable (Pad 5: enumerated, read capacity +
+     * ~1000 CBWs of FAT, no disk). Two name chars + '~' +
+     * zero-padded index is unique for MAX_FILES (4096). */
     memset(f->alias, ' ', 11);
     const char *dot = strrchr(f->name, '.');
     size_t blen = dot ? (size_t)(dot - f->name) : strlen(f->name);
     int o = 0;
-    for (size_t i = 0; i < blen && o < 6; i++) {
+    for (size_t i = 0; i < blen && o < 2; i++) {
         char c = f->name[i];
         if (isalnum((uint8_t)c) || c == '_' || c == '-')
             f->alias[o++] = toupper((uint8_t)c);
     }
-    if (o == 0) f->alias[o++] = 'F';
-    char tail[8];
-    snprintf(tail, sizeof tail, "~%d", idx + 1);
-    memcpy(f->alias + o, tail, strlen(tail) < (size_t)(8 - o) ? strlen(tail) : (size_t)(8 - o));
+    while (o < 2) f->alias[o++] = 'F';
+    char tail[16];
+    snprintf(tail, sizeof tail, "~%05d", (idx + 1) % 100000);
+    memcpy(f->alias + 2, tail, 6);
     if (dot) {
         int e = 0;
         for (const char *p = dot + 1; *p && e < 3; p++)
@@ -365,7 +375,7 @@ static bool build_volume(void) {
     }
     uint32_t used = next - 2;
     /* FAT32 needs >= 65525 clusters or hosts call it FAT16. */
-    g_total_clusters = used + 16;
+    g_total_clusters = used + 1024; /* r110: not near-full (was +16) */
     if (g_total_clusters < 65525) g_total_clusters = 65525;
     g_free_clusters = g_total_clusters - used;
     g_fat_sectors = (uint32_t)(((uint64_t)(g_total_clusters + 2) * 4 + SECTOR - 1) / SECTOR);
@@ -491,6 +501,14 @@ static bool read_sector(uint32_t lba, uint8_t *out) {
     lba -= PART_START;                    /* partition-relative */
     if (lba == 0 || lba == 6) { boot_sector(out); return true; }
     if (lba == 1 || lba == 7) { fsinfo_sector(out); return true; }
+    if (lba == 2 || lba == 8) {
+        /* r110: conventional FAT32 reserved signature sector
+         * (mkfs.fat writes it; ours was zeros). */
+        put32(out + 0, 0x41615252u);
+        put32(out + 484, 0x61417272u);
+        put32(out + 508, 0xAA550000u);
+        return true;
+    }
     if (lba < RESERVED) return true;
     uint32_t fat_start = RESERVED;
     uint32_t data_start = RESERVED + NFATS * g_fat_sectors;
@@ -606,7 +624,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
                 *residue = xfer - n;
                 return 0;
             } else if (cb[2] == 0x80) {
-                const char *serial = "CX10-GALLERY-R109";
+                const char *serial = "CX10-GALLERY-R110";
                 size_t sl = strlen(serial);
                 buf[3] = (uint8_t)sl;
                 memcpy(buf + 4, serial, sl);
@@ -619,7 +637,7 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             } else if (cb[2] == 0x83) {
                 buf[3] = 20;
                 buf[4] = 0x02; buf[5] = 0x01; buf[7] = 16;
-                memcpy(buf + 8, "CX10-GALLERY-R109", 16);
+                memcpy(buf + 8, "CX10-GALLERY-R110", 16);
                 uint32_t n = 24;
                 if (n > alloc) n = alloc;
                 if (n > xfer) n = xfer;
@@ -742,6 +760,8 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             buf[4] = 0x08; buf[5] = 18;
             n = 24;
         } else if (page != 0) {
+            fprintf(stderr, "cx10-gallery-msc: MODE SENSE(6) unsupported page=%02x subpage=%02x alloc=%u\n",
+                    page, cb[3], alloc);
             set_sense(0x05, 0x24, 0);
             return 1;
         }
@@ -764,6 +784,8 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
             buf[8] = 0x08; buf[9] = 18;
             n = 28;
         } else if (page != 0) {
+            fprintf(stderr, "cx10-gallery-msc: MODE SENSE(10) unsupported page=%02x subpage=%02x alloc=%u\n",
+                    page, cb[3], alloc);
             set_sense(0x05, 0x24, 0);
             return 1;
         }
@@ -829,6 +851,17 @@ static int handle_scsi(const uint8_t *cb, uint32_t xfer, bool dir_in, uint32_t *
 }
 
 static unsigned g_cbw_count = 0;
+/* r110 (Dot 21:40): per-host session diagnostics. The first
+ * 200 CBWs are logged per ENABLE session (not per daemon
+ * lifetime, so a Pad attempt after a Windows session is not
+ * sampled away), each line carries session + monotonic time. */
+static _Atomic unsigned g_session = 0;
+static _Atomic int g_log_budget = 200;
+static double mono_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
 static bool serve_one(const uint8_t *cbw) {
     if (get32(cbw) != 0x43425355u) { /* "USBC" */
         fprintf(stderr, "cx10-gallery-msc: bad CBW signature %08x\n", get32(cbw));
@@ -848,16 +881,17 @@ static bool serve_one(const uint8_t *cbw) {
      * that, sample READs. */
     static unsigned read_count = 0;
     if (cbw[15] == 0x28) read_count++;
-    bool log_cbw = g_cbw_count <= 200 || cbw[15] != 0x28 ||
+    int budget = atomic_fetch_sub(&g_log_budget, 1);
+    bool log_cbw = budget > 0 || cbw[15] != 0x28 ||
                    (read_count % 1000) == 0;
     if (log_cbw) {
         if (cbw[15] == 0x28 || cbw[15] == 0x2A)
-            fprintf(stderr, "cx10-gallery-msc: CBW #%u op=%02x lba=%u blocks=%u xfer=%u dir=%s tag=%u\n",
-                    g_cbw_count, cbw[15], be32(cbw + 17), be16(cbw + 22),
+            fprintf(stderr, "cx10-gallery-msc: sess=%u t=%.1f CBW #%u op=%02x lba=%u blocks=%u xfer=%u dir=%s tag=%u\n",
+                    g_session, mono_s(), g_cbw_count, cbw[15], be32(cbw + 17), be16(cbw + 22),
                     xfer, dir_in ? "in" : "out", tag);
         else
-            fprintf(stderr, "cx10-gallery-msc: CBW #%u op=%02x xfer=%u dir=%s tag=%u\n",
-                    g_cbw_count, cbw[15], xfer, dir_in ? "in" : "out", tag);
+            fprintf(stderr, "cx10-gallery-msc: sess=%u t=%.1f CBW #%u op=%02x xfer=%u dir=%s tag=%u\n",
+                    g_session, mono_s(), g_cbw_count, cbw[15], xfer, dir_in ? "in" : "out", tag);
     }
     int status = handle_scsi(cbw + 15, xfer, dir_in, &residue);
     if (log_cbw)
@@ -909,6 +943,12 @@ static bool poll_ep0(int timeout_ms) {
         static const char *names[] = {"BIND","UNBIND","ENABLE","DISABLE","SETUP","SUSPEND","RESUME"};
         fprintf(stderr, "cx10-gallery-msc: ep0 event %s (%d)\n",
                 ev.type < 7 ? names[ev.type] : "?", ev.type);
+        if (ev.type == FUNCTIONFS_ENABLE) {
+            g_session++;
+            atomic_store(&g_log_budget, 200);
+            fprintf(stderr, "cx10-gallery-msc: sess=%u t=%.1f host session start\n",
+                    g_session, mono_s());
+        }
         if (ev.type == FUNCTIONFS_DISABLE || ev.type == FUNCTIONFS_UNBIND) {
             set_sense(0, 0, 0);
             g_ua_pending = true;   /* r108: replug re-probe */
@@ -1045,7 +1085,7 @@ int main(int argc, char **argv) {
         int lfd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (lfd >= 0) { dup2(lfd, 2); close(lfd); setvbuf(stderr, NULL, _IOLBF, 0); }
     }
-    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r109)\n", g_gallery, ffs_dir);
+    fprintf(stderr, "cx10-gallery-msc: start gallery=%s ffs=%s (fpvOS r110)\n", g_gallery, ffs_dir);
     if (!scan_gallery() || !build_volume()) {
         fprintf(stderr, "cx10-gallery-msc: gallery scan/volume build failed\n");
         return 1;
@@ -1134,7 +1174,21 @@ int main(void) {
     CHECK(scan_gallery() && g_nfiles == 2, "whitelist: 2 files (txt/symlink hidden)");
     CHECK(build_volume(), "volume builds");
     CHECK(g_total_clusters >= 65525, "FAT32 cluster count floor");
-    CHECK(SPC == 16, "r109 conventional 8 KiB clusters");
+    CHECK(SPC == 16, "r109/r110 conventional 8 KiB clusters");
+    { /* r110: 8.3 aliases unique at gallery scale (223 files
+       * collapsed to 9 aliases before; fsck_msdos/vold) */
+        static char aliases[512][12];
+        bool uniq = true;
+        for (int i = 0; i < 512; i++) {
+            FileEnt fe; memset(&fe, 0, sizeof fe);
+            snprintf(fe.name, sizeof fe.name, "fpvOS_20260103_%06d.mp4", i);
+            make_alias(&fe, i);
+            memcpy(aliases[i], fe.alias, 11); aliases[i][11] = 0;
+            for (int j = 0; j < i; j++)
+                if (!memcmp(aliases[i], aliases[j], 11)) uniq = false;
+        }
+        CHECK(uniq, "8.3 aliases unique for 512 same-prefix files");
+    }
 
     const char *dump = getenv("CX10_MSC_DUMP");
     if (dump) {

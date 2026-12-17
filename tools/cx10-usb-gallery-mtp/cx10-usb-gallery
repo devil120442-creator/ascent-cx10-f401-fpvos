@@ -1,5 +1,5 @@
 #!/bin/sh
-# CX10 USB gallery (r109 candidate): r108 replug fixed
+# CX10 USB gallery (r110 candidate): r108 replug fixed
 # (user 2026-12-17 21:34), Xiaomi Pad 5 still no disk.
 # MSC cluster geometry 64 KiB -> 8 KiB (conventional FAT32
 # for Android vold/fsck_msdos; MBR alone was not it) and
@@ -7,8 +7,14 @@
 # suspended host (Dot 21:28: lock-screen suspend must not
 # be torn down) and logs UDC state transitions so a Pad
 # attempt distinguishes not-enumerated / not-read /
-# read-but-not-mounted. Identity PID 0x0113 /
-# CX10-GALLERY-R109 / bcdDevice 0x0109 (valid BCD).
+# read-but-not-mounted. Identity PID 0x0114 /
+# CX10-GALLERY-R110 / bcdDevice 0x0110 (valid BCD).
+# r110: r109 Pad 5 still no disk; log 21:46 shows Pad DID
+# enumerate and read (capacity + ~1000 CBWs), so read-but-
+# not-mounted. Root-cause candidate in MSC daemon: duplicate
+# FAT 8.3 short names (223 files -> 9 aliases) fail Android
+# fsck_msdos/vold. Also Dot 21:40: do not rotate the
+# persistent log while daemons hold it open.
 # r108 candidate: r107 user-confirmed
 # 2026-12-17 21:21 iPhone + Windows normal, Xiaomi Pad 5
 # (21051182G, Android 13) showed no disk. MSC volume was a
@@ -119,9 +125,15 @@ say() {
     # Persistent copy (r94): /run dies with the reboot that is the
     # only escape when OFF fails. Rotate at 256 KiB.
     if [ -d /persist ]; then
-        sz=$(wc -c < "$plog" 2>/dev/null || echo 0)
-        if [ "$sz" -gt 262144 ] 2>/dev/null; then
-            tail -c 131072 "$plog" > "$plog.tmp" 2>/dev/null && mv "$plog.tmp" "$plog"
+        # r110 (Dot 21:40): never rotate while the daemons hold
+        # the file open -- mv would strand their FD on an
+        # unlinked inode and lose the rest of the session.
+        # Rotate only when gallery is fully off.
+        if [ ! -e "$marker" ] && [ ! -s "$pidfile" ] && [ ! -s "$msc_pidfile" ]; then
+            sz=$(wc -c < "$plog" 2>/dev/null || echo 0)
+            if [ "$sz" -gt 262144 ] 2>/dev/null; then
+                tail -c 131072 "$plog" > "$plog.tmp" 2>/dev/null && mv "$plog.tmp" "$plog"
+            fi
         fi
         echo "cx10-usb-gallery: $*" >> "$plog" 2>/dev/null || true
     fi
@@ -436,11 +448,11 @@ start() {
         { echo "SAVED_SERIAL='$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)'"
           echo "SAVED_BCD='$(cat "$g/bcdDevice" 2>/dev/null)'"; } > "$saved"
     fi
-    echo 0x0113 > "$g/idProduct" || say "FAIL: idProduct write"
-    echo CX10-GALLERY-R109 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
+    echo 0x0114 > "$g/idProduct" || say "FAIL: idProduct write"
+    echo CX10-GALLERY-R110 > "$g/strings/0x409/serialnumber" || say "FAIL: serialnumber write"
     # bcdDevice must be valid BCD (nibbles 0-9); 0x010A/0x010B
     # writes are refused by the kernel (r100/r101 auto-OFF).
-    echo 0x0109 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
+    echo 0x0110 > "$g/bcdDevice" || say "FAIL: bcdDevice write"
     echo 0x00 > "$g/bDeviceClass" || true
     echo 0x00 > "$g/bDeviceSubClass" || true
     echo 0x00 > "$g/bDeviceProtocol" || true
@@ -470,13 +482,13 @@ start() {
     # configfs readback is lowercase hex (0x010f); normalise case
     # before comparing (r100 matched *010A* and always rolled back).
     pid_lc=$(printf %s "$pid" | tr 'A-F' 'a-f')
-    [ "$pid_lc" = "0x0113" ] || { say "verify FAIL: idProduct not 0x0113 (read $pid)"; ok=0; }
+    [ "$pid_lc" = "0x0114" ] || { say "verify FAIL: idProduct not 0x0114 (read $pid)"; ok=0; }
     # Gate on serial + bcdDevice readback too (Dot 19:10): a failed
     # write would silently reuse a cached Windows identity.
-    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R109" ] || { say "verify FAIL: serial not CX10-GALLERY-R109"; ok=0; }
+    [ "$(cat "$g/strings/0x409/serialnumber" 2>/dev/null)" = "CX10-GALLERY-R110" ] || { say "verify FAIL: serial not CX10-GALLERY-R110"; ok=0; }
     bcd=$(cat "$g/bcdDevice" 2>/dev/null)
     bcd_lc=$(printf %s "$bcd" | tr 'A-F' 'a-f')
-    [ "$bcd_lc" = "0x0109" ] || { say "verify FAIL: bcdDevice not 0x0109 (read $bcd)"; ok=0; }
+    [ "$bcd_lc" = "0x0110" ] || { say "verify FAIL: bcdDevice not 0x0110 (read $bcd)"; ok=0; }
     kill -0 "$(cat "$pidfile")" 2>/dev/null || { say "verify FAIL: daemon died after bind"; ok=0; }
     kill -0 "$(cat "$msc_pidfile")" 2>/dev/null || { say "verify FAIL: msc daemon died after bind"; ok=0; }
     udc_state

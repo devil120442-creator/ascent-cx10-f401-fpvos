@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build CX10 USB gallery mass-storage daemon (r109 candidate).
+# Build CX10 USB gallery mass-storage daemon (r110 candidate).
 set -e
 cd "$(dirname "$0")"
 gcc -DHOST_TEST -pthread -Wall -Wextra -O2 -o /tmp/cx10-gallery-msc-test cx10-gallery-msc.c
