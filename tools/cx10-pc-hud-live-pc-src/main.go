@@ -59,6 +59,22 @@ package main
 // a reconnect never repeats the settings that just failed.
 // Overlay canvas/sparse buffers are reused (was ~37-83 MB/s
 // of allocation at 10 Hz HUD rate) to cut GC pauses.
+// v8 adds AUTO resolution (the new default): the user asked
+// whether the PC can detect the resolution itself instead of
+// pressing R. It detects both ends -- the primary screen size
+// (GetSystemMetrics) and the source size (HEVC SPS parsed from
+// the video PID in the TS scanner) -- and picks 1920x1080
+// only when the screen can show it AND the source is above
+// 720p; otherwise 1280x720. On the N3450's 1366x768 panel
+// that is 720p (a 1080 frame would only be downscaled by GDI
+// after costing 2.25x the pipe/GC load, the v7 stutter); on a
+// 1080p monitor with an 864p/1080p air unit it is 1080p with
+// the HUD at its 1:1 design size. A source mode change
+// mid-stream re-evaluates and restarts the session once if
+// the choice flips. R now cycles AUTO -> 720 -> 1080 -> AUTO
+// (manual override still available); -res 0|720|1080 picks
+// the start mode. Auto-degrade on stall sets a manual 720
+// override instead of fighting AUTO back to 1080.
 
 import (
 	"archive/zip"
@@ -101,7 +117,7 @@ var embeddedFFmpegZip []byte
 var (
 	flagURL = flag.String("url", "http://192.168.3.1:8080/stream.ts", "live stream URL")
 	flagHud = flag.Bool("hud", true, "draw HUD overlay")
-	flagRes = flag.Int("res", 720, "start resolution height: 720 or 1080 (R toggles)")
+	flagRes = flag.Int("res", 0, "start resolution: 0=auto (screen+source), 720 or 1080 (R cycles)")
 	flagFps = flag.Int("fps", 30, "start frame rate cap: 30 or 60 (T toggles)")
 )
 
@@ -117,7 +133,11 @@ type app struct {
 	// one; three slots keep reuse from tearing the HUD.
 	sparseBufs [3][]sparsePixel
 	sparseIdx  int
-	res1080    bool               // true: 1920x1080, false: 1280x720
+	resMode    resMode // AUTO / manual 720 / manual 1080
+	screenW    int     // primary screen, 0 = unknown
+	screenH    int
+	srcW       int // source size from HEVC SPS, 0 = not seen yet
+	srcH       int
 	fps60      bool               // true: 60 fps cap, false: 30 fps cap
 	cancel     context.CancelFunc // cancels current session (R key / quit)
 	status     string
@@ -151,33 +171,115 @@ type app struct {
 
 func (a *app) close() { a.once.Do(func() { close(a.quit) }) }
 
+// resMode selects how the display size is chosen.
+type resMode int
+
+const (
+	resAuto resMode = iota // detect screen + source (v8 default)
+	res720                 // manual 1280x720
+	res1080                // manual 1920x1080
+)
+
+func (m resMode) String() string {
+	switch m {
+	case res720:
+		return "720"
+	case res1080:
+		return "1080"
+	}
+	return "AUTO"
+}
+
+// auto1080 is the AUTO decision, pure for tests: 1080p only
+// when the screen can actually show it and the source carries
+// more than 720p of picture. Unknown screen (0) stays 720p --
+// the safe size for weak PCs; unknown source (0, SPS not seen
+// yet) trusts the screen so a 1080p monitor starts at 1080p
+// and only drops if the source turns out to be 720p.
+func auto1080(screenW, screenH, srcW, srcH int) bool {
+	if screenW < frameW || screenH < frameH {
+		return false
+	}
+	if srcH > 0 && srcH <= frameH2 {
+		return false
+	}
+	return true
+}
+
+// res1080Locked reports the effective size choice.
+func (a *app) res1080Locked() bool {
+	switch a.resMode {
+	case res1080:
+		return true
+	case res720:
+		return false
+	}
+	return auto1080(a.screenW, a.screenH, a.srcW, a.srcH)
+}
+
 // resolution returns the current display size.
 func (a *app) resolution() (int, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.res1080 {
+	if a.res1080Locked() {
 		return frameW, frameH
 	}
 	return frameW2, frameH2
 }
 
-// toggleResolution flips 1080p <-> 720p and restarts the session so
-// ffmpeg rescales; the overlay is dropped until re-rendered at the
-// new size (sparse pixel indices are size-specific).
-func (a *app) toggleResolution() {
+// cycleResolution steps AUTO -> 720 -> 1080 -> AUTO and
+// restarts the session only when the effective size changes
+// (ffmpeg must rescale; the overlay is dropped until
+// re-rendered at the new size, sparse indices are
+// size-specific). Switching AUTO<->manual at the same size
+// just updates the mode, no reconnect flicker.
+func (a *app) cycleResolution() {
 	a.mu.Lock()
-	a.res1080 = !a.res1080
-	a.overlay = nil
-	a.pkt = nil
-	a.pending = nil
+	before := a.res1080Locked()
+	a.resMode = (a.resMode + 1) % 3
+	after := a.res1080Locked()
+	mode := a.resMode
+	if before != after {
+		a.overlay = nil
+		a.pkt = nil
+		a.pending = nil
+	}
 	a.dirty = true
-	w, h := frameW2, frameH2
-	if a.res1080 {
-		w, h = frameW, frameH
+	a.mu.Unlock()
+	logf("resolution mode -> %s (effective %s)", mode,
+		map[bool]string{true: "1920x1080", false: "1280x720"}[after])
+	if before != after {
+		a.restartSession()
+	}
+}
+
+// onSourceSize records the HEVC SPS source size from the TS
+// scanner. In AUTO, a source change that flips the choice
+// (e.g. air unit 720p -> 1080p on a 1080p monitor) restarts
+// the session once so ffmpeg rescales; same-size repeats and
+// manual modes never restart.
+func (a *app) onSourceSize(w, h int) {
+	a.mu.Lock()
+	if a.srcW == w && a.srcH == h {
+		a.mu.Unlock()
+		return
+	}
+	before := a.res1080Locked()
+	a.srcW, a.srcH = w, h
+	after := a.res1080Locked()
+	a.dirty = true
+	if before != after {
+		a.overlay = nil
+		a.pkt = nil
+		a.pending = nil
 	}
 	a.mu.Unlock()
-	logf("resolution -> %dx%d, restarting session", w, h)
-	a.restartSession()
+	logf("source resolution detected: %dx%d", w, h)
+	if before != after {
+		logf("AUTO resolution -> %s, restarting session",
+			map[bool]string{true: "1920x1080", false: "1280x720"}[after])
+		a.restartSession()
+	}
 }
 
 // toggleFps flips the 30/60 fps cap and restarts the session so
@@ -353,10 +455,16 @@ func (a *app) statusLine() string {
 		mute = " " + msgMuted
 	}
 	res := "1280x720"
-	if a.res1080 {
+	if a.res1080Locked() {
 		res = "1920x1080"
 	}
+	if a.resMode == resAuto {
+		res = "AUTO " + res
+	}
 	res += fmt.Sprintf("@%d", a.fpsCapLocked())
+	if a.srcW > 0 {
+		res += fmt.Sprintf(" src%dx%d", a.srcW, a.srcH)
+	}
 	dec := "SW"
 	if a.decodeHW {
 		dec = "HW"
@@ -406,8 +514,8 @@ func main() {
 	} else {
 		logf("ffmpeg -version failed: %v (stale/corrupt ffmpeg?)", err)
 	}
-	if *flagRes != 1080 && *flagRes != 720 {
-		logf("-res must be 720 or 1080, got %d", *flagRes)
+	if *flagRes != 0 && *flagRes != 1080 && *flagRes != 720 {
+		logf("-res must be 0 (auto), 720 or 1080, got %d", *flagRes)
 		os.Exit(2)
 	}
 	if *flagFps != 30 && *flagFps != 60 {
@@ -416,12 +524,17 @@ func main() {
 	}
 	alarms := newHudAlarms()
 	alarms.load()
+	screenW, screenH := screenSize()
+	logf("primary screen detected: %dx%d (0 = unknown, AUTO stays 720p)",
+		screenW, screenH)
 	a := &app{
 		renderer: r,
 		alarms:   alarms,
 		hudOn:    *flagHud,
-		res1080:  *flagRes == 1080,
+		resMode:  map[int]resMode{0: resAuto, 720: res720, 1080: res1080}[*flagRes],
 		fps60:    *flagFps == 60,
+		screenW:  screenW,
+		screenH:  screenH,
 		status:   msgConnecting,
 		frameCh:  make(chan *videoFrame, 2),
 		freeCh:   make(chan []byte, 4),
@@ -502,9 +615,9 @@ func (a *app) sessionLoop(ffmpeg string) {
 			reason := sessionReason(err)
 			var action string
 			a.mu.Lock()
-			hwaccel, a.res1080, a.fps60, action = escalate(
-				hwaccel, a.res1080, a.fps60, reason,
-				a.rxBytes.Load(), gotFrames)
+			hwaccel, a.resMode, a.fps60, action = escalate(
+				hwaccel, a.resMode, a.fps60, reason,
+				a.rxBytes.Load(), gotFrames, a.res1080Locked())
 			if action != "" {
 				a.overlay = nil
 				a.dirty = true
@@ -569,33 +682,35 @@ func sessionReason(err error) string {
 // reconnect is always lighter than the session that failed.
 // nodata / clean ends never degrade: the goggles not sending
 // is not a PC load problem.
-func escalate(hw, res1080, fps60 bool, reason string, rxBytes int64, gotFrames bool) (bool, bool, bool, string) {
+func escalate(hw bool, mode resMode, fps60 bool, reason string, rxBytes int64, gotFrames, eff1080 bool) (bool, resMode, bool, string) {
 	switch reason {
 	case "noframe":
 		if rxBytes < 256*1024 {
-			return hw, res1080, fps60, ""
+			return hw, mode, fps60, ""
 		}
 		if hw {
-			return false, res1080, fps60, "retrying software decode"
+			return false, mode, fps60, "retrying software decode"
 		}
-		if res1080 {
-			return hw, false, fps60, "dropping to 1280x720"
+		if eff1080 {
+			// Manual override, not AUTO: AUTO would pick
+			// 1080 again on this screen/source and loop.
+			return hw, res720, fps60, "dropping to 1280x720 (manual override, R for AUTO)"
 		}
 		if fps60 {
-			return hw, res1080, false, "dropping to 30 fps"
+			return hw, mode, false, "dropping to 30 fps"
 		}
 	case "stalled", "decoder-stalled":
-		if res1080 {
-			return hw, false, fps60, "dropping to 1280x720 (PC could not keep up)"
+		if eff1080 {
+			return hw, res720, fps60, "dropping to 1280x720 (PC could not keep up; manual override, R for AUTO)"
 		}
 		if fps60 {
-			return hw, res1080, false, "dropping to 30 fps (PC could not keep up)"
+			return hw, mode, false, "dropping to 30 fps (PC could not keep up)"
 		}
 		if hw {
-			return false, res1080, fps60, "retrying software decode (PC could not keep up)"
+			return false, mode, fps60, "retrying software decode (PC could not keep up)"
 		}
 	}
-	return hw, res1080, fps60, ""
+	return hw, mode, fps60, ""
 }
 
 // teeQueueLimit bounds the video tee queue by bytes. At
@@ -819,7 +934,7 @@ func (a *app) session(ffmpeg string, hwaccel bool) error {
 			float64(vPeak.Load())/1048576, teeQueueLimit>>20)
 	}()
 
-	scanner := newTSScanner(a.onHudPayload)
+	scanner := newTSScanner(a.onHudPayload, a.onSourceSize)
 	buf := make([]byte, 0, 188*512)
 	tmp := make([]byte, 65536)
 	for {

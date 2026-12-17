@@ -153,7 +153,7 @@ func TestTSScannerHud(t *testing.T) {
 	s := newTSScanner(func(p []byte, pts int64) {
 		got = append(got, p)
 		gotPTS = pts
-	})
+	}, nil)
 	// Split PES across TS packets.
 	s.feed(tsPacket(hudPID, true, full[:100]))
 	s.feed(tsPacket(0x100, true, pes(0xE0, 90000, []byte{1, 2, 3})))
@@ -212,16 +212,61 @@ func TestRenderAndComposite(t *testing.T) {
 	}
 }
 
-func TestResolutionToggle(t *testing.T) {
-	a := &app{res1080: true, status: "live",
-		freeCh: make(chan []byte, 4), restart: make(chan struct{}, 1)}
-	if w, h := a.resolution(); w != 1920 || h != 1080 {
-		t.Fatalf("default = %dx%d, want 1920x1080", w, h)
+func TestResolutionAutoAndCycle(t *testing.T) {
+	// AUTO decision table (v8): 1080 only when the screen can
+	// show it and the source is above 720p.
+	for _, c := range []struct {
+		sw, sh, srcW, srcH int
+		want               bool
+	}{
+		{1366, 768, 1536, 864, false},  // N3450 panel: 720
+		{1366, 768, 1920, 1080, false}, // screen caps it
+		{1920, 1080, 1536, 864, true},  // 1080 monitor + 864p
+		{1920, 1080, 1920, 1080, true},
+		{1920, 1080, 1280, 720, false}, // no upscale benefit
+		{1920, 1080, 0, 0, true},       // source unknown yet
+		{0, 0, 1920, 1080, false},      // screen unknown: safe
+		{2560, 1440, 1536, 864, true},
+	} {
+		if got := auto1080(c.sw, c.sh, c.srcW, c.srcH); got != c.want {
+			t.Fatalf("auto1080(%d,%d,%d,%d)=%v want %v",
+				c.sw, c.sh, c.srcW, c.srcH, got, c.want)
+		}
 	}
-	a.overlay = []sparsePixel{{idx: 0, a: 255}}
-	a.toggleResolution()
+	a := &app{resMode: resAuto, screenW: 1366, screenH: 768,
+		status: "live", alarms: newHudAlarms(),
+		freeCh: make(chan []byte, 4), restart: make(chan struct{}, 1)}
 	if w, h := a.resolution(); w != 1280 || h != 720 {
-		t.Fatalf("after R = %dx%d, want 1280x720", w, h)
+		t.Fatalf("AUTO on N3450 = %dx%d, want 1280x720", w, h)
+	}
+	// Source detection alone must not restart when the choice
+	// does not flip.
+	a.onSourceSize(1536, 864)
+	select {
+	case <-a.restart:
+		t.Fatal("restart on source detect without flip")
+	default:
+	}
+	if line := a.statusLine(); !contains(line, "AUTO 1280x720") ||
+		!contains(line, "src1536x864") {
+		t.Fatalf("status line missing AUTO/source: %s", line)
+	}
+	// R: AUTO -> manual 720 (same size, no restart).
+	a.cycleResolution()
+	if a.resMode != res720 {
+		t.Fatalf("after R mode=%v want 720", a.resMode)
+	}
+	select {
+	case <-a.restart:
+		t.Fatal("restart on same-size mode change")
+	default:
+	}
+	// R: 720 -> manual 1080 (size flips: overlay cleared,
+	// restart signalled, intended flag set).
+	a.overlay = []sparsePixel{{idx: 0, a: 255}}
+	a.cycleResolution()
+	if w, h := a.resolution(); w != 1920 || h != 1080 {
+		t.Fatalf("manual 1080 = %dx%d", w, h)
 	}
 	if a.overlay != nil {
 		t.Fatal("overlay not cleared on resolution change")
@@ -234,12 +279,32 @@ func TestResolutionToggle(t *testing.T) {
 	if !a.intended.Load() {
 		t.Fatal("intended-restart flag not set")
 	}
-	a.toggleResolution()
-	if w, h := a.resolution(); w != 1920 || h != 1080 {
-		t.Fatalf("after R again = %dx%d, want 1920x1080", w, h)
+	// R: 1080 -> AUTO (back to 720 on this screen).
+	a.intended.Store(false)
+	a.cycleResolution()
+	if a.resMode != resAuto {
+		t.Fatalf("after RRR mode=%v want AUTO", a.resMode)
 	}
-	if line := a.statusLine(); !contains(line, "1920x1080") {
-		t.Fatalf("status line missing resolution: %s", line)
+	if w, h := a.resolution(); w != 1280 || h != 720 {
+		t.Fatalf("AUTO again = %dx%d, want 1280x720", w, h)
+	}
+	// Source flip in AUTO restarts once: 1080p monitor,
+	// source 720p (720) -> 1080p (1080).
+	b := &app{resMode: resAuto, screenW: 1920, screenH: 1080,
+		alarms: newHudAlarms(), restart: make(chan struct{}, 1),
+		freeCh: make(chan []byte, 4)}
+	b.onSourceSize(1280, 720)
+	if w, _ := b.resolution(); w != 1280 {
+		t.Fatalf("AUTO 720p source on 1080 screen = %d, want 1280", w)
+	}
+	b.onSourceSize(1920, 1080)
+	if w, _ := b.resolution(); w != 1920 {
+		t.Fatalf("AUTO 1080p source = %d, want 1920", w)
+	}
+	select {
+	case <-b.restart:
+	default:
+		t.Fatal("no restart on AUTO source flip")
 	}
 	// Buffer recycling reuses an exact-size buffer only.
 	buf := make([]byte, 1920*1080*4)
@@ -316,44 +381,43 @@ func TestWatchdogReason(t *testing.T) {
 
 func TestEscalate(t *testing.T) {
 	// No bytes / clean end: decoder change cannot help.
-	if hw, res, fps, act := escalate(true, true, true, "nodata", 0, false); !hw || !res || !fps || act != "" {
-		t.Fatalf("nodata escalated: %v %v %v %q", hw, res, fps, act)
+	if hw, mode, fps, act := escalate(true, resAuto, true, "nodata", 0, false, true); !hw || mode != resAuto || !fps || act != "" {
+		t.Fatalf("nodata escalated: %v %v %v %q", hw, mode, fps, act)
 	}
-	if _, _, _, act := escalate(true, true, true, "", 1<<20, true); act != "" {
+	if _, _, _, act := escalate(true, res1080, true, "", 1<<20, true, true); act != "" {
 		t.Fatalf("clean end escalated: %q", act)
 	}
-	// Bytes, no frames: HW -> SW -> 720 -> 30 fps -> stop.
-	hw, res, fps, act := escalate(true, true, true, "noframe", 1<<20, false)
-	if hw || !res || !fps || act == "" {
-		t.Fatalf("hw->sw: %v %v %v %q", hw, res, fps, act)
+	// Bytes, no frames: HW -> SW -> manual 720 -> 30 fps -> stop.
+	hw, mode, fps, act := escalate(true, resAuto, true, "noframe", 1<<20, false, true)
+	if hw || mode != resAuto || !fps || act == "" {
+		t.Fatalf("hw->sw: %v %v %v %q", hw, mode, fps, act)
 	}
-	hw, res, fps, act = escalate(hw, res, fps, "noframe", 1<<20, false)
-	if hw || res || !fps || act == "" {
-		t.Fatalf("1080->720: %v %v %v %q", hw, res, fps, act)
+	hw, mode, fps, act = escalate(hw, mode, fps, "noframe", 1<<20, false, true)
+	if hw || mode != res720 || !fps || act == "" {
+		t.Fatalf("AUTO1080->manual720: %v %v %v %q", hw, mode, fps, act)
 	}
-	hw, res, fps, act = escalate(hw, res, fps, "noframe", 1<<20, false)
-	if hw || res || fps || act == "" {
-		t.Fatalf("60->30: %v %v %v %q", hw, res, fps, act)
+	hw, mode, fps, act = escalate(hw, mode, fps, "noframe", 1<<20, false, false)
+	if hw || mode != res720 || fps || act == "" {
+		t.Fatalf("60->30: %v %v %v %q", hw, mode, fps, act)
 	}
-	if _, _, _, act = escalate(false, false, false, "noframe", 1<<20, false); act != "" {
+	if _, _, _, act = escalate(false, res720, false, "noframe", 1<<20, false, false); act != "" {
 		t.Fatalf("escalated past 720/30/SW: %q", act)
 	}
-	// v7: frames arrived but pipeline stalled (N3450 1080p60):
-	// shed load 1080 -> 720 -> 30 fps -> SW, never reconnect
-	// with the settings that just failed.
-	hw, res, fps, act = escalate(true, true, true, "decoder-stalled", 1<<20, true)
-	if !hw || res || !fps || act == "" {
-		t.Fatalf("stall 1080->720: %v %v %v %q", hw, res, fps, act)
+	// Stall: shed load manual-720 -> 30 fps -> SW; degrade
+	// must override AUTO, never let AUTO pick 1080 again.
+	hw, mode, fps, act = escalate(true, resAuto, true, "decoder-stalled", 1<<20, true, true)
+	if !hw || mode != res720 || !fps || act == "" {
+		t.Fatalf("stall AUTO1080->manual720: %v %v %v %q", hw, mode, fps, act)
 	}
-	hw, res, fps, act = escalate(hw, res, fps, "stalled", 1<<20, true)
-	if !hw || res || fps || act == "" {
-		t.Fatalf("stall 60->30: %v %v %v %q", hw, res, fps, act)
+	hw, mode, fps, act = escalate(hw, mode, fps, "stalled", 1<<20, true, false)
+	if !hw || mode != res720 || fps || act == "" {
+		t.Fatalf("stall 60->30: %v %v %v %q", hw, mode, fps, act)
 	}
-	hw, res, fps, act = escalate(hw, res, fps, "decoder-stalled", 1<<20, true)
-	if hw || res || fps || act == "" {
-		t.Fatalf("stall hw->sw: %v %v %v %q", hw, res, fps, act)
+	hw, mode, fps, act = escalate(hw, mode, fps, "decoder-stalled", 1<<20, true, false)
+	if hw || mode != res720 || fps || act == "" {
+		t.Fatalf("stall hw->sw: %v %v %v %q", hw, mode, fps, act)
 	}
-	if _, _, _, act = escalate(false, false, false, "stalled", 1<<20, true); act != "" {
+	if _, _, _, act = escalate(false, res720, false, "stalled", 1<<20, true, false); act != "" {
 		t.Fatalf("stall escalated past floor: %q", act)
 	}
 }
@@ -383,7 +447,7 @@ func TestSessionWatchdog(t *testing.T) {
 	newApp := func() *app {
 		return &app{
 			hudOn:   true,
-			res1080: false,
+			resMode: res720,
 			frameCh: make(chan *videoFrame, 2),
 			freeCh:  make(chan []byte, 4),
 			restart: make(chan struct{}, 1),

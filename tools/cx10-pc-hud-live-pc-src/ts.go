@@ -2,8 +2,9 @@ package main
 
 // Minimal MPEG-TS scanning: the stream is teed to ffmpeg untouched;
 // here we only reassemble the HUD private-data PES (PID 0x102,
-// stream_id 0xBD) and note video PTS. Partial HUD PES (packet loss)
-// is discarded, never parsed.
+// stream_id 0xBD), note video PTS, and (v8) find the HEVC SPS in
+// the video PID so AUTO resolution knows the source size. Partial
+// HUD PES (packet loss) is discarded, never parsed.
 
 const hudPID = 0x102
 
@@ -14,10 +15,14 @@ type tsScanner struct {
 	pesWant  int   // PES payload bytes expected, 0 = unknown
 	videoPTS int64 // last video PES PTS in us, -1 if none
 	onHud    func(payload []byte, ptsUs int64)
+	onSrc    func(w, h int) // source size from HEVC SPS (v8 AUTO)
+	vidBuf   []byte         // rolling video payload for SPS search
+	srcW     int
+	srcH     int
 }
 
-func newTSScanner(onHud func(payload []byte, ptsUs int64)) *tsScanner {
-	return &tsScanner{videoPTS: -1, pesPTS: -1, onHud: onHud}
+func newTSScanner(onHud func(payload []byte, ptsUs int64), onSrc func(w, h int)) *tsScanner {
+	return &tsScanner{videoPTS: -1, pesPTS: -1, onHud: onHud, onSrc: onSrc}
 }
 
 // feed consumes whole 188-byte TS packets.
@@ -47,11 +52,16 @@ func (s *tsScanner) packet(p []byte) {
 	}
 	payload := p[off:]
 	if pid == 0x100 { // video
+		es := payload
 		if pusi {
 			if pts, ok := pesPTS(payload); ok {
 				s.videoPTS = pts
 			}
+			if _, hdrLen, ok := pesHeader(payload); ok && hdrLen < len(payload) {
+				es = payload[hdrLen:]
+			}
 		}
+		s.scanSPS(es)
 		return
 	}
 	if pid != hudPID {
@@ -135,4 +145,65 @@ func decodePTS(b []byte) int64 {
 		int64(b[2]>>1&0x7f)<<15 | int64(b[3])<<7 |
 		int64(b[4]>>1&0x7f)
 	return v * 100 / 9
+}
+
+// scanSPS searches video ES bytes for an Annex-B SPS NAL
+// (type 33, header byte 0x42/0x43 after 00 00 00 01) and
+// reports its dimensions when they change. A rolling buffer
+// covers an SPS split across TS packets; it is capped and
+// trimmed to the last start-code candidate so the search
+// stays O(chunk), not O(stream). The SPS repeats at every
+// keyframe/intra-refresh cycle, so a missed first SPS is
+// picked up on the next one.
+func (s *tsScanner) scanSPS(es []byte) {
+	if s.onSrc == nil {
+		return
+	}
+	s.vidBuf = append(s.vidBuf, es...)
+	buf := s.vidBuf
+	for i := 0; i+5 <= len(buf); i++ {
+		if buf[i] != 0 || buf[i+1] != 0 || buf[i+2] != 0 || buf[i+3] != 1 {
+			continue
+		}
+		if (buf[i+4]>>1)&0x3f != 33 {
+			continue
+		}
+		// SPS extent: up to the next start code, or the
+		// buffer end if it is split across packets.
+		end := len(buf)
+		for j := i + 4; j+4 <= len(buf); j++ {
+			if buf[j] == 0 && buf[j+1] == 0 && buf[j+2] == 0 && buf[j+3] == 1 {
+				end = j
+				break
+			}
+		}
+		// Try parsing now: the dimension fields sit early in
+		// the SPS, and a truncated SPS fails the bit reader
+		// instead of returning wrong dimensions. Only wait
+		// for more bytes when parsing fails at the buffer end.
+		w, h, ok := spsDimensions(buf[i:end])
+		if ok && (w%8 != 0 || h%8 != 0) {
+			ok = false // false start code in slice data
+		}
+		if ok {
+			if w != s.srcW || h != s.srcH {
+				s.srcW, s.srcH = w, h
+				s.onSrc(w, h)
+			}
+			// Consume through this SPS; later ones re-report
+			// only on change.
+			s.vidBuf = append(s.vidBuf[:0], buf[end:]...)
+			return
+		}
+		if end == len(buf) && end-i < 128 {
+			break // SPS may continue in the next packet; keep from i
+		}
+		// False start code inside slice data: skip it.
+		i += 3
+	}
+	// Keep only a tail that could hold a split start code/SPS.
+	const keep = 4096
+	if len(s.vidBuf) > keep {
+		s.vidBuf = append(s.vidBuf[:0], s.vidBuf[len(s.vidBuf)-keep:]...)
+	}
 }

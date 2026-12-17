@@ -329,7 +329,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			a.dirty = true
 			a.mu.Unlock()
 		case 'R':
-			a.toggleResolution()
+			a.cycleResolution()
 		case 'T':
 			a.toggleFps()
 		case 'M':
@@ -513,4 +513,14 @@ func toggleFullscreen(hwnd uintptr) {
 // for its duration; callers run it in a goroutine).
 func beepAlarm() {
 	pBeep.Call(880, 250)
+}
+
+// screenSize reports the primary monitor size for AUTO
+// resolution. Multi-monitor: the window may sit on another
+// display; R manual override covers that case.
+func screenSize() (int, int) {
+	pSetProcessDPIAware.Call()
+	sw, _, _ := pGetSystemMetrics.Call(smCxScreen)
+	sh, _, _ := pGetSystemMetrics.Call(smCyScreen)
+	return int(sw), int(sh)
 }

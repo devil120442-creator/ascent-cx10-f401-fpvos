@@ -29,3 +29,5 @@ func runWindow(a *app) error {
 }
 
 func beepAlarm() {}
+
+func screenSize() (int, int) { return 0, 0 }
