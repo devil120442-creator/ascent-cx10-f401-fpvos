@@ -1,0 +1,50 @@
+# CX10 r118: USB live / PC screen / USB gallery session-only
+# (user 2026-12-18: all three default OFF at every boot).
+# ascent_main resets all three at app start before services read
+# the settings and flushes, clearing any persisted ON; manual
+# turn-ON and the interlock / r117 rollback fix are kept.
+# See docs/updates/UPDATE-2026-12-18-lou-base-r118-usb-session-only.md
+diff --git a/app/ascent_main.cpp b/app/ascent_main.cpp
+--- a/app/ascent_main.cpp
++++ b/app/ascent_main.cpp
+@@ -466,6 +466,24 @@
+             [&](uint64_t pts){preview_sink->playback_floor=pts;source_decoder->restart_playback();},
+             [&]{return preview_sink->decoded_pts.load();}});
+         DvrSink recording_sink(codec,recorder);
++        // CX10 r118 (user 2026-12-18): USB live, PC screen and USB
++        // gallery are all session-only. Every boot (and app start)
++        // forces all three OFF and clears any persisted ON left by
++        // an older build or an abnormal power loss, before the
++        // services below read the settings: the menu shows OFF, no
++        // listener starts, the panel stays on FPV and the USB
++        // gadget stays on the normal NCM+ACM network (SSH/rescue).
++        // Turning one ON in the menu still works for this session
++        // and the interlock below still turns the others OFF.
++        if (settings.get(web::setting::usb_stream) ||
++            settings.get(web::setting::pc_screen) ||
++            settings.get(web::setting::usb_gallery)) {
++            settings.set(web::setting::usb_stream, false);
++            settings.set(web::setting::pc_screen, false);
++            settings.set(web::setting::usb_gallery, false);
++            settings.flush();
++            printf("menu: usb stream/pc screen/usb gallery OFF (session-only at boot)\n");
++        }
+         LiveStreamSink live_sink(settings.get(web::setting::usb_stream));
+         // CX10 r89: PC screen pushed over the USB network, SYSTEM >
+         // PC screen, default OFF (dvr/pc_screen.hpp). It borrows the
+diff --git a/web/settings.hpp b/web/settings.hpp
+--- a/web/settings.hpp
++++ b/web/settings.hpp
+@@ -7,8 +7,12 @@
+ 
+ inline constexpr Setting<bool> web_stream{"web_stream", true};   // the web view runs
+ // CX10 r80: raw FPV H.265 on the USB network (dvr/live_stream.hpp).
++// Session-only since r118: ascent_main resets it at start, so every
++// boot comes up OFF (no socket, no queued picture).
+ inline constexpr Setting<bool> usb_stream{"usb_stream", false};
+ // CX10 r89: PC screen pushed to the goggles (dvr/pc_screen.hpp).
++// Session-only since r118: ascent_main resets it at start, so every
++// boot comes up OFF (no socket, panel stays on FPV).
+ inline constexpr Setting<bool> pc_screen{"pc_screen", false};
+ // CX10 r91: USB gallery (MTP, gallery folder only, read-only).
+ // Session-only: ascent_main resets it at start, so a reboot always
