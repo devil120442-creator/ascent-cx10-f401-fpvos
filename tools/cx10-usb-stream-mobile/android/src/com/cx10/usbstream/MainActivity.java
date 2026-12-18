@@ -22,6 +22,8 @@ import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -280,6 +282,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     };
     private Button connectButton;
+    // v20 screen -> goggles mode.
+    private Button screenButton;
+    private ScreenStreamer screenStreamer;
+    private volatile boolean screenMode;
+    private static final int REQ_SCREEN_CAPTURE = 20;
     // v17: selectable low-value HUD alarms (HudAlarm). Banner is
     // top-centre, flashing; beep repeats while active.
     private final HudAlarm hudAlarm = new HudAlarm();
@@ -372,6 +379,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                 UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                if (device != null && isCx10(device) && screenMode
+                        && screenStreamer != null) {
+                    screenStreamer.stop();
+                }
                 if (device != null && isCx10(device)) {
                     setStatus("CX10 眼鏡已拔除。重新插上後自動連線，"
                             + "或按重新連線。");
@@ -580,6 +591,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
         connectButton.setText("重新連線");
         controlBar.addView(connectButton);
+        screenButton = pillButton(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                toggleScreenStream();
+                pokeControls();
+            }
+        });
+        screenButton.setText("螢幕→眼鏡");
+        controlBar.addView(screenButton);
 
         FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -608,6 +627,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     protected void onDestroy() {
+        if (screenStreamer != null) screenStreamer.stop();
         uiHandler.removeCallbacks(recTick);
         uiHandler.removeCallbacks(hideControls);
         hudHandler.removeCallbacks(hudTick);
@@ -1238,6 +1258,157 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (hudOverlay != null) hudOverlay.clear();
             }
         });
+    }
+
+    // ---- v20 screen -> goggles ------------------------------------------
+
+    private void toggleScreenStream() {
+        if (screenMode && screenStreamer != null) {
+            setStatus("停止螢幕串流，回到觀眾模式…");
+            screenStreamer.stop();
+            return;
+        }
+        MediaProjectionManager mpm = (MediaProjectionManager)
+                getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (mpm == null) {
+            setStatus("此裝置無 MediaProjection，無法擷取螢幕");
+            return;
+        }
+        setStatus("螢幕→眼鏡：先確認眼鏡 SYSTEM > PC 螢幕 ON"
+                + "（USB 直播/相簿會互鎖關閉它），再允許擷取授權");
+        startActivityForResult(mpm.createScreenCaptureIntent(),
+                REQ_SCREEN_CAPTURE);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+                                    Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_SCREEN_CAPTURE) return;
+        if (resultCode != RESULT_OK || data == null) {
+            setStatus("螢幕擷取授權被拒，維持觀眾模式");
+            return;
+        }
+        MediaProjectionManager mpm = (MediaProjectionManager)
+                getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        final MediaProjection projection =
+                mpm.getMediaProjection(resultCode, data);
+        if (projection == null) {
+            setStatus("取得 MediaProjection 失敗，維持觀眾模式");
+            return;
+        }
+        // Foreground service first (Android requirement), then
+        // stop the viewer: one USB link, one direction at a time.
+        ScreenStreamService.start(this);
+        screenMode = true;
+        wantConnect = false;
+        if (recorder != null) recorder.stop();
+        updateScreenButton();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                stopWorker();
+                startScreenStream(projection);
+            }
+        }, "cx10-screen-start").start();
+    }
+
+    private void startScreenStream(MediaProjection projection) {
+        screenStreamer = new ScreenStreamer(this,
+                new ScreenStreamer.Listener() {
+                    @Override public void onStatus(String status) {
+                        setStatus(status);
+                    }
+                    @Override public void onStopped(String reason) {
+                        screenMode = false;
+                        screenStreamer = null;
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                updateScreenButton();
+                            }
+                        });
+                        setStatus((reason != null
+                                        ? reason + "\n" : "螢幕串流已停止\n")
+                                + "回到觀眾模式（眼鏡需 USB 直播 ON）");
+                        wantConnect = true;
+                        new Thread(new Runnable() {
+                            @Override public void run() {
+                                restartWorker();
+                            }
+                        }, "cx10-screen-restore").start();
+                    }
+                });
+        try {
+            Network ethernet = findGogglesEthernetNetwork();
+            ScreenStreamer.Sink sink;
+            if (ethernet != null) {
+                sink = new SocketSink(ethernet);
+                setStatus("螢幕→眼鏡：系統乙太網路連線 192.168.3.1:8081…");
+            } else {
+                UsbNcmLink link = new UsbNcmLink(this,
+                        new UsbNcmLink.Listener() {
+                            @Override public void onStatus(String status) {
+                                setStatus(status);
+                            }
+                            @Override public void onClosed(String reason) {
+                                if (screenStreamer != null) {
+                                    screenStreamer.stop();
+                                }
+                                setStatus("USB 連線結束：" + reason
+                                        + "\n檢查眼鏡 PC 螢幕 ON、USB 線；"
+                                        + "回到觀眾模式");
+                            }
+                        });
+                link.start(nextLocalPort());
+                sink = link;
+            }
+            screenStreamer.start(projection, sink);
+        } catch (Exception e) {
+            setStatus("螢幕串流啟動失敗：" + describe(e)
+                    + "\n檢查眼鏡 PC 螢幕 ON、USB 權限；回到觀眾模式");
+            if (screenStreamer != null) screenStreamer.stop();
+            screenMode = false;
+            ScreenStreamService.stop(this);
+            wantConnect = true;
+            restartWorker();
+        }
+    }
+
+    private void updateScreenButton() {
+        if (screenButton != null) {
+            screenButton.setText(screenMode ? "■ 停止串流" : "螢幕→眼鏡");
+        }
+    }
+
+    /** System-Ethernet path to the goggles screen receiver. */
+    private final class SocketSink implements ScreenStreamer.Sink {
+        private final Socket socket = new Socket();
+        private final OutputStream out;
+        private volatile long sentBytes;
+
+        SocketSink(Network ethernet) throws IOException {
+            ethernet.bindSocket(socket);
+            socket.connect(new InetSocketAddress(
+                    HOST, UsbNcmLink.SCREEN_PORT), 5000);
+            socket.setTcpNoDelay(true);
+            out = socket.getOutputStream();
+        }
+
+        @Override public void send(byte[] data, boolean keyframe)
+                throws IOException {
+            out.write(data);
+            out.flush();
+            sentBytes += data.length;
+        }
+
+        @Override public int backlogBytes() { return 0; }
+        @Override public boolean isReady() { return socket.isConnected(); }
+        @Override public String describe() {
+            return "系統乙太網路 192.168.3.1:8081 已送 "
+                    + (sentBytes / 1024) + "KB";
+        }
+        @Override public void close() {
+            try { socket.close(); } catch (IOException ignored) { }
+        }
     }
 
     // ---- Worker ------------------------------------------------------------

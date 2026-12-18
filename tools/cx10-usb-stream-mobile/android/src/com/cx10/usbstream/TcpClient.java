@@ -77,6 +77,22 @@ public final class TcpClient {
     private int ackPendingBytes;
     private long ackPendingSinceMs;
 
+    // v20 send path (screen -> goggles): queued payload not yet
+    // assigned sequence numbers, plus the unacked tail kept for
+    // retransmission. Sequence numbers are assigned at send time,
+    // so dropping queued access units (backpressure) never breaks
+    // the byte stream; the next keyframe simply follows whatever
+    // was already sent.
+    private final java.util.ArrayDeque<byte[]> sendQueue =
+            new java.util.ArrayDeque<>();
+    private int sendQueueBytes;
+    private byte[] unacked = new byte[0];
+    private int peerWindow = 65535;
+    private int peerWindowScale;
+    private long lastAckProgressMs;
+    public long txPayloadBytes;
+    public long retransmits;
+
     public String closeReason;
     public long rxFrames;
     public long txFrames;
@@ -104,6 +120,57 @@ public final class TcpClient {
 
     public void setRequest(byte[] request) {
         this.request = request.clone();
+    }
+
+    /** Queue payload for sending once established (thread-safe). */
+    public synchronized void queueSend(byte[] data, int off, int len) {
+        if (state == ST_CLOSED || len <= 0) return;
+        byte[] copy = new byte[len];
+        System.arraycopy(data, off, copy, 0, len);
+        sendQueue.add(copy);
+        sendQueueBytes += len;
+    }
+
+    /** Queued + unacked bytes; the caller's backpressure signal. */
+    public synchronized int backlogBytes() {
+        return sendQueueBytes + unacked.length;
+    }
+
+    /** Drop queued (unsent) payload; unacked bytes stay. */
+    public synchronized void dropQueued() {
+        sendQueue.clear();
+        sendQueueBytes = 0;
+    }
+
+    // Send as much queued payload as the peer window allows.
+    // Called from tick()/onFrame() on the USB worker thread.
+    private void pumpSend(long nowMs) throws IOException {
+        if (state != ST_ESTABLISHED) return;
+        while (!sendQueue.isEmpty()) {
+            int inFlight = sndNxt - sndUna;
+            int room = peerWindow - inFlight;
+            if (room <= 0) return;
+            byte[] head = sendQueue.peek();
+            int n = Math.min(Math.min(head.length, OUR_MSS), room);
+            sendTcp(sndNxt, rcvNxt, 0x18, head, 0, n);
+            // Keep the sent bytes until ACKed (retransmit tail).
+            byte[] grown = new byte[unacked.length + n];
+            System.arraycopy(unacked, 0, grown, 0, unacked.length);
+            System.arraycopy(head, 0, grown, unacked.length, n);
+            unacked = grown;
+            sndNxt += n;
+            txPayloadBytes += n;
+            sendQueueBytes -= n;
+            if (n == head.length) {
+                sendQueue.poll();
+            } else {
+                byte[] rest = new byte[head.length - n];
+                System.arraycopy(head, n, rest, 0, rest.length);
+                sendQueue.poll();
+                sendQueue.addFirst(rest);
+            }
+            if (lastAckProgressMs == 0) lastAckProgressMs = nowMs;
+        }
     }
 
     public boolean isEstablished() {
@@ -169,7 +236,7 @@ public final class TcpClient {
         } else if (state == ST_SYN) {
             if (nowMs - lastSynMs >= 1000) {
                 if (++synRetries > 10) {
-                    close("TCP SYN 無回應（USB 直播未 ON 或 8080 未監聽）");
+                    close("TCP SYN 無回應（眼鏡服務未 ON：觀眾模式需 USB 直播、螢幕模式需 PC 螢幕）");
                 } else {
                     sendSynSegment(nowMs);
                 }
@@ -181,6 +248,21 @@ public final class TcpClient {
             }
             if (ackPendingBytes > 0 && nowMs - ackPendingSinceMs >= 10) {
                 sendAck();
+            }
+            pumpSend(nowMs);
+            if (unacked.length > 0 && lastAckProgressMs > 0
+                    && nowMs - lastAckProgressMs >= 500) {
+                // RTO: USB bulk is reliable, so this means the
+                // peer stopped ACKing (receiver stall/restart).
+                // Resend the unacked tail from sndUna.
+                lastAckProgressMs = nowMs;
+                retransmits++;
+                int off = 0;
+                while (off < unacked.length) {
+                    int n = Math.min(OUR_MSS, unacked.length - off);
+                    sendTcp(sndUna + off, rcvNxt, 0x18, unacked, off, n);
+                    off += n;
+                }
             }
             if (nowMs - lastRxMs >= 10000
                     && nowMs - lastKeepaliveMs >= 10000) {
@@ -312,6 +394,22 @@ public final class TcpClient {
                 return;
             }
             if (syn && ackFlag && ack == isn + 1) {
+                // SYN window is unscaled; later windows are
+                // shifted by the wscale option negotiated here.
+                peerWindow = u16(f, off + 14);
+                int opt = off + 20;
+                while (opt + 1 < payloadOff) {
+                    int kind = f[opt] & 0xff;
+                    if (kind == 0) break;
+                    if (kind == 1) { opt++; continue; }
+                    int olen = f[opt + 1] & 0xff;
+                    if (olen < 2 || opt + olen > payloadOff) break;
+                    if (kind == 3 && olen == 3) {
+                        peerWindowScale = Math.min(f[opt + 2] & 0xff, 14);
+                    }
+                    opt += olen;
+                }
+                lastAckProgressMs = nowMs;
                 rcvNxt = seq + 1;
                 sndUna = ack;
                 sndNxt = ack;
@@ -330,11 +428,22 @@ public final class TcpClient {
             return;
         }
 
+        peerWindow = u16(f, off + 14) << peerWindowScale;
         if (ackFlag && seqAfter(ack, sndUna) && !seqAfter(ack, sndNxt)) {
+            int acked = ack - sndUna;
             sndUna = ack;
+            lastAckProgressMs = nowMs;
+            if (acked >= unacked.length) {
+                unacked = new byte[0];
+            } else if (acked > 0) {
+                byte[] rest = new byte[unacked.length - acked];
+                System.arraycopy(unacked, acked, rest, 0, rest.length);
+                unacked = rest;
+            }
             if (request != null && !seqAfter(requestSeq + request.length, ack)) {
                 requestAcked = true;
             }
+            pumpSend(nowMs);
         }
 
         if (payloadLen > 0 || fin) {
