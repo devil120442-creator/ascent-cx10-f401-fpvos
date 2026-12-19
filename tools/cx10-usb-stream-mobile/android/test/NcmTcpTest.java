@@ -264,6 +264,36 @@ public class NcmTcpTest {
         tcp5.onFrame(staleRst, staleRst.length, 20);
         check(!tcp5.isClosed(), "stale RST during SYN ignored");
 
+        // v27 SYN compatibility ladder: wscale -> MSS-only ->
+        // no-options, rotating local port each step.
+        FakeNet net6 = new FakeNet();
+        TcpClient tcp6 = new TcpClient(net6, net6, OUR_MAC, OUR_IP, PEER_IP,
+                8081, 41000, PEER_MAC, 30000);
+        tcp6.start(0);
+        tcp6.onFrame(peerArpReply(), 42, 10);
+        check("mss+wscale".equals(tcp6.synMode()), "syn phase0 wscale");
+        check(((net6.last()[14 + 20 + 12] >> 4) & 0xf) == 7,
+                "syn phase0 header 28");
+        for (int i = 1; i <= 6; i++) tcp6.tick(10 + i * 500L);
+        check("mss-only".equals(tcp6.synMode())
+                && tcp6.localPort() == 41001, "syn fallback mss-only+port");
+        check(((net6.last()[14 + 20 + 12] >> 4) & 0xf) == 6,
+                "syn phase1 header 24");
+        for (int i = 7; i <= 13; i++) tcp6.tick(10 + i * 500L);
+        check("no-options".equals(tcp6.synMode())
+                && tcp6.localPort() == 41002, "syn fallback no-options+port");
+        check(((net6.last()[14 + 20 + 12] >> 4) & 0xf) == 5,
+                "syn phase2 header 20");
+        // SYN-ACK on rotated port establishes; diag recorded.
+        byte[] synAck = peerTcp(9000, TcpClient.s32(net6.last(), 14 + 20 + 4) + 1,
+                0x12, new byte[0]);
+        TcpClient.put16(synAck, 14 + 20, 8081);
+        TcpClient.put16(synAck, 14 + 20 + 2, 41002);
+        tcp6.onFrame(synAck, synAck.length, 7000);
+        check(net6.established, "established after syn fallback");
+        check(tcp6.lastPeerTcpDiag().contains("flags=0x12"),
+                "syn-ack diag recorded");
+
         if (failures > 0) {
             System.out.println("NcmTcpTest: " + failures + " FAILURES");
             System.exit(1);

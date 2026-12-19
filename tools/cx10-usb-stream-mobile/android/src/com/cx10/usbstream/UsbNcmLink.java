@@ -87,12 +87,33 @@ public final class UsbNcmLink implements ScreenStreamer.Sink {
         return closeReason;
     }
 
+    /** Block until TCP established, closed, or timeout (v26:
+     *  encoder must not start before handshake completes;
+     *  v25 field log queued 57KB pre-connect and 1.4MB while
+     *  SYN retried, burying the first keyframe in stale data). */
+    public boolean awaitReady(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (isReady()) return true;
+            if (closeReason != null) return false;
+            Thread t = thread;
+            if (t == null || !t.isAlive()) return isReady();
+            try { Thread.sleep(50); }
+            catch (InterruptedException e) { return false; }
+        }
+        return isReady();
+    }
+
     @Override
     public void send(byte[] data, boolean keyframe) throws IOException {
         TcpClient t = tcp;
         if (t == null || t.isClosed()) {
             throw new IOException("USB 連線已關閉"
                     + (closeReason != null ? "：" + closeReason : ""));
+        }
+        if (!t.isEstablished()) {
+            throw new IOException("USB TCP 未連線（" + t.stateName()
+                    + "），不積壓編碼資料");
         }
         t.queueSend(data, 0, data.length);
     }
@@ -104,12 +125,23 @@ public final class UsbNcmLink implements ScreenStreamer.Sink {
     }
 
     @Override
+    public void dropQueued() {
+        TcpClient t = tcp;
+        if (t != null) t.dropQueued();
+    }
+
+    @Override
     public String describe() {
         TcpClient t = tcp;
         if (t == null) return "USB NCM 未啟動";
         return "USB NCM " + t.stateName()
                 + " 已送 " + (t.txPayloadBytes / 1024) + "KB"
                 + " 積壓 " + (t.backlogBytes() / 1024) + "KB"
+                + " 佇列 " + (t.queuedBytes() / 1024) + "KB"
+                + " 未ACK " + (t.unackedBytes() / 1024) + "KB"
+                + " 窗口 " + (t.peerWindowBytes() / 1024) + "KB"
+                + " 在途 " + (t.inFlightBytes() / 1024) + "KB"
+                + " ACK齡 " + t.ackAgeMs(System.currentTimeMillis()) + "ms"
                 + (t.retransmits > 0 ? " 重傳 " + t.retransmits : "");
     }
 
@@ -258,8 +290,15 @@ public final class UsbNcmLink implements ScreenStreamer.Sink {
                 tcp.tick(now);
                 if (now - lastStatusMs >= 1000 && !tcp.isEstablished()) {
                     lastStatusMs = now;
-                    listener.onStatus("連線眼鏡中：" + tcp.stateName()
+                    listener.onStatus("螢幕連線 192.168.3.1:8081："
+                            + tcp.stateName()
                             + (tcp.arpResolved() ? "（ARP 已回應）" : "（等 ARP）")
+                            + " rx=" + tcp.rxFrames
+                            + " tx=" + tcp.txFrames
+                            + " synRetry=" + tcp.synRetries()
+                            + " synMode=" + tcp.synMode()
+                            + " localPort=" + tcp.localPort()
+                            + " lastPeerTcp=" + tcp.lastPeerTcpDiag()
                             + "\n眼鏡需 SYSTEM > PC 螢幕 ON；"
                             + "USB 直播/相簿開著會互鎖關閉 PC 螢幕");
                 }

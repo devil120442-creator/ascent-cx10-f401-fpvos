@@ -8,6 +8,9 @@ import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.widget.Toast;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -284,8 +287,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Button connectButton;
     // v20 screen -> goggles mode.
     private Button screenButton;
+    // v24: persistent diagnosis. Field status flashed past
+    // faster than a screenshot; failures now latch a panel
+    // with full history until manually closed, plus copy/share.
+    private final DiagLog diagLog = new DiagLog();
+    private LinearLayout diagPanel;
+    private TextView diagText;
+    private ScrollView diagScroll;
+    private volatile boolean diagLatched;
+    private volatile String diagFrozen = "";
     private ScreenStreamer screenStreamer;
     private volatile boolean screenMode;
+    private volatile boolean screenPending;
     private static final int REQ_SCREEN_CAPTURE = 20;
     // v17: selectable low-value HUD alarms (HudAlarm). Banner is
     // top-centre, flashing; beep repeats while active.
@@ -454,7 +467,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
         pillView.setOnLongClickListener(new View.OnLongClickListener() {
             @Override public boolean onLongClick(View v) {
-                setDebugVisible(!debugVisible);
+                // v24: long-press pill opens persistent log.
+                diagLatched = true;
+                if (diagFrozen.isEmpty()) diagFrozen = stateLine;
+                showDiag();
                 return true;
             }
         });
@@ -591,14 +607,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
         connectButton.setText("重新連線");
         controlBar.addView(connectButton);
-        screenButton = pillButton(new View.OnClickListener() {
+        // v23: screen entry was buried in the auto-hiding
+        // control bar (tap pill, 6 s window, last small pill);
+        // field test never reached it and viewer 8080 retries
+        // looked like the failure. Always-visible big button.
+        screenButton = new Button(this);
+        screenButton.setText("螢幕 → 眼鏡 (8081)");
+        screenButton.setTextColor(0xffffffff);
+        screenButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        screenButton.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        screenButton.setAllCaps(false);
+        screenButton.setBackground(pillBackground(0xe6007a87, 0xff00e6ff));
+        screenButton.setPadding(dp(36), dp(16), dp(36), dp(16));
+        screenButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 toggleScreenStream();
-                pokeControls();
             }
         });
-        screenButton.setText("螢幕→眼鏡");
-        controlBar.addView(screenButton);
+        FrameLayout.LayoutParams sbp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        sbp.setMargins(0, 0, 0, dp(84));
+        root.addView(screenButton, sbp);
 
         FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -607,6 +638,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         hp.setMargins(0, 0, 0, dp(18));
         root.addView(controlBar, hp);
         updateHudButtons();
+
+        // v24 diagnosis panel: history + copy/share/close.
+        diagPanel = new LinearLayout(this);
+        diagPanel.setOrientation(LinearLayout.VERTICAL);
+        diagPanel.setBackground(pillBackground(0xe606182b, 0xff00e6ff));
+        diagPanel.setPadding(dp(12), dp(8), dp(12), dp(8));
+        diagPanel.setVisibility(View.GONE);
+        LinearLayout diagButtons = new LinearLayout(this);
+        diagButtons.setOrientation(LinearLayout.HORIZONTAL);
+        Button copyBtn = pillButton(new View.OnClickListener() {
+            @Override public void onClick(View v) { copyDiagLog(); }
+        }); copyBtn.setText("複製 log"); diagButtons.addView(copyBtn);
+        Button shareBtn = pillButton(new View.OnClickListener() {
+            @Override public void onClick(View v) { shareDiagLog(); }
+        }); shareBtn.setText("分享 log"); diagButtons.addView(shareBtn);
+        Button closeBtn = pillButton(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeDiag(); }
+        }); closeBtn.setText("關閉診斷"); diagButtons.addView(closeBtn);
+        diagPanel.addView(diagButtons);
+        diagText = new TextView(this);
+        diagText.setTextColor(0xffe8f4ff);
+        diagText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        diagText.setTypeface(android.graphics.Typeface.MONOSPACE);
+        diagText.setTextIsSelectable(true);
+        diagScroll = new ScrollView(this);
+        diagScroll.addView(diagText);
+        diagPanel.addView(diagScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(260)));
+        FrameLayout.LayoutParams dpp = new FrameLayout.LayoutParams(
+                dp(760), FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        dpp.setMargins(dp(14), dp(104), dp(14), 0);
+        root.addView(diagPanel, dpp);
 
         setContentView(root);
         uiHandler.postDelayed(recTick, 500);
@@ -622,7 +686,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         setStatus("等待畫面 Surface…\n眼鏡 r83+ 有聲音（Lite 無麥克風沒聲正常）、r113+ 平板繪製 HUD、天空端連線有畫面、SYSTEM > USB 直播 ON\n"
-                + "USB-C 資料線直連，USB 權限對話框請點允許；點膠囊開控制列，● 錄影以原生解析度直接錄畫面+HUD 存 Movies/CX10（不用等飛機解鎖）");
+                + "USB-C 資料線直連，USB 權限對話框請點允許；下方大按鈕直接切螢幕→眼鏡，點膠囊開控制列，● 錄影以原生解析度直接錄畫面+HUD 存 Movies/CX10（不用等飛機解鎖）");
     }
 
     @Override
@@ -1263,6 +1327,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // ---- v20 screen -> goggles ------------------------------------------
 
     private void toggleScreenStream() {
+        if (screenPending) {
+            setStatus("[螢幕模式 8081] 切換中，等待擷取授權…");
+            return;
+        }
         if (screenMode && screenStreamer != null) {
             setStatus("停止螢幕串流，回到觀眾模式…");
             screenStreamer.stop();
@@ -1274,8 +1342,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             setStatus("此裝置無 MediaProjection，無法擷取螢幕");
             return;
         }
-        setStatus("螢幕→眼鏡：先確認眼鏡 SYSTEM > PC 螢幕 ON"
-                + "（USB 直播/相簿會互鎖關閉它），再允許擷取授權");
+        // v23: stop viewer retries immediately on tap, before
+        // the capture dialog, so 8080 RST loop cannot block or
+        // mask the switch. Denied capture resumes viewer below.
+        screenPending = true;
+        wantConnect = false;
+        updateScreenButton();
+        setStatus("[螢幕模式 8081] 停止觀眾重試中…"
+                + "\n確認眼鏡 SYSTEM > PC 螢幕 ON，再允許擷取");
+        new Thread(new Runnable() {
+            @Override public void run() { stopWorker(); }
+        }, "cx10-screen-prep").start();
         startActivityForResult(mpm.createScreenCaptureIntent(),
                 REQ_SCREEN_CAPTURE);
     }
@@ -1286,7 +1363,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQ_SCREEN_CAPTURE) return;
         if (resultCode != RESULT_OK || data == null) {
-            setStatus("螢幕擷取授權被拒，維持觀眾模式");
+            screenPending = false;
+            wantConnect = true;
+            updateScreenButton();
+            setStatus("[觀眾模式 8080] 螢幕擷取授權被拒，恢復觀眾");
+            restartWorker();
             return;
         }
         // v21 fix: the mediaProjection FGS must be RUNNING
@@ -1321,13 +1402,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void beginScreenStream(final MediaProjection projection) {
+        screenPending = false;
         screenMode = true;
         wantConnect = false;
         if (recorder != null) recorder.stop();
         updateScreenButton();
         new Thread(new Runnable() {
             @Override public void run() {
+                // v22: viewer and screen link must never claim the
+                // NCM interface at the same time. stopWorker only
+                // joins 2 s; a viewer stuck in decoder close could
+                // still hold the interface, making ARP rx=0.
                 stopWorker();
+                long deadline = System.currentTimeMillis() + 10000;
+                while (workerAlive()
+                        && System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(100); }
+                    catch (InterruptedException ignored) { }
+                }
+                if (workerAlive()) {
+                    screenMode = false;
+                    latchDiag("螢幕→眼鏡中止：觀眾執行緒未退出，"
+                            + "NCM 介面仍被佔用。請關閉 app 重開再試");
+                    try { projection.stop(); } catch (Exception ignored) { }
+                    ScreenStreamService.stop(MainActivity.this);
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { updateScreenButton(); }
+                    });
+                    return;
+                }
                 startScreenStream(projection);
             }
         }, "cx10-screen-start").start();
@@ -1347,8 +1450,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                 updateScreenButton();
                             }
                         });
-                        setStatus((reason != null
-                                        ? reason + "\n" : "螢幕串流已停止\n")
+                        if (reason != null) {
+                            // v22: keep the screen failure on screen.
+                            // Auto-restarting the viewer overwrote it
+                            // with viewer SYN retries (8080, USB live
+                            // OFF by interlock) and hid the real 8081
+                            // cause. User taps reconnect/screen again.
+                            wantConnect = false;
+                            latchDiag(reason
+                                    + "\n已停在診斷畫面，未自動回觀眾模式。"
+                                    + "\n截圖此狀態；確認眼鏡 PC 螢幕 ON 後"
+                                    + "再按螢幕→眼鏡重試");
+                            return;
+                        }
+                        setStatus("螢幕串流已停止\n"
                                 + "回到觀眾模式（眼鏡需 USB 直播 ON）");
                         wantConnect = true;
                         new Thread(new Runnable() {
@@ -1372,32 +1487,64 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             }
                             @Override public void onClosed(String reason) {
                                 if (screenStreamer != null) {
-                                    screenStreamer.stop();
+                                    screenStreamer.stopWithReason(
+                                            "USB 連線結束：" + reason);
                                 }
-                                setStatus("USB 連線結束：" + reason
-                                        + "\n檢查眼鏡 PC 螢幕 ON、USB 線；"
-                                        + "回到觀眾模式");
+                                // v23: do not overwrite; onStopped
+                                // shows the retained 8081 diag.
                             }
                         });
                 link.start(nextLocalPort());
                 sink = link;
+                // v26: complete ARP+TCP handshake BEFORE
+                // starting capture/encoder. The goggles
+                // receiver serves one sender (listen backlog
+                // 1); a previous session may still be draining
+                // / idle-timing-out, so allow up to 12 s.
+                setStatus("[螢幕模式 8081] 等待 TCP 連線完成，"
+                        + "連上後才啟動編碼器…");
+                if (!link.awaitReady(12000)) {
+                    String why = link.closeReason();
+                    link.close();
+                    throw new IOException("TCP 連線未完成"
+                            + (why != null ? "：" + why
+                                    : "（12 秒逾時，眼鏡上一"
+                                    + "session 可能未結束，請等"
+                                    + "10 秒或重開 PC 螢幕 OFF/ON）"));
+                }
             }
             screenStreamer.start(projection, sink);
         } catch (Exception e) {
-            setStatus("螢幕串流啟動失敗：" + describe(e)
-                    + "\n檢查眼鏡 PC 螢幕 ON、USB 權限；回到觀眾模式");
-            if (screenStreamer != null) screenStreamer.stop();
             screenMode = false;
+            screenPending = false;
+            wantConnect = false;
+            latchDiag("[螢幕模式 8081] 啟動失敗：\n"
+                    + ScreenStreamer.stackTrace(e)
+                    + "\n目標 192.168.3.1:8081；檢查眼鏡 PC 螢幕 ON、"
+                    + "USB 直播/相簿 OFF。已停診斷畫面，複製 log 傳回");
+            // stop() would fire onStopped(null) and auto-restore
+            // the viewer, overwriting this diag (seen in v24 log:
+            // failure then "回到觀眾模式" 40 ms later).
+            if (screenStreamer != null) {
+                screenStreamer.stopSilently();
+            }
             ScreenStreamService.stop(this);
-            wantConnect = true;
-            restartWorker();
+            updateScreenButton();
         }
     }
 
     private void updateScreenButton() {
-        if (screenButton != null) {
-            screenButton.setText(screenMode ? "■ 停止串流" : "螢幕→眼鏡");
-        }
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (screenButton != null) {
+                    screenButton.setText(screenMode
+                            ? "■ 停止螢幕串流 (8081)"
+                            : screenPending
+                            ? "切換螢幕模式中… (8081)"
+                            : "螢幕 → 眼鏡 (8081)");
+                }
+            }
+        });
     }
 
     /** System-Ethernet path to the goggles screen receiver. */
@@ -1422,6 +1569,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         @Override public int backlogBytes() { return 0; }
+        @Override public void dropQueued() { }
         @Override public boolean isReady() { return socket.isConnected(); }
         @Override public String describe() {
             return "系統乙太網路 192.168.3.1:8081 已送 "
@@ -1435,17 +1583,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // ---- Worker ------------------------------------------------------------
 
     private synchronized void restartWorker() {
+        if (screenMode || screenPending) return;
         stopWorkerLocked();
         if (surface == null) return;
         running = true;
         worker = new Thread(new Runnable() {
             @Override public void run() { workerLoop(); }
         }, "cx10-stream");
+        lastWorker = worker;
         worker.start();
     }
 
     private synchronized void stopWorker() {
         stopWorkerLocked();
+    }
+
+    private volatile Thread lastWorker;
+    private boolean workerAlive() {
+        Thread t = lastWorker;
+        return t != null && t.isAlive();
     }
 
     private void stopWorkerLocked() {
@@ -2804,11 +2960,66 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    private void latchDiag(String text) {
+        diagLatched = true;
+        diagFrozen = text;
+        setStatus(text);
+        runOnUiThread(new Runnable() {
+            @Override public void run() { showDiag(); }
+        });
+    }
+
+    private void showDiag() {
+        if (diagPanel == null) return;
+        diagPanel.setVisibility(View.VISIBLE);
+        diagText.setText("【診斷已鎖定，手動關閉前不會消失】\n"
+                + diagFrozen + "\n\n=== 歷史 log ===\n"
+                + diagLog.snapshot());
+        diagScroll.post(new Runnable() {
+            @Override public void run() {
+                diagScroll.fullScroll(View.FOCUS_DOWN);
+            }
+        });
+    }
+
+    private void closeDiag() {
+        diagLatched = false;
+        diagFrozen = "";
+        if (diagPanel != null) diagPanel.setVisibility(View.GONE);
+        if (!debugVisible && !screenMode && !screenPending
+                && statusView != null) {
+            statusView.setVisibility(View.GONE);
+        }
+    }
+
+    private void copyDiagLog() {
+        ClipboardManager cm = (ClipboardManager)
+                getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText(
+                    "CX10 diag", diagLog.snapshot()));
+            Toast.makeText(this, "log 已複製", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void shareDiagLog() {
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_SUBJECT, "CX10 診斷 log");
+        send.putExtra(Intent.EXTRA_TEXT, diagLog.snapshot());
+        startActivity(Intent.createChooser(send, "分享診斷 log"));
+    }
+
     private void setStatus(final String text) {
         stateLine = text;
+        diagLog.add(text);
         runOnUiThread(new Runnable() {
             @Override public void run() {
-                if (debugVisible) statusView.setText(text);
+                if (debugVisible || screenMode || screenPending || diagLatched) {
+                    statusView.setVisibility(View.VISIBLE);
+                    statusView.setText(diagLatched ? diagFrozen : text);
+                }
+                if (diagLatched) showDiag();
                 String first = text;
                 int nl = first.indexOf('\n');
                 if (nl >= 0) first = first.substring(0, nl);
@@ -2824,7 +3035,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         && recorder.isFinalizing()) {
                     pillView.setText("●錄影存檔中 " + first);
                 } else {
-                    pillView.setText("● " + first);
+                    pillView.setText((screenMode || screenPending
+                            ? "[螢幕8081] " : "[觀眾8080] ") + first);
                 }
             }
         });

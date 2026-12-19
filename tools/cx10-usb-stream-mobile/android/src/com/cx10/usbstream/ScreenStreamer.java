@@ -20,6 +20,8 @@ import android.view.Surface;
 import android.view.WindowManager;
 
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -41,7 +43,7 @@ import java.nio.FloatBuffer;
  * bars and portrait gets side bars instead of a stretched
  * picture. Rotation changes resize the virtual display.
  *
- * Backpressure: if the sink backlog grows past ~1.2 MB,
+ * Backpressure: if the sink backlog grows past ~256 KB,
  * non-keyframe units are dropped (sequence numbers are only
  * assigned at send time in TcpClient, so the byte stream
  * stays valid) and a fresh keyframe is requested once the
@@ -52,6 +54,7 @@ public final class ScreenStreamer {
     public interface Sink {
         void send(byte[] data, boolean keyframe) throws IOException;
         int backlogBytes();
+        void dropQueued();
         boolean isReady();
         String describe();
         void close();
@@ -66,11 +69,12 @@ public final class ScreenStreamer {
     public static final int OUT_H = 720;
     public static final int OUT_FPS = 30;
     public static final int OUT_BITRATE = 8_000_000;
-    private static final int BACKLOG_DROP_BYTES = 1200 * 1024;
+    private static final int BACKLOG_DROP_BYTES = 256 * 1024;
 
     private final Context context;
     private final Listener listener;
     private volatile boolean running;
+    private volatile boolean suppressStopped;
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
     private SurfaceTexture captureTexture;
@@ -91,6 +95,9 @@ public final class ScreenStreamer {
     private volatile long statFrames;
     private volatile long statBytes;
     private volatile long statDropped;
+    private volatile long statKeyframes;
+    private volatile long statFirstKeyBytes;
+    private volatile String statFormat = "";
     private volatile String statEncoder = "-";
     private boolean needKeyframeAfterDrop;
 
@@ -115,42 +122,83 @@ public final class ScreenStreamer {
         this.sink = sink;
         running = true;
 
-        MediaFormat format = MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_HEVC, OUT_W, OUT_H);
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, OUT_BITRATE);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, OUT_FPS);
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-        if (Build.VERSION.SDK_INT >= 30) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-        }
-        // Repeat the last frame when the screen is static so
-        // the goggles' 10 s idle timeout never fires and the
-        // picture stays live after a pause.
-        format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,
-                500_000L);
-        try {
-            format.setInteger(MediaFormat.KEY_BITRATE_MODE,
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
-        } catch (Exception ignored) { }
-        encoder = MediaCodec.createEncoderByType(
-                MediaFormat.MIMETYPE_VIDEO_HEVC);
-        statEncoder = encoder.getName();
-        encoder.configure(format, null, null,
-                MediaCodec.CONFIGURE_FLAG_ENCODE);
-        encoderSurface = encoder.createInputSurface();
-        encoder.start();
-
-        projection.registerCallback(new MediaProjection.Callback() {
-            @Override public void onStop() {
-                stopInternal("螢幕擷取被系統停止（授權撤銷或投影結束）");
+        // v25: Pad 5 field log showed IllegalArgumentException
+        // synchronously in start(), after 8081 connected but
+        // before the "啟動中" status: the HEVC encoder rejected
+        // one of the optional MediaFormat keys in configure()
+        // (low-latency / repeat-previous-frame / VBR are not
+        // supported by every vendor encoder, and configure()
+        // throws IllegalArgumentException for unsupported
+        // parameters). Try a degradation ladder instead of
+        // failing the whole stream; static-screen repeat is
+        // also covered by VirtualDisplay redraws on change,
+        // and the goggles idle timeout is the only loss.
+        String[] attemptNames = {
+                "full(low-latency+repeat+vbr)",
+                "no-low-latency(repeat+vbr)",
+                "minimal(no-low-latency/repeat/vbr)"};
+        Exception lastError = null;
+        for (int attempt = 0; attempt < attemptNames.length
+                && encoder == null; attempt++) {
+            MediaFormat format = MediaFormat.createVideoFormat(
+                    MediaFormat.MIMETYPE_VIDEO_HEVC, OUT_W, OUT_H);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, OUT_BITRATE);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, OUT_FPS);
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            if (attempt == 0 && Build.VERSION.SDK_INT >= 30) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
-        }, null);
+            if (attempt < 2) {
+                // Repeat last frame on static screen so the
+                // goggles' 10 s idle timeout never fires.
+                format.setLong(
+                        MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,
+                        500_000L);
+                format.setInteger(MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities
+                                .BITRATE_MODE_VBR);
+            }
+            MediaCodec candidate = null;
+            try {
+                candidate = MediaCodec.createEncoderByType(
+                        MediaFormat.MIMETYPE_VIDEO_HEVC);
+                candidate.configure(format, null, null,
+                        MediaCodec.CONFIGURE_FLAG_ENCODE);
+                Surface surface = candidate.createInputSurface();
+                candidate.start();
+                encoder = candidate;
+                encoderSurface = surface;
+                statEncoder = encoder.getName()
+                        + " [" + attemptNames[attempt] + "]";
+            } catch (Exception e) {
+                lastError = e;
+                listener.onStatus("[螢幕模式 8081] 編碼器參數 "
+                        + attemptNames[attempt] + " 被拒，降級重試\n"
+                        + stackTrace(e));
+                if (candidate != null) {
+                    try { candidate.release(); }
+                    catch (Exception ignored) { }
+                }
+            }
+        }
+        if (encoder == null) {
+            running = false;
+            throw new IOException("HEVC 編碼器所有參數組合都被拒："
+                    + (lastError != null ? stackTrace(lastError) : "?"));
+        }
 
         glThread = new HandlerThread("cx10-screen-gl");
         glThread.start();
         glHandler = new Handler(glThread.getLooper());
+        // Non-null handler: some Android versions reject a
+        // null handler in registerCallback.
+        projection.registerCallback(new MediaProjection.Callback() {
+            @Override public void onStop() {
+                stopInternal("螢幕擷取被系統停止（授權撤銷或投影結束）");
+            }
+        }, glHandler);
         glHandler.post(new Runnable() {
             @Override public void run() { setupGlAndCapture(); }
         });
@@ -164,6 +212,17 @@ public final class ScreenStreamer {
     }
 
     public void stop() {
+        stopInternal(null);
+    }
+
+    public void stopWithReason(String reason) {
+        stopInternal(reason);
+    }
+
+    /** Stop without firing onStopped (caller already latched
+     *  its own diagnostic; auto-restore must not overwrite). */
+    public void stopSilently() {
+        suppressStopped = true;
         stopInternal(null);
     }
 
@@ -206,13 +265,22 @@ public final class ScreenStreamer {
             sink = null;
         }
         ScreenStreamService.stop(context);
-        listener.onStopped(reason);
+        if (!suppressStopped) listener.onStopped(reason);
+    }
+
+    public static String stackTrace(Throwable e) {
+        StringWriter sw = new StringWriter();
+        e.printStackTrace(new PrintWriter(sw));
+        return sw.toString().trim();
     }
 
     public String statsLine() {
         return "螢幕→眼鏡 推流中 " + statFrames + " 幀 "
                 + (statBytes / 1024) + "KB"
                 + (statDropped > 0 ? " 丟棄 " + statDropped : "")
+                + " key=" + statKeyframes
+                + " firstKey=" + statFirstKeyBytes + "B"
+                + (statFormat.isEmpty() ? "" : " fmt=" + statFormat)
                 + "\n" + (sink != null ? sink.describe() : "-")
                 + " 編碼器 " + statEncoder + " 無聲音";
     }
@@ -253,7 +321,7 @@ public final class ScreenStreamer {
                     + " → 1280x720（黑邊保持比例）\n"
                     + (sink != null ? sink.describe() : "-"));
         } catch (Exception e) {
-            stopInternal("擷取初始化失敗：" + e);
+            stopInternal("擷取初始化失敗：\n" + stackTrace(e));
         }
     }
 
@@ -340,7 +408,7 @@ public final class ScreenStreamer {
             egl.setPresentationTime(System.nanoTime());
             egl.swapBuffers();
         } catch (Exception e) {
-            stopInternal("GL 繪製失敗：" + e);
+            stopInternal("GL 繪製失敗：\n" + stackTrace(e));
         }
     }
 
@@ -426,6 +494,7 @@ public final class ScreenStreamer {
                         csd0 = new byte[csd.remaining()];
                         csd.get(csd0);
                     }
+                    statFormat = out.toString();
                     listener.onStatus("編碼格式就緒 "
                             + out.getInteger(MediaFormat.KEY_WIDTH) + "x"
                             + out.getInteger(MediaFormat.KEY_HEIGHT)
@@ -462,7 +531,15 @@ public final class ScreenStreamer {
                         boolean isKey = keyframe
                                 || HevcSendPrep.isKeyframe(
                                         scratch, 0, info.size);
-                        if (!isKey
+                        if (!sink.isReady()) {
+                            // v26: never queue encoded units
+                            // before/without TCP; stale keyframes
+                            // buried under backlog were the v25
+                            // field failure. Next keyframe after
+                            // reconnect resyncs.
+                            statDropped++;
+                            needKeyframeAfterDrop = true;
+                        } else if (!isKey
                                 && sink.backlogBytes()
                                         > BACKLOG_DROP_BYTES) {
                             // Link cannot keep up: drop this unit
@@ -471,11 +548,23 @@ public final class ScreenStreamer {
                             statDropped++;
                             needKeyframeAfterDrop = true;
                         } else {
+                            if (isKey && sink.backlogBytes()
+                                    > BACKLOG_DROP_BYTES) {
+                                // Fresh keyframe supersedes all
+                                // queued stale units.
+                                sink.dropQueued();
+                            }
                             byte[] ready = HevcSendPrep.prepare(
                                     scratch, 0, info.size, csd0);
                             sink.send(ready, isKey);
                             statFrames++;
                             statBytes += ready.length;
+                            if (isKey) {
+                                statKeyframes++;
+                                if (statFirstKeyBytes == 0) {
+                                    statFirstKeyBytes = ready.length;
+                                }
+                            }
                             if (needKeyframeAfterDrop && !isKey
                                     && sink.backlogBytes()
                                             < BACKLOG_DROP_BYTES / 4) {
@@ -499,8 +588,8 @@ public final class ScreenStreamer {
             }
         } catch (Exception e) {
             if (running) {
-                stopInternal("推流失敗：" + e
-                        + "（眼鏡 PC 螢幕是否 ON、USB 是否拔除）");
+                stopInternal("推流失敗：\n" + stackTrace(e)
+                        + "\n（眼鏡 PC 螢幕是否 ON、USB 是否拔除）");
             }
         }
     }

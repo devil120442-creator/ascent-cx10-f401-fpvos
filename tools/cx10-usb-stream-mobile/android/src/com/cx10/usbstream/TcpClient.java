@@ -49,7 +49,7 @@ public final class TcpClient {
     private final byte[] ourIp;
     private final byte[] peerIp;
     private final int peerPort;
-    private final int localPort;
+    private int localPort;
     private final byte[] fallbackPeerMac;
 
     private int state = ST_ARP;
@@ -90,6 +90,22 @@ public final class TcpClient {
     private int peerWindow = 65535;
     private int peerWindowScale;
     private long lastAckProgressMs;
+    private long rtoMs = 500;
+    private boolean offeredWindowScale;
+    // v27 SYN compatibility ladder: 0=MSS+WScale (v26), 1=MSS only
+    // (v25, field-proven to connect), 2=no options. Each step also
+    // rotates local port + ISN so a stale TIME_WAIT / half-open
+    // incarnation on the goggles (pc_screen backlog=1, one sender)
+    // cannot swallow every SYN of the new attempt.
+    private int synPhase;
+    private String lastPeerTcpDiag = "none";
+    public int peerWindowBytes() { return peerWindow; }
+    public int inFlightBytes() { return sndNxt - sndUna; }
+    public synchronized int queuedBytes() { return sendQueueBytes; }
+    public synchronized int unackedBytes() { return unacked.length; }
+    public long ackAgeMs(long nowMs) {
+        return lastAckProgressMs == 0 ? -1 : nowMs - lastAckProgressMs;
+    }
     public long txPayloadBytes;
     public long retransmits;
 
@@ -210,6 +226,15 @@ public final class TcpClient {
         return localPort;
     }
 
+    public String synMode() {
+        return synPhase == 0 ? "mss+wscale"
+                : synPhase == 1 ? "mss-only" : "no-options";
+    }
+
+    public String lastPeerTcpDiag() {
+        return lastPeerTcpDiag;
+    }
+
     public void start(long nowMs) throws IOException {
         startMs = nowMs;
         lastRxMs = nowMs;
@@ -234,9 +259,32 @@ public final class TcpClient {
                 }
             }
         } else if (state == ST_SYN) {
-            if (nowMs - lastSynMs >= 1000) {
-                if (++synRetries > 10) {
-                    close("TCP SYN 無回應（眼鏡服務未 ON：觀眾模式需 USB 直播、螢幕模式需 PC 螢幕）");
+            if (nowMs - lastSynMs >= 500) {
+                synRetries++;
+                if (synRetries == 6 || synRetries == 13) {
+                    // Compatibility fallback (v27): v26 added the
+                    // Window Scale option and the field unit then
+                    // never answered SYN (rx=1 = ARP only), while
+                    // v25 MSS-only connected. Degrade options and
+                    // rotate the 4-tuple to escape any stale
+                    // incarnation held by the single-sender
+                    // receiver.
+                    synPhase++;
+                    localPort = localPort >= 60999 ? 40000 : localPort + 1;
+                    isn += 0x10000;
+                    offeredWindowScale = false;
+                    peerWindowScale = 0;
+                    sendSynSegment(nowMs);
+                } else if (synRetries > 20) {
+                    close("TCP SYN 無回應 port=" + peerPort
+                            + " arp=" + arpResolved
+                            + " rx=" + rxFrames + " tx=" + txFrames
+                            + " synMode=" + synMode()
+                            + " localPort=" + localPort
+                            + " lastPeerTcp=" + lastPeerTcpDiag
+                            + "（arp=false/rx=0=眼鏡網路未回應或介面被佔；"
+                            + "arp=true 且 lastPeerTcp=none=服務未 ON 或"
+                            + "上一 session 未結束，請 PC 螢幕 OFF/ON）");
                 } else {
                     sendSynSegment(nowMs);
                 }
@@ -251,18 +299,17 @@ public final class TcpClient {
             }
             pumpSend(nowMs);
             if (unacked.length > 0 && lastAckProgressMs > 0
-                    && nowMs - lastAckProgressMs >= 500) {
-                // RTO: USB bulk is reliable, so this means the
-                // peer stopped ACKing (receiver stall/restart).
-                // Resend the unacked tail from sndUna.
+                    && nowMs - lastAckProgressMs >= rtoMs) {
+                // RTO / persist probe: resend only the first
+                // unacked segment (v25 resent the whole tail,
+                // which can flood a stalled receiver and make
+                // ACK recovery worse). Back off 500->2000 ms;
+                // ACK progress resets rtoMs below.
                 lastAckProgressMs = nowMs;
+                rtoMs = Math.min(rtoMs * 2, 2000);
                 retransmits++;
-                int off = 0;
-                while (off < unacked.length) {
-                    int n = Math.min(OUR_MSS, unacked.length - off);
-                    sendTcp(sndUna + off, rcvNxt, 0x18, unacked, off, n);
-                    off += n;
-                }
+                int n = Math.min(OUR_MSS, unacked.length);
+                sendTcp(sndUna, rcvNxt, 0x18, unacked, 0, n);
             }
             if (nowMs - lastRxMs >= 10000
                     && nowMs - lastKeepaliveMs >= 10000) {
@@ -349,6 +396,21 @@ public final class TcpClient {
         if (end - off < 20) return;
         int srcPort = u16(f, off);
         int dstPort = u16(f, off + 2);
+        if (srcPort == peerPort) {
+            int fl = f[off + 13] & 0xff;
+            int doff = ((f[off + 12] >> 4) & 0x0f) * 4;
+            StringBuilder optHex = new StringBuilder();
+            for (int i = off + 20; i < Math.min(end, off + doff); i++) {
+                optHex.append(String.format("%02x", f[i] & 0xff));
+            }
+            lastPeerTcpDiag = "src=" + srcPort + " dst=" + dstPort
+                    + " flags=0x" + Integer.toHexString(fl)
+                    + " seq=" + s32(f, off + 4)
+                    + " ack=" + s32(f, off + 8)
+                    + " ackDelta=" + (s32(f, off + 8) - (isn + 1))
+                    + " win=" + u16(f, off + 14)
+                    + " opts=" + (optHex.length() == 0 ? "-" : optHex);
+        }
         if (srcPort != peerPort || dstPort != localPort) return;
         int seq = s32(f, off + 4);
         int ack = s32(f, off + 8);
@@ -404,7 +466,11 @@ public final class TcpClient {
                     if (kind == 1) { opt++; continue; }
                     int olen = f[opt + 1] & 0xff;
                     if (olen < 2 || opt + olen > payloadOff) break;
-                    if (kind == 3 && olen == 3) {
+                    if (kind == 3 && olen == 3 && offeredWindowScale) {
+                        // RFC 7323: scaling only if both SYNs
+                        // carried the option. Applying a scale we
+                        // never offered overshoots the receive
+                        // window and ACKs stall at the edge.
                         peerWindowScale = Math.min(f[opt + 2] & 0xff, 14);
                     }
                     opt += olen;
@@ -433,6 +499,7 @@ public final class TcpClient {
             int acked = ack - sndUna;
             sndUna = ack;
             lastAckProgressMs = nowMs;
+            rtoMs = 500;
             if (acked >= unacked.length) {
                 unacked = new byte[0];
             } else if (acked > 0) {
@@ -552,7 +619,8 @@ public final class TcpClient {
     private void sendTcp(int seq, int ack, int flags,
                          byte[] payload, int pOff, int pLen) throws IOException {
         boolean syn = (flags & 0x02) != 0;
-        int tcpLen = 20 + (syn ? 4 : 0) + pLen;
+        int headerLen = 20 + (syn ? (synPhase == 0 ? 8 : synPhase == 1 ? 4 : 0) : 0);
+        int tcpLen = headerLen + pLen;
         int ipLen = 20 + tcpLen;
         byte[] frame = new byte[14 + ipLen];
         System.arraycopy(peerMac, 0, frame, 0, 6);
@@ -573,16 +641,23 @@ public final class TcpClient {
         put16(frame, tcp + 2, peerPort);
         put32(frame, tcp + 4, seq);
         put32(frame, tcp + 8, ack);
-        frame[tcp + 12] = (byte) (((20 + (syn ? 4 : 0)) / 4) << 4);
+        frame[tcp + 12] = (byte) ((headerLen / 4) << 4);
         frame[tcp + 13] = (byte) flags;
         put16(frame, tcp + 14, WINDOW);
-        if (syn) {
+        if (syn && synPhase < 2) {
             frame[tcp + 20] = 2; // MSS
             frame[tcp + 21] = 4;
             put16(frame, tcp + 22, OUR_MSS);
+            if (synPhase == 0) {
+                offeredWindowScale = true;
+                frame[tcp + 24] = 3; // Window Scale
+                frame[tcp + 25] = 3;
+                frame[tcp + 26] = 2; // shift 2
+                frame[tcp + 27] = 1; // NOP pad
+            }
         }
         if (pLen > 0) {
-            System.arraycopy(payload, pOff, frame, tcp + 20, pLen);
+            System.arraycopy(payload, pOff, frame, tcp + headerLen, pLen);
         }
         put16(frame, tcp + 16, tcpChecksum(frame, tcp, tcpLen));
         send(frame);

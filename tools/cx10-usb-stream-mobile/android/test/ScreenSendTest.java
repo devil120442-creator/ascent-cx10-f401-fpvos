@@ -162,6 +162,56 @@ public class ScreenSendTest {
         check(net.sent.size() > framesBeforeRto && tcp.retransmits == 1,
                 "RTO retransmits unacked tail");
 
+        // v26: SYN offers MSS+WScale; scaled window honoured.
+        FakeNet net2 = new FakeNet();
+        TcpClient tcp2 = new TcpClient(net2, net2, OUR_MAC, OUR_IP,
+                PEER_IP, 8081, 40000, PEER_MAC, 2000);
+        tcp2.start(0);
+        tcp2.onFrame(peerArpReply(), 42, 10);
+        byte[] syn = net2.sent.get(net2.sent.size() - 1);
+        check(((syn[14 + 20 + 12] >> 4) & 0xf) == 7,
+                "SYN header 28B with options");
+        check(syn[14 + 20 + 24] == 3 && syn[14 + 20 + 26] == 2,
+                "SYN offers window scale 2");
+        // SYN-ACK window 1000 with wscale 2 -> effective 4000.
+        byte[] sa = new byte[14 + 20 + 28];
+        System.arraycopy(peerTcp(9000, 2001, 0x12, 1000), 0, sa, 0, 54);
+        TcpClient.put16(sa, 14 + 2, 48);
+        sa[14 + 20 + 12] = 7 << 4;
+        sa[14 + 20 + 20] = 2; sa[14 + 20 + 21] = 4;
+        TcpClient.put16(sa, 14 + 20 + 22, 1460);
+        sa[14 + 20 + 24] = 3; sa[14 + 20 + 25] = 3;
+        sa[14 + 20 + 26] = 2; sa[14 + 20 + 27] = 1;
+        tcp2.onFrame(sa, sa.length, 20);
+        check(tcp2.isEstablished() && tcp2.peerWindowBytes() == 1000,
+                "SYN-ACK window unscaled, got "
+                        + tcp2.peerWindowBytes());
+        byte[] ack2 = peerTcp(9001, 2001, 0x10, 1000);
+        tcp2.onFrame(ack2, ack2.length, 30);
+        check(tcp2.peerWindowBytes() == 4000,
+                "later window scaled x4, got "
+                        + tcp2.peerWindowBytes());
+
+        // v26 RTO retransmits only first segment, not whole tail.
+        FakeNet net3 = new FakeNet();
+        TcpClient tcp3 = new TcpClient(net3, net3, OUR_MAC, OUR_IP,
+                PEER_IP, 8081, 40000, PEER_MAC, 3000);
+        tcp3.start(0);
+        tcp3.onFrame(peerArpReply(), 42, 10);
+        byte[] sa3 = peerTcp(7000, 3001, 0x12, 60000);
+        tcp3.onFrame(sa3, sa3.length, 20);
+        byte[] big = new byte[20000];
+        tcp3.queueSend(big, 0, big.length);
+        tcp3.tick(30);
+        int beforeRto = net3.sent.size();
+        tcp3.tick(30 + 600);
+        int rtoPayload = 0;
+        for (int i = beforeRto; i < net3.sent.size(); i++) {
+            rtoPayload += payloadLen(net3.sent.get(i));
+        }
+        check(rtoPayload == 1460,
+                "RTO one segment only, got " + rtoPayload);
+
         if (failures > 0) {
             System.out.println("ScreenSendTest FAILURES=" + failures);
             System.exit(1);

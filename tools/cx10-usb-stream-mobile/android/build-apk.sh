@@ -53,6 +53,10 @@ mkdir -p "$WORK/test"
   src/com/cx10/usbstream/TcpClient.java test/ScreenSendTest.java
 "$JAVA_HOME/bin/java" -cp "$WORK/test" ScreenSendTest
 
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -d "$WORK/test" \
+  src/com/cx10/usbstream/DiagLog.java test/DiagLogTest.java
+"$JAVA_HOME/bin/java" -cp "$WORK/test" DiagLogTest
+
 mkdir -p "$WORK/classes" "$WORK/dex"
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
   -d "$WORK/classes" src/com/cx10/usbstream/*.java
