@@ -8,7 +8,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 
 /**
  * Foreground service shell for MediaProjection screen capture
@@ -22,15 +24,38 @@ import android.os.IBinder;
 public final class ScreenStreamService extends Service {
 
     private static final String CHANNEL = "cx10-screen-stream";
-    private static final int NOTIF_ID = 20;
+    private static final int NOTIF_ID = 21;
 
-    public static void start(Context context) {
+    private static volatile boolean foregroundReady;
+    private static Runnable readyCallback;
+
+    /**
+     * Start the FGS and run onReady only after startForeground()
+     * has completed. Android (Pad 5 / Android 13+ in the field,
+     * stricter on 14) throws SecurityException from
+     * getMediaProjection() unless a mediaProjection FGS is
+     * already running -- starting it afterwards is too late.
+     */
+    public static synchronized void start(Context context,
+                                          Runnable onReady) {
+        if (foregroundReady) {
+            new Handler(Looper.getMainLooper()).post(onReady);
+            return;
+        }
+        readyCallback = onReady;
         Intent intent = new Intent(context, ScreenStreamService.class);
         if (Build.VERSION.SDK_INT >= 26) {
             context.startForegroundService(intent);
         } else {
             context.startService(intent);
         }
+    }
+
+    private static synchronized void markReady() {
+        foregroundReady = true;
+        Runnable cb = readyCallback;
+        readyCallback = null;
+        if (cb != null) cb.run();
     }
 
     public static void stop(Context context) {
@@ -62,6 +87,16 @@ public final class ScreenStreamService extends Service {
         } else {
             startForeground(NOTIF_ID, notif);
         }
+        markReady();
+    }
+
+    @Override
+    public void onDestroy() {
+        synchronized (ScreenStreamService.class) {
+            foregroundReady = false;
+            readyCallback = null;
+        }
+        super.onDestroy();
     }
 
     @Override

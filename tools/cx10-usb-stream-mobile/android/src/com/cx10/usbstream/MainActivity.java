@@ -1289,17 +1289,38 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             setStatus("螢幕擷取授權被拒，維持觀眾模式");
             return;
         }
-        MediaProjectionManager mpm = (MediaProjectionManager)
-                getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        final MediaProjection projection =
-                mpm.getMediaProjection(resultCode, data);
-        if (projection == null) {
-            setStatus("取得 MediaProjection 失敗，維持觀眾模式");
-            return;
-        }
-        // Foreground service first (Android requirement), then
-        // stop the viewer: one USB link, one direction at a time.
-        ScreenStreamService.start(this);
+        // v21 fix: the mediaProjection FGS must be RUNNING
+        // (startForeground completed) before getMediaProjection,
+        // otherwise Android throws SecurityException (Pad 5
+        // field crash in v20, which called getMediaProjection
+        // first and started the service afterwards).
+        final int rc = resultCode;
+        final Intent resultData = data;
+        ScreenStreamService.start(this, new Runnable() {
+            @Override public void run() {
+                MediaProjectionManager mpm = (MediaProjectionManager)
+                        getSystemService(
+                                Context.MEDIA_PROJECTION_SERVICE);
+                MediaProjection projection = null;
+                try {
+                    projection = mpm.getMediaProjection(rc, resultData);
+                } catch (SecurityException e) {
+                    setStatus("MediaProjection 被系統拒絕（前台服務）："
+                            + e.getMessage() + "，維持觀眾模式");
+                    ScreenStreamService.stop(MainActivity.this);
+                    return;
+                }
+                if (projection == null) {
+                    setStatus("取得 MediaProjection 失敗，維持觀眾模式");
+                    ScreenStreamService.stop(MainActivity.this);
+                    return;
+                }
+                beginScreenStream(projection);
+            }
+        });
+    }
+
+    private void beginScreenStream(final MediaProjection projection) {
         screenMode = true;
         wantConnect = false;
         if (recorder != null) recorder.stop();
