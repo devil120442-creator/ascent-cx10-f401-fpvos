@@ -11,8 +11,8 @@ import (
 	"testing"
 )
 
-const wantFirmwareSHA256 = "11d9e75a1d929d33d2bd30148aae0f33f84af85392f22b795996abc359831b36"
-const wantFirmwareSize = 21623955
+const wantFirmwareSHA256 = "5fb37d28e73e9975c61e93c34817d2eb5fc5031f3b10e932f6042454b491d302"
+const wantFirmwareSize = 19657861
 
 func TestEmbeddedWebFiles(t *testing.T) {
 	// index.html / app.js 引用的關鍵檔案必須都在內嵌清單裡。
