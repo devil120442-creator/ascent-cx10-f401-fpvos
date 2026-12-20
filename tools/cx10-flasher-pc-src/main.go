@@ -29,8 +29,8 @@ var webFS embed.FS
 //go:embed firmware
 var firmwareFS embed.FS
 
-const firmwareName = "fpvos-ascent-f401-bt1120-2026.11.beta1+g61f4aaa9-dirty.fwu"
-const firmwareRelease = "2026.11.beta1+g61f4aaa9-dirty (CX10 board 401, BT.1120)"
+const firmwareName = "fpvos-cx10-lou-base-r118.fwu"
+const firmwareRelease = "lou-base-r118 (CX10 board 401, stock 18.21.17 -> fpvOS)"
 
 func firmwareBytes() ([]byte, error) {
 	return firmwareFS.ReadFile("firmware/" + firmwareName)
@@ -169,7 +169,7 @@ func main() {
 	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
 
 	fmt.Println("==================================================")
-	fmt.Println(" CX10 fpvOS Flasher（一鍵啟動版）")
+	fmt.Println(" CX10 原廠刷回 r118 Flasher（一鍵啟動版）")
 	fmt.Println("==================================================")
 	fmt.Printf(" Flasher 網址：%s\n", url)
 	fmt.Printf(" 內嵌韌體：%s\n", firmwareName)
@@ -182,15 +182,18 @@ func main() {
 	fmt.Println("  2. 瀏覽器必須用 Chrome 或 Edge（Web Serial 需求），")
 	fmt.Println("     其他瀏覽器無法連接裝置。")
 	fmt.Println("  3. 頁面按 Connect，選 1d6e:0101 裝置。")
-	fmt.Println("  4. 先只做辨識測試：確認顯示 Caddx Ascent HD")
-	fmt.Println("     Goggles CX10 (F401) 與 stock 18.21.17，")
-	fmt.Println("     不要按刷入。")
+	fmt.Println("  4. 先確認顯示 Caddx Ascent HD Goggles CX10 (F401)")
+	fmt.Println("     與 stock 18.21.17；身份/版本不符不要刷，")
+	fmt.Println("     把頁面 log 全文截圖回報。")
 	fmt.Println("  5. 韌體已內嵌，會出現在頁面韌體選單；也可從")
 	fmt.Printf("     %sfirmware/%s 下載。\n", url, firmwareName)
 	fmt.Println()
 	fmt.Println(" 安全警告：")
-	fmt.Println("  - 首次刷入未實機驗證，有變磚風險，刷後可能無畫面。")
-	fmt.Println("  - 刷入前備妥原廠 18.21.17 復原映像與穩定供電。")
+	fmt.Println("  - backend 為 GPT 已修版（4f234e94…），2026-12-20")
+	fmt.Println("    已實機回原廠成功；但原廠->r118 bootstrap 安裝")
+	fmt.Println("    尚未實機跑過，仍有變磚風險，勿斷電/拔線。")
+	fmt.Println("  - 刷入中會重開機並要求再選 RAM updater 埠")
+	fmt.Println("    （1d6b:0104）；選錯/身份不符會自動中止。")
 	fmt.Println("  - 身份不符時 flasher 會中止，不要繞過檢查。")
 	fmt.Println()
 	fmt.Println(" 關閉方式：關閉此視窗，或按 Ctrl+C。")
