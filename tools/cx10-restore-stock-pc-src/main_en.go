@@ -4,7 +4,9 @@
 //
 // 裝置現處 fpvOS recovery (USB 網路 192.168.3.1、SSH root/root 為
 // fpvOS 公開預設、黑畫面正常).本工具內嵌新版 backend
-//  (fpvos-update multicall binary, 含 whole-flash fallback)與
+//
+//	(fpvos-update multicall binary, 含 whole-flash fallback)與
+//
 // board-401 .fwu, 流程: 等裝置 → SSH → 身份/掛載檢查 (正常運行中的 /persist 先 quiesce 卸載)→ 上傳 backend
 // 到 /tmp 並核對 SHA-256 → backend preflight (唯讀, GPT/bank 判定)→
 // 上傳 .fwu 並核對 SHA-256 → verify (解包驗證;install 內部也會再
@@ -249,7 +251,7 @@ const (
 	envRunning                 // 已安裝 fpvOS 正常運行, 須先進 recovery
 )
 
-// runningMount 判斷掛載是否為已安裝 fpvOS 正常運行時的預期掛載: 
+// runningMount 判斷掛載是否為已安裝 fpvOS 正常運行時的預期掛載:
 // overlay root (lower=/rom squashfs、upper=/overlay tmpfs)or squashfs
 // root.原地寫入正在運行的 root bank 不安全 (backend 的
 // writable_ubi_detached 也會因 root/persist UBI 附著拒絕), 必須走
@@ -362,7 +364,7 @@ func fpvDataUBIAttached(c remoteClient, out io.Writer) (bool, error) {
 	return false, nil
 }
 
-// checkMounts 複刻 update-helper 的 check_mounts (非 stock 路徑): 
+// checkMounts 複刻 update-helper 的 check_mounts (非 stock 路徑):
 // quiesce 後只允許 RAM/虛擬檔案系統, 持久儲存仍掛載就拒絕.
 func checkMounts(mounts string) error {
 	rootOK := false
@@ -385,7 +387,7 @@ func checkMounts(mounts string) error {
 }
 
 // quiesce 鏡像 update-helper clean 的停服務順序, 但拆成逐步執行、
-// 每步以狀態驗證為準 (掛載消失、UBI 分離), 不依賴指令輸出文字: 
+// 每步以狀態驗證為準 (掛載消失、UBI 分離), 不依賴指令輸出文字:
 // 實機曾發生腳本 exit 0 但 QUIESCE_OK 被 SSH 截斷而誤判失敗.
 // 步驟指令輸出截斷但狀態正確即通過;狀態不對才失敗, log 印出
 // 該步指令、exit code 與原始輸出.S46 只分離自己 attach 的 UBI;
@@ -431,7 +433,18 @@ var quiesceSteps = []quiesceStep{
 		`if awk '$2 == "/opt/kestrel" { f=1 } END { exit !f }' /proc/mounts; then umount /opt/kestrel; fi`,
 		mountGone("/opt/kestrel")},
 	{"Stop S46kestrel-state (unmount /persist)",
-		"[ ! -x /etc/init.d/S46kestrel-state ] || /etc/init.d/S46kestrel-state stop",
+		// 實機 r118：S46 stop exit 0 但 /persist 仍掛載（疊加掛載只卸
+		// 一層或 umount 失敗未傳播）。sync 後迴圈卸載至消失（最多 5
+		// 次），每次印佔用者診斷（fd/cwd/exe 指向 /persist 者）進 log，
+		// 最終以掛載消失為準，不信任 exit code。
+		`sync; [ ! -x /etc/init.d/S46kestrel-state ] || /etc/init.d/S46kestrel-state stop; ` +
+			`i=0; while awk '$2 == "/persist" { f=1 } END { exit !f }' /proc/mounts && [ $i -lt 5 ]; do ` +
+			`i=$((i+1)); echo "persist still mounted, unmount retry $i"; ` +
+			`for d in /proc/[0-9]*; do for l in $d/fd/* $d/cwd $d/exe; do ` +
+			`t=$(readlink "$l" 2>/dev/null); case "$t" in /persist|/persist/*) ` +
+			`echo "holder $d $l -> $t $(cat $d/comm 2>/dev/null)";; esac; done; done; ` +
+			`sync; umount /persist || sleep 1; done; ` +
+			`awk '$2 == "/persist" { f=1 } END { exit f }' /proc/mounts`,
 		mountGone("/persist")},
 	{"sync", "sync", nil},
 	{"Stop SD (S45ar9311-sd)",
@@ -547,8 +560,85 @@ func readResultFile(c remoteClient, out io.Writer, path string) (int, error) {
 	return strconv.Atoi(strings.TrimSpace(body))
 }
 
-// installFlow 是完整安裝流程;out 同時顯示與存 log.不讀使用者輸入: 
-// 安全檢查 (身份/掛載/hash/preflight/verify)全通過即直接寫入, 
+var (
+	verifyPollAttempts = 60
+	verifyPollInterval = 2 * time.Second
+)
+
+// runVerify runs backend verify in the background and reads the result
+// files back with small queries. 2026-12-20 hardware: foreground verify
+// lost its entire SSH output (incl. sentinel) 5/5; verify itself always
+// prints. Same result-file pattern as clean/install; never skipped.
+func runVerify(c remoteClient, out io.Writer) error {
+	diag, _, derr := execQuery(c, out, "pre-verify diag",
+		"df -k /tmp; ls -l "+remoteBackend+" "+remoteFirmware+"; head -3 /proc/meminfo",
+		func(body string) bool { return strings.Contains(body, "/tmp") })
+	if derr == nil {
+		fmt.Fprintf(out, "pre-verify diag:\n%s", diag)
+	} else {
+		fmt.Fprintf(out, "pre-verify diag failed (not blocking verify): %v\n", derr)
+	}
+	clean, crc, err := execQuery(c, out, "clear verify result",
+		"rm -f /tmp/cx10-verify.rc /tmp/cx10-verify.out; echo VERIFY_CLEANED",
+		func(body string) bool { return strings.Contains(body, "VERIFY_CLEANED") })
+	if err != nil || crc != 0 || !strings.Contains(clean, "VERIFY_CLEANED") {
+		return fmt.Errorf("clear verify result failed rc=%d err=%v out=%q, stopping (nothing written)",
+			crc, err, strings.TrimSpace(clean))
+	}
+	startCmd := "nohup sh -c 'd=$(mktemp -d /tmp/cx10-verify.XXXXXX); " +
+		"if [ -n \"$d\" ]; then chmod 700 \"$d\"; " +
+		remoteBackend + " verify " + remoteFirmware + " \"$d\"; rc=$?; " +
+		"echo \"verify rc=$rc\"; ls -l \"$d\"; rm -rf \"$d\"; " +
+		"else rc=127; echo \"mktemp failed\"; fi; " +
+		"echo $rc > /tmp/cx10-verify.rc' " +
+		"> /tmp/cx10-verify.out 2>&1 < /dev/null & echo VERIFY_STARTED"
+	startOut, startErr := c.exec(wrapSentinel(startCmd), nil)
+	fmt.Fprintf(out, "verify background start output: %q err=%v (loss does not affect verdict; result file decides)\n",
+		strings.TrimSpace(startOut), startErr)
+	pollCmd := "if [ -f /tmp/cx10-verify.rc ]; then echo VERIFY_DONE; " +
+		"cat /tmp/cx10-verify.rc; cat /tmp/cx10-verify.out; " +
+		"else echo VERIFY_RUNNING; fi"
+	for i := 1; i <= verifyPollAttempts; i++ {
+		body, prc, perr := execQuery(c, out, "verify result", pollCmd,
+			func(b string) bool {
+				return strings.Contains(b, "VERIFY_DONE") ||
+					strings.Contains(b, "VERIFY_RUNNING")
+			})
+		if perr == nil && prc == 0 && strings.Contains(body, "VERIFY_DONE") {
+			rest := body[strings.Index(body, "VERIFY_DONE")+len("VERIFY_DONE"):]
+			lines := strings.SplitN(strings.TrimLeft(rest, "\r\n"), "\n", 2)
+			vrc, aerr := strconv.Atoi(strings.TrimSpace(lines[0]))
+			vout := ""
+			if len(lines) > 1 {
+				vout = lines[1]
+			}
+			fmt.Fprintf(out, "verify device output:\n%s", vout)
+			if aerr != nil {
+				return fmt.Errorf("verify rc unparsable %q, stopping (nothing written)", lines[0])
+			}
+			if vrc != 0 || !strings.Contains(vout, "integrity verified") {
+				d, _, _ := execQuery(c, out, "verify failure diag",
+					"df -k /tmp; ls -l /tmp/cx10-verify.out /tmp/cx10-verify.rc; dmesg | tail -20",
+					nil)
+				fmt.Fprintf(out, "verify failure diag:\n%s", d)
+				return fmt.Errorf("verify failed rc=%d (see output above), stopping (nothing written)", vrc)
+			}
+			return nil
+		}
+		if i < verifyPollAttempts {
+			time.Sleep(verifyPollInterval)
+		}
+	}
+	d, _, _ := execQuery(c, out, "verify timeout diag",
+		"ls -l /tmp/cx10-verify.out /tmp/cx10-verify.rc 2>&1; cat /tmp/cx10-verify.out 2>&1; ps | grep -i verify",
+		nil)
+	fmt.Fprintf(out, "verify timeout diag:\n%s", d)
+	return fmt.Errorf("verify timeout (%d polls, no result file), stopping (nothing written); reboot restores normal operation",
+		verifyPollAttempts)
+}
+
+// installFlow 是完整安裝流程;out 同時顯示與存 log.不讀使用者輸入:
+// 安全檢查 (身份/掛載/hash/preflight/verify)全通過即直接寫入,
 // 任一檢查失敗即停、不寫入.
 // preflightOnly=true 時在 verify 後停下 (不寫入), 供先行檢查.
 // 回傳 needRecovery=true 表示裝置是正常運行中的已安裝 fpvOS, 已觸發
@@ -586,8 +676,8 @@ func installFlow(c remoteClient, out io.Writer, preflightOnly bool) (bool, error
 	}
 	if state == envRunning {
 		// 已安裝 fpvOS 正常運行: root 就在將被寫入的 bank 上, 原地更新
-		// 不安全, backend 也會因 UBI 附著拒絕.走 fpvOS 既有更新路徑: 
-		// update-helper clean 停服務、寫控制區 clean 旗標 (exit 10), 
+		// 不安全, backend 也會因 UBI 附著拒絕.走 fpvOS 既有更新路徑:
+		// update-helper clean 停服務、寫控制區 clean 旗標 (exit 10),
 		// reboot 後 init 消費旗標進 recovery RAM 環境, 再安裝.
 		step("Detected installed fpvOS running normally")
 		mark, mrc, err := execQuery(c, out, "running marker check",
@@ -663,16 +753,8 @@ func installFlow(c remoteClient, out io.Writer, preflightOnly bool) (bool, error
 	}
 
 	step("verify (unpack and verify header/payload hash; install verifies again internally)")
-	verifyCmd := "d=$(mktemp -d /tmp/cx10-verify.XXXXXX) && chmod 700 \"$d\" && " +
-		remoteBackend + " verify " + remoteFirmware + " \"$d\"; rc=$?; " +
-		"[ -n \"$d\" ] && rm -rf \"$d\"; [ $rc -eq 0 ]"
-	vout, vrc, err := execQuery(c, out, "verify", verifyCmd, nil)
-	fmt.Fprint(out, vout)
-	if err != nil {
+	if err := runVerify(c, out); err != nil {
 		return false, err
-	}
-	if vrc != 0 {
-		return false, fmt.Errorf("verify failed rc=%d, stopping (nothing written)", vrc)
 	}
 	fmt.Fprintln(out, "verify passed.")
 
@@ -843,7 +925,7 @@ func dialSSH(addr, user, pass string, log io.Writer) (*ssh.Client, string, error
 	var client *ssh.Client
 	var err error
 	// Let dropbear recover after the waitTCP probe connection closes.
-		time.Sleep(1 * time.Second)
+	time.Sleep(1 * time.Second)
 	for attempt := 1; attempt <= 20; attempt++ {
 		client, err = ssh.Dial("tcp", addr, config)
 		if err == nil {

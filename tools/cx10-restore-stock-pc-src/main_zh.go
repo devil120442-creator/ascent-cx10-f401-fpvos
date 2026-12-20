@@ -431,7 +431,18 @@ var quiesceSteps = []quiesceStep{
 		`if awk '$2 == "/opt/kestrel" { f=1 } END { exit !f }' /proc/mounts; then umount /opt/kestrel; fi`,
 		mountGone("/opt/kestrel")},
 	{"停 S46kestrel-state（卸 /persist）",
-		"[ ! -x /etc/init.d/S46kestrel-state ] || /etc/init.d/S46kestrel-state stop",
+		// 實機 r118：S46 stop exit 0 但 /persist 仍掛載（疊加掛載只卸
+		// 一層或 umount 失敗未傳播）。sync 後迴圈卸載至消失（最多 5
+		// 次），每次印佔用者診斷（fd/cwd/exe 指向 /persist 者）進 log，
+		// 最終以掛載消失為準，不信任 exit code。
+		`sync; [ ! -x /etc/init.d/S46kestrel-state ] || /etc/init.d/S46kestrel-state stop; ` +
+			`i=0; while awk '$2 == "/persist" { f=1 } END { exit !f }' /proc/mounts && [ $i -lt 5 ]; do ` +
+			`i=$((i+1)); echo "persist still mounted, unmount retry $i"; ` +
+			`for d in /proc/[0-9]*; do for l in $d/fd/* $d/cwd $d/exe; do ` +
+			`t=$(readlink "$l" 2>/dev/null); case "$t" in /persist|/persist/*) ` +
+			`echo "holder $d $l -> $t $(cat $d/comm 2>/dev/null)";; esac; done; done; ` +
+			`sync; umount /persist || sleep 1; done; ` +
+			`awk '$2 == "/persist" { f=1 } END { exit f }' /proc/mounts`,
 		mountGone("/persist")},
 	{"sync", "sync", nil},
 	{"停 SD（S45ar9311-sd）",
@@ -545,6 +556,87 @@ func readResultFile(c remoteClient, out io.Writer, path string) (int, error) {
 		return 0, fmt.Errorf("讀 %s 失敗 rc=%d", path, rc)
 	}
 	return strconv.Atoi(strings.TrimSpace(body))
+}
+
+var (
+	verifyPollAttempts = 60
+	verifyPollInterval = 2 * time.Second
+)
+
+// runVerify 背景執行 backend verify，結果寫裝置端檔案再小查詢讀回。
+// 2026-12-20 實機：verify 前景執行連續 5 次 SSH 輸出全空白（含
+// sentinel，err=nil）安全停止；verify 本身成功印 integrity、失敗印
+// stderr，都不該空白，判讀為長指令輸出整段遺失。比照 clean/install
+// 結果檔模式：先小查詢清舊結果（防 stale 誤判），nohup 背景跑、
+// stdout/stderr/rc/解包清單全進檔案，輪詢讀回；啟動指令輸出遺失
+// 不影響判定，rc 檔存在才是完成證據。不跳 verify：rc!=0、缺
+// integrity 字串或逾時都停止、不寫入，並印 df/dmesg 診斷。
+func runVerify(c remoteClient, out io.Writer) error {
+	diag, _, derr := execQuery(c, out, "verify 前診斷",
+		"df -k /tmp; ls -l "+remoteBackend+" "+remoteFirmware+"; head -3 /proc/meminfo",
+		func(body string) bool { return strings.Contains(body, "/tmp") })
+	if derr == nil {
+		fmt.Fprintf(out, "verify 前診斷：\n%s", diag)
+	} else {
+		fmt.Fprintf(out, "verify 前診斷讀取失敗（不擋 verify 本身）：%v\n", derr)
+	}
+	clean, crc, err := execQuery(c, out, "清 verify 舊結果",
+		"rm -f /tmp/cx10-verify.rc /tmp/cx10-verify.out; echo VERIFY_CLEANED",
+		func(body string) bool { return strings.Contains(body, "VERIFY_CLEANED") })
+	if err != nil || crc != 0 || !strings.Contains(clean, "VERIFY_CLEANED") {
+		return fmt.Errorf("清 verify 舊結果失敗 rc=%d err=%v 輸出：%q，停止（未寫入）",
+			crc, err, strings.TrimSpace(clean))
+	}
+	startCmd := "nohup sh -c 'd=$(mktemp -d /tmp/cx10-verify.XXXXXX); " +
+		"if [ -n \"$d\" ]; then chmod 700 \"$d\"; " +
+		remoteBackend + " verify " + remoteFirmware + " \"$d\"; rc=$?; " +
+		"echo \"verify rc=$rc\"; ls -l \"$d\"; rm -rf \"$d\"; " +
+		"else rc=127; echo \"mktemp failed\"; fi; " +
+		"echo $rc > /tmp/cx10-verify.rc' " +
+		"> /tmp/cx10-verify.out 2>&1 < /dev/null & echo VERIFY_STARTED"
+	startOut, startErr := c.exec(wrapSentinel(startCmd), nil)
+	fmt.Fprintf(out, "verify 背景啟動輸出：%q err=%v（輸出遺失不影響判定，以結果檔為準）\n",
+		strings.TrimSpace(startOut), startErr)
+	pollCmd := "if [ -f /tmp/cx10-verify.rc ]; then echo VERIFY_DONE; " +
+		"cat /tmp/cx10-verify.rc; cat /tmp/cx10-verify.out; " +
+		"else echo VERIFY_RUNNING; fi"
+	for i := 1; i <= verifyPollAttempts; i++ {
+		body, prc, perr := execQuery(c, out, "verify 結果", pollCmd,
+			func(b string) bool {
+				return strings.Contains(b, "VERIFY_DONE") ||
+					strings.Contains(b, "VERIFY_RUNNING")
+			})
+		if perr == nil && prc == 0 && strings.Contains(body, "VERIFY_DONE") {
+			rest := body[strings.Index(body, "VERIFY_DONE")+len("VERIFY_DONE"):]
+			lines := strings.SplitN(strings.TrimLeft(rest, "\r\n"), "\n", 2)
+			vrc, aerr := strconv.Atoi(strings.TrimSpace(lines[0]))
+			vout := ""
+			if len(lines) > 1 {
+				vout = lines[1]
+			}
+			fmt.Fprintf(out, "verify 裝置端輸出：\n%s", vout)
+			if aerr != nil {
+				return fmt.Errorf("verify rc 無法解析 %q，停止（未寫入）", lines[0])
+			}
+			if vrc != 0 || !strings.Contains(vout, "integrity verified") {
+				d, _, _ := execQuery(c, out, "verify 失敗診斷",
+					"df -k /tmp; ls -l /tmp/cx10-verify.out /tmp/cx10-verify.rc; dmesg | tail -20",
+					nil)
+				fmt.Fprintf(out, "verify 失敗診斷：\n%s", d)
+				return fmt.Errorf("verify 失敗 rc=%d（輸出見上），停止（未寫入任何資料）", vrc)
+			}
+			return nil
+		}
+		if i < verifyPollAttempts {
+			time.Sleep(verifyPollInterval)
+		}
+	}
+	d, _, _ := execQuery(c, out, "verify 逾時診斷",
+		"ls -l /tmp/cx10-verify.out /tmp/cx10-verify.rc 2>&1; cat /tmp/cx10-verify.out 2>&1; ps | grep -i verify",
+		nil)
+	fmt.Fprintf(out, "verify 逾時診斷：\n%s", d)
+	return fmt.Errorf("verify 逾時（%d 次輪詢無結果檔），停止（未寫入）；重開機可恢復正常運行",
+		verifyPollAttempts)
 }
 
 // installFlow 是完整安裝流程；out 同時顯示與存 log。不讀使用者輸入：
@@ -663,16 +755,8 @@ func installFlow(c remoteClient, out io.Writer, preflightOnly bool) (bool, error
 	}
 
 	step("verify（解包驗證 header/payload hash；install 內部會再驗一次）")
-	verifyCmd := "d=$(mktemp -d /tmp/cx10-verify.XXXXXX) && chmod 700 \"$d\" && " +
-		remoteBackend + " verify " + remoteFirmware + " \"$d\"; rc=$?; " +
-		"[ -n \"$d\" ] && rm -rf \"$d\"; [ $rc -eq 0 ]"
-	vout, vrc, err := execQuery(c, out, "verify", verifyCmd, nil)
-	fmt.Fprint(out, vout)
-	if err != nil {
+	if err := runVerify(c, out); err != nil {
 		return false, err
-	}
-	if vrc != 0 {
-		return false, fmt.Errorf("verify 失敗 rc=%d，停止（未寫入任何資料）", vrc)
 	}
 	fmt.Fprintln(out, "verify 通過。")
 
@@ -842,7 +926,7 @@ func dialSSH(addr, user, pass string, log io.Writer) (*ssh.Client, string, error
 	var client *ssh.Client
 	var err error
 	// waitTCP 探測連線剛關閉，給 dropbear 一點時間恢復再 handshake。
-		time.Sleep(1 * time.Second)
+	time.Sleep(1 * time.Second)
 	for attempt := 1; attempt <= 20; attempt++ {
 		client, err = ssh.Dial("tcp", addr, config)
 		if err == nil {

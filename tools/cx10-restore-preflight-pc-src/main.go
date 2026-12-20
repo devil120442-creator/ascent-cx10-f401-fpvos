@@ -14,7 +14,7 @@ import (
 )
 
 var expected = []struct{ name, hash string }{
-	{"cx10-restore-stock.exe", "b9b4f1e428122a6fa60f9fd36a93cd874c824f7708022cb615cf418888e274f3"},
+	{"cx10-restore-stock.exe", "6c75913a9984fdc80a497002f4a77ef6252f1d320a2c27b9d289bb599c8977cf"},
 	{"cx10-install-lou-base-r118.exe", "102209a4b43c7e72c590e040670db164a64b3f5de8765c7c87aedec77e5cf65c"},
 	{"cx10-install-lou-base-r117.exe", "b71b7862a14ae7f839606ab528ec76e7050a41ddf7c4e4c4bcf582c44467a9b8"},
 	{"cx10-install-lou-base-r67.exe", "20dd5c13f91bce36073804eaf98380a49e94786e2b45585324f47420a125b3dd"},

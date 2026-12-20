@@ -44,3 +44,26 @@ r118/r117 zip 已在 DUMP，preflight 會自動找到，不重複打包。
 ## 盲點
 - round trip 從未實機驗證，這是首次；成功補 #63 最強證據，失敗可能需 recovery。
 - 設定/配對可能重置；原廠 SD 更新可確認完整性但會重建分區，慎用。
+
+## 2026-12-20 quiesce 修復候選版
+- 實機 r118：S46 stop exit 0 但 /persist 仍掛載，工具安全停止未寫入。
+- 修法：sync 後迴圈卸載 /persist 至消失（最多 5 次），每次印佔用者診斷（fd/cwd/exe）進 log，以掛載消失為準不信任 exit code。
+- 候選版未實機驗證；若仍失敗，log 會列出佔用者，保留 log 回報，勿反覆刷。
+
+## 2026-12-20 verify 空白修復候選版
+- 實機：quiesce 已通（/persist retry 1 後卸載、UBI 分離、backend
+  preflight stock=userapp0、.fwu hash 通過），verify 前景執行連續
+  5 次 SSH 輸出全空白（含 sentinel，err=nil）安全停止、未寫入。
+- 判讀：backend verify 成功印 integrity、失敗印 stderr，都不該
+  空白；連 sentinel 消失＝長指令輸出整段遺失（已知 SSH 截斷極端型），
+  不是封包 hash 錯，也無證據是 UBI 環境造成（preflight 同環境已通）。
+- 修法：verify 改背景執行（nohup），stdout/stderr/rc/解包清單寫
+  裝置端 /tmp/cx10-verify.out/.rc，小查詢輪詢讀回（60 次×2 秒）；
+  先小查詢清舊結果防 stale 誤判；verify 前印 df/ls/meminfo 診斷，
+  失敗/逾時印 df/dmesg/ps 診斷。不跳 verify：rc!=0、缺 integrity
+  字串或逾時都停止、不寫入。中英版同步，preflight hash 已更新。
+- host 驗證：go vet（中英）、go test 全通過（含 verify 啟動輸出
+  遺失仍以結果檔判定、verify rc=1 停止不 install）；本機 shell
+  實跑背景指令形狀，結果檔 rc=0 與輸出正確。
+- 候選版未實機驗證；重跑前眼鏡重開確認 r118 正常，解壓新 zip
+  覆蓋舊檔、preflight 全 OK 再跑 restore。失敗保留 log，勿反覆刷。

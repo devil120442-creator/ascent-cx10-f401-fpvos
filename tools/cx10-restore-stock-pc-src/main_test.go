@@ -120,8 +120,17 @@ func (m *mockRemote) exec(cmd string, stdin []byte) (string, error) {
 		return sent(sha256Hex(embeddedFirmware)+"  "+remoteFirmware+"\n", 0)
 	case strings.Contains(cmd, "nand preflight"):
 		return sent(m.pre, 0)
+	case strings.Contains(cmd, "VERIFY_RUNNING"):
+		if m.failOn == " verify " {
+			return sent("VERIFY_DONE\n1\ninvalid/incompatible package or I/O failure\nverify rc=1\n", 0)
+		}
+		return sent("VERIFY_DONE\n0\nfpvOS package integrity verified; unsigned\nverify rc=0\n", 0)
+	case strings.Contains(cmd, "VERIFY_CLEANED"):
+		return sent("VERIFY_CLEANED\n", 0)
+	case strings.Contains(cmd, "df -k /tmp"):
+		return sent("tmpfs 100000 1000 99000 1% /tmp\n", 0)
 	case strings.Contains(cmd, " verify "):
-		return sent("", 0)
+		return sent("VERIFY_STARTED\n", 0)
 	case strings.Contains(cmd, "RUNNING_OK"):
 		return sent("RUNNING_OK\n", 0)
 	case strings.Contains(cmd, "fpvos-update-backend clean"):
@@ -365,7 +374,7 @@ func TestTruncatedMountsRetryRealSample(t *testing.T) {
 	}
 }
 
-func init() { queryInterval = 0 }
+func init() { queryInterval = 0; verifyPollInterval = 0 }
 
 // SSH 截斷常態：model/mtd/hash/preflight/verify 前幾次截斷應重讀成功。
 func TestTruncatedQueriesRetry(t *testing.T) {
