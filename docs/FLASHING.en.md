@@ -7,6 +7,13 @@
 > The `.fwu` and one-click installers are published (see "Getting the
 > firmware and tools") with lou's permission. Stock firmware is not
 > included in this repo.
+> **Prerequisite: the goggles installer uses SSH (192.168.3.1) and
+> only works on goggles already running fpvOS. Stock goggles
+> (USB 192.168.3.102, no SSH) cannot connect, and the stock
+> first-install bootstrap is not public** (upstream #63 is
+> build-only with NAND writes refused; see
+> [BUILDING.en.md](BUILDING.en.md)). To build r118 yourself see
+> [BUILDING.en.md](BUILDING.en.md).
 
 ## Contents
 
@@ -293,9 +300,13 @@ never-bound unit, or one that will not link after flashing, re-bind:
 ## FAQ
 
 **Q: Can I flash straight from stock to r58?**
-A: Yes, each build is complete firmware, no step-by-step upgrades;
-but you must open the goggles for internal USB — the stock SD update
-cannot install it.
+A: No. The public installer uses SSH (192.168.3.1) and requires the
+goggles to already run fpvOS; stock goggles (192.168.3.102, no SSH)
+cannot connect and the stock first-install bootstrap is not public.
+For devices already on fpvOS each build is complete firmware with
+no step-by-step upgrades, but you must open the goggles for internal
+USB — the stock SD update cannot install it. See
+[BUILDING.en.md](BUILDING.en.md).
 
 **Q: No picture after flashing?**
 A: Wait 10–20 s after the backlight, then check the mode: STOCK for a
